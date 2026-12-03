@@ -1,0 +1,1543 @@
+"""Whole-layer fused LoRA custom autograd, zero-copy horizontal frozen-base weight packing, and adaptive multi-tier
+sub-layer rematerialization for ``MuseGlimmerTextModel`` behind ``HALO_MUSE_GLIMMER_FUSED_LAYER``."""
+
+from __future__ import annotations
+
+import functools
+import inspect
+import logging
+from dataclasses import dataclass
+
+import torch
+import transformers.models.muse_glimmer.modeling_muse_glimmer as muse_glimmer_modeling
+from peft.tuners.lora.layer import Linear as LoraLinear
+from torch import nn
+from torch.autograd.function import once_differentiable
+from transformers.modeling_outputs import BaseModelOutputWithPast
+
+from halo.env import env_flag, env_str
+from halo.kernels.fused_glu import GluCombine, _glu_forward
+from halo.kernels.muse_glimmer import (
+    centered_rmsnorm_bwd_dx,
+    centered_rmsnorm_fwd,
+    centered_rmsnorm_recompute,
+    fused_attn_sigmoid_gate_bwd,
+    fused_attn_sigmoid_gate_fwd,
+    fused_post_norm_res_fwd,
+    fused_post_norm_res_pre_norm_fwd,
+    fused_post_norm_res_pre_norm_recompute,
+    fused_qkv_qk_norm_scale_rope_bwd,
+    fused_qkv_qk_norm_scale_rope_fwd,
+    fused_sandwich_bwd,
+    fused_swiglu_packed_bwd_with_out,
+    stateless_dropout,
+    stateless_dropout_,
+    stateless_dropout_add_,
+    warm_muse_glimmer_kernels,
+)
+from halo.models.attention.selection import flash_attention_deterministic, flash_kernel, is_flash_attn_implementation
+from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.introspection.config_access import model_type_matches
+from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
+from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.upstream.upstream_guard import verify_upstream_parameters
+
+logger = logging.getLogger(__name__)
+
+# Rematerialization tiers ordered from least to most recomputation:
+# 0: save all minimal activations (0% recompute);
+# 1: keep attention + o_proj + down_proj, recompute only MLP gate+up;
+# 2: full layer recompute except MLP down_proj (saves only x_in + y_down);
+# 3: full layer recompute (saves only x_in).
+TIER_FULL_SAVE = 0
+TIER_ATTN_KEPT_DOWN_EXEMPT = 1
+TIER_DOWN_EXEMPT_CKPT = 2
+TIER_FULL_CKPT = 3
+
+_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
+_FORWARD_ATTR = "_halo_muse_glimmer_fused"
+_COMPOSITE_FORWARD_ATTR = "_halo_muse_glimmer_vision_offload"
+_PACKED_WEIGHTS_ATTR = "_halo_packed_base_weights"
+_LORA_CACHE_ATTR = "_halo_lora_compute_cache"
+_VISION_OFFLOAD_ATTR = "_halo_vision_offloaded_device"
+_VISION_HOOK_ATTR = "_halo_vision_restore_hook"
+_MIN_HEADROOM_BYTES = 12 * 1024**3
+_HEADROOM_FRACTION = 0.085
+_MLP_TILE_TOKENS = 8192
+_GLU_SILU = GluCombine.silu()
+
+_flash_adapter_cache: dict[str, object] = {}
+
+
+def uses_muse_glimmer_fused_layer() -> bool:
+    """Read per call so tests and A/B benchmarks toggle without reinstalling."""
+    return env_flag("HALO_MUSE_GLIMMER_FUSED_LAYER", True)
+
+
+def _remat_tier_override() -> int | None:
+    raw = (env_str("HALO_MUSE_GLIMMER_REMAT_TIER", "auto") or "auto").strip().lower()
+    if raw in ("", "auto"):
+        return None
+    if raw in ("0", "1", "2", "3"):
+        return int(raw)
+    raise ValueError(f"HALO_MUSE_GLIMMER_REMAT_TIER must be 'auto', '0', '1', '2' or '3', got {raw!r}")
+
+
+@dataclass(frozen=True)
+class _LoraSlot:
+    a: nn.Parameter
+    b: nn.Parameter
+    scaling: float
+    dropout_p: float = 0.0
+
+
+@dataclass(frozen=True)
+class _LoraComputeCache:
+    key: tuple
+    a_qkv: torch.Tensor
+    b_q: torch.Tensor
+    b_k: torch.Tensor
+    b_v: torch.Tensor
+    a_o: torch.Tensor
+    b_o: torch.Tensor
+    a_gu: torch.Tensor
+    b_g: torch.Tensor
+    b_u: torch.Tensor
+    a_d: torch.Tensor
+    b_d: torch.Tensor
+    dsts: tuple[torch.Tensor, ...]
+    srcs: tuple[torch.Tensor, ...]
+
+
+def _resolve_lora_cache(
+    layer: nn.Module,
+    slots: tuple[_LoraSlot, _LoraSlot, _LoraSlot, _LoraSlot, _LoraSlot, _LoraSlot, _LoraSlot],
+    dtype: torch.dtype,
+) -> _LoraComputeCache:
+    """Return pre-allocated packed/cast LoRA compute buffers; callers refresh values via :func:`_sync_lora_caches`
+    before each forward so in-place fused optimizers (which do not bump ``_version``) are always observed."""
+    lq, lk, lv, lo, lg, lu, ld = slots
+    params = (lq.a, lq.b, lk.a, lk.b, lv.a, lv.b, lo.a, lo.b, lg.a, lg.b, lu.a, lu.b, ld.a, ld.b)
+    key = (dtype, lq.a.device, tuple((p.data_ptr(), p.shape, p.dtype) for p in params))
+    cached = getattr(layer, _LORA_CACHE_ATTR, None)
+    if cached is not None and cached.key == key:
+        return cached
+
+    device = lq.a.device
+    rq, rk, rv = lq.a.shape[0], lk.a.shape[0], lv.a.shape[0]
+    rg, ru = lg.a.shape[0], lu.a.shape[0]
+    a_qkv = torch.empty((rq + rk + rv, lq.a.shape[1]), device=device, dtype=dtype)
+    a_gu = torch.empty((rg + ru, lg.a.shape[1]), device=device, dtype=dtype)
+    dsts: list[torch.Tensor] = [a_qkv[:rq], a_qkv[rq : rq + rk], a_qkv[rq + rk :], a_gu[:rg], a_gu[rg:]]
+    srcs: list[torch.Tensor] = [lq.a.detach(), lk.a.detach(), lv.a.detach(), lg.a.detach(), lu.a.detach()]
+
+    def _slot_buf(p: nn.Parameter) -> torch.Tensor:
+        t = p.detach()
+        if t.dtype == dtype:
+            return t
+        buf = torch.empty(t.shape, device=device, dtype=dtype)
+        dsts.append(buf)
+        srcs.append(t)
+        return buf
+
+    cache = _LoraComputeCache(
+        key=key,
+        a_qkv=a_qkv,
+        b_q=_slot_buf(lq.b),
+        b_k=_slot_buf(lk.b),
+        b_v=_slot_buf(lv.b),
+        a_o=_slot_buf(lo.a),
+        b_o=_slot_buf(lo.b),
+        a_gu=a_gu,
+        b_g=_slot_buf(lg.b),
+        b_u=_slot_buf(lu.b),
+        a_d=_slot_buf(ld.a),
+        b_d=_slot_buf(ld.b),
+        dsts=tuple(dsts),
+        srcs=tuple(srcs),
+    )
+    setattr(layer, _LORA_CACHE_ATTR, cache)
+    return cache
+
+
+def _sync_lora_caches(caches) -> None:
+    """Copy live LoRA parameters into packed/cast compute buffers in one batched CUDA launch."""
+    dsts: list[torch.Tensor] = []
+    srcs: list[torch.Tensor] = []
+    for c in caches:
+        dsts.extend(c.dsts)
+        srcs.extend(c.srcs)
+    if not dsts:
+        return
+    with torch.no_grad():
+        if dsts[0].is_cuda:
+            torch._foreach_copy_(dsts, srcs)
+        else:
+            for d, s in zip(dsts, srcs, strict=True):
+                d.copy_(s)
+
+
+@dataclass(frozen=True)
+class _LayerBinding:
+    w_qkvg: torch.Tensor
+    w_o: torch.Tensor
+    w_gu: torch.Tensor
+    w_down: torch.Tensor
+    w_in: torch.Tensor
+    w_post_attn: torch.Tensor
+    w_pre_ff: torch.Tensor
+    w_post_ff: torch.Tensor
+    eps_in: float
+    eps_post_attn: float
+    eps_pre_ff: float
+    eps_post_ff: float
+    qk_eps: float
+    qk_scale: float
+    attn_scaling: float
+    sliding_window: int | None
+    n_q_heads: int
+    n_kv_heads: int
+    head_dim: int
+    inter_dim: int
+    lora_q: _LoraSlot
+    lora_k: _LoraSlot
+    lora_v: _LoraSlot
+    lora_o: _LoraSlot
+    lora_g: _LoraSlot
+    lora_u: _LoraSlot
+    lora_d: _LoraSlot
+    drop_qkv: float
+    drop_o: float
+    drop_gu: float
+    drop_d: float
+    lora_cache: _LoraComputeCache
+
+
+def _adapt_flash_func(func):
+    params = set(inspect.signature(func).parameters)
+    has_dropout = "dropout_p" in params
+    has_window = "window_size" in params
+    has_deterministic = "deterministic" in params
+
+    def call(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scaling: float, window_size: tuple[int, int]):
+        kwargs = {"softmax_scale": scaling, "causal": True}
+        if has_dropout:
+            kwargs["dropout_p"] = 0.0
+        if has_window:
+            kwargs["window_size"] = window_size
+        elif window_size != (-1, -1):
+            raise ValueError(f"Flash kernel {func.__module__}.{func.__name__} does not accept window_size={window_size}")
+        if has_deterministic:
+            kwargs["deterministic"] = flash_attention_deterministic()
+        out = func(q, k, v, **kwargs)
+        return out[0] if isinstance(out, tuple) else out
+
+    return call
+
+
+def _resolve_flash_callable(attn_impl: str | None):
+    if not attn_impl or not is_flash_attn_implementation(attn_impl):
+        return None
+    cached = _flash_adapter_cache.get(attn_impl)
+    if cached is not None:
+        return cached
+    try:
+        fn = _adapt_flash_func(flash_kernel(attn_impl, varlen=False))
+    except ImportError:
+        return None
+    _flash_adapter_cache[attn_impl] = fn
+    return fn
+
+
+def _extract_lora_slot(module: nn.Module) -> tuple[nn.Linear, _LoraSlot] | None:
+    if type(module) is not LoraLinear:
+        return None
+    if module.disable_adapters or module.merged:
+        return None
+    if len(module.active_adapters) != 1:
+        return None
+    adapter = module.active_adapters[0]
+    if adapter not in module.lora_A or adapter in module.lora_variant:
+        return None
+    base = module.base_layer
+    if type(base) is not nn.Linear or base.bias is not None:
+        return None
+    if type(base.weight) is not nn.Parameter or base.weight.requires_grad:
+        return None
+    drop = module.lora_dropout[adapter]
+    if isinstance(drop, nn.Dropout):
+        drop_p = float(drop.p)
+    elif isinstance(drop, nn.Identity):
+        drop_p = 0.0
+    else:
+        return None
+    if not (0.0 <= drop_p < 1.0):
+        return None
+    lora_a, lora_b = module.lora_A[adapter], module.lora_B[adapter]
+    if lora_a.bias is not None or lora_b.bias is not None:
+        return None
+    if type(lora_a.weight) is not nn.Parameter or type(lora_b.weight) is not nn.Parameter:
+        return None
+    if not (lora_a.weight.requires_grad and lora_b.weight.requires_grad):
+        return None
+    return base, _LoraSlot(lora_a.weight, lora_b.weight, float(module.scaling[adapter]), drop_p)
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
+def _pack_frozen_group(linears: tuple[nn.Linear, ...]) -> torch.Tensor:
+    """Pack frozen ``nn.Linear`` base weights into one contiguous buffer and rebind each parameter's storage to its
+    C-contiguous row slice so net VRAM increase is zero."""
+    weights = [lin.weight for lin in linears]
+    # Already packed into one shared contiguous storage?
+    first_storage = weights[0].untyped_storage().data_ptr()
+    if all(w.untyped_storage().data_ptr() == first_storage for w in weights):
+        total = sum(w.shape[0] for w in weights)
+        offset = weights[0].storage_offset()
+        expected = offset
+        contiguous_chain = True
+        for w in weights:
+            if w.storage_offset() != expected or not w.is_contiguous():
+                contiguous_chain = False
+                break
+            expected += w.numel()
+        if contiguous_chain:
+            return torch.empty(0, device=weights[0].device, dtype=weights[0].dtype).set_(
+                weights[0].untyped_storage(), offset, (total, weights[0].shape[1])
+            )
+    packed = torch.cat([w.detach() for w in weights], dim=0).contiguous()
+    row = 0
+    for lin in linears:
+        rows = lin.weight.shape[0]
+        lin.weight.data = packed[row : row + rows]
+        row += rows
+    return packed
+
+
+def _bind_layer_or_reason(layer: nn.Module, x_dtype: torch.dtype) -> tuple[_LayerBinding | None, str | None]:
+    if _has_hooks(layer):
+        return None, "layer has hooks"
+    attn, mlp = layer.self_attn, layer.mlp
+    if _has_hooks(attn) or _has_hooks(mlp):
+        return None, "attn or mlp has hooks"
+    if getattr(attn, "attention_dropout", 0.0) != 0.0 or not getattr(attn, "is_causal", True):
+        return None, "attention_dropout != 0 or non-causal"
+    norms = (
+        layer.input_layernorm,
+        layer.post_attention_layernorm,
+        layer.pre_feedforward_layernorm,
+        layer.post_feedforward_layernorm,
+    )
+    for norm in norms:
+        if _has_hooks(norm) or type(norm.weight) is not nn.Parameter or norm.weight.requires_grad:
+            return None, "norm hooked or trainable"
+    attn_gate = attn.gate_proj
+    if (
+        type(attn_gate) is not nn.Linear
+        or attn_gate.bias is not None
+        or _has_hooks(attn_gate)
+        or type(attn_gate.weight) is not nn.Parameter
+        or attn_gate.weight.requires_grad
+    ):
+        return None, "attn.gate_proj ineligible"
+
+    projs = (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj, mlp.gate_proj, mlp.up_proj, mlp.down_proj)
+    if any(_has_hooks(p) for p in projs):
+        return None, "projection has hooks"
+    extracted = [_extract_lora_slot(p) for p in projs]
+    if any(item is None for item in extracted):
+        return None, "projection not single-adapter frozen-base LoraLinear"
+    (q_base, lq), (k_base, lk), (v_base, lv), (o_base, lo), (g_base, lg), (u_base, lu), (d_base, ld) = extracted
+    if not (lq.dropout_p == lk.dropout_p == lv.dropout_p and lg.dropout_p == lu.dropout_p):
+        return None, "mismatched lora_dropout across packed projections"
+    bases = (q_base, k_base, v_base, attn_gate, o_base, g_base, u_base, d_base)
+    if any(b.weight.dtype != x_dtype for b in bases):
+        return None, f"base weight dtype mismatch vs {x_dtype}"
+
+    packed = getattr(layer, _PACKED_WEIGHTS_ATTR, None)
+    if (
+        packed is None
+        or packed[0].device != q_base.weight.device
+        or packed[0].dtype != x_dtype
+        or packed[0].untyped_storage().data_ptr() != q_base.weight.untyped_storage().data_ptr()
+        or packed[1].untyped_storage().data_ptr() != g_base.weight.untyped_storage().data_ptr()
+    ):
+        w_qkvg = _pack_frozen_group((q_base, k_base, v_base, attn_gate))
+        w_gu = _pack_frozen_group((g_base, u_base))
+        packed = (w_qkvg, w_gu)
+        setattr(layer, _PACKED_WEIGHTS_ATTR, packed)
+    else:
+        w_qkvg, w_gu = packed
+
+    head_dim = attn.head_dim
+    n_q_heads = q_base.out_features // head_dim
+    n_kv_heads = k_base.out_features // head_dim
+    return (
+        _LayerBinding(
+            w_qkvg=w_qkvg,
+            w_o=o_base.weight,
+            w_gu=w_gu,
+            w_down=d_base.weight,
+            w_in=layer.input_layernorm.weight,
+            w_post_attn=layer.post_attention_layernorm.weight,
+            w_pre_ff=layer.pre_feedforward_layernorm.weight,
+            w_post_ff=layer.post_feedforward_layernorm.weight,
+            eps_in=float(layer.input_layernorm.eps),
+            eps_post_attn=float(layer.post_attention_layernorm.eps),
+            eps_pre_ff=float(layer.pre_feedforward_layernorm.eps),
+            eps_post_ff=float(layer.post_feedforward_layernorm.eps),
+            qk_eps=float(attn.qk_norm.eps),
+            qk_scale=float(attn.qk_scale_factor),
+            attn_scaling=float(attn.scaling),
+            sliding_window=attn.sliding_window,
+            n_q_heads=n_q_heads,
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            inter_dim=g_base.out_features,
+            lora_q=lq,
+            lora_k=lk,
+            lora_v=lv,
+            lora_o=lo,
+            lora_g=lg,
+            lora_u=lu,
+            lora_d=ld,
+            drop_qkv=lq.dropout_p,
+            drop_o=lo.dropout_p,
+            drop_gu=lg.dropout_p,
+            drop_d=ld.dropout_p,
+            lora_cache=_resolve_lora_cache(layer, (lq, lk, lv, lo, lg, lu, ld), x_dtype),
+        ),
+        None,
+    )
+
+
+def _bind_layer(layer: nn.Module, x_dtype: torch.dtype) -> _LayerBinding | None:
+    binding, _ = _bind_layer_or_reason(layer, x_dtype)
+    return binding
+
+
+def resolve_layer_tiers(
+    num_layers: int,
+    layer_types: tuple[str, ...] | list[str],
+    *,
+    tokens: int,
+    hidden_size: int,
+    q_dim: int,
+    kv_dim: int,
+    inter_dim: int,
+    n_q_heads: int,
+    element_size: int,
+    available_bytes: int,
+    lora_rank: int = 64,
+    override: int | None = None,
+) -> list[int]:
+    """Select per-layer rematerialization tier (0..3) maximizing FLOPs saved per activation byte within
+    ``available_bytes``, prioritizing full-attention (NoPE) layers for attention retention."""
+    if override is not None:
+        return [override] * num_layers
+    bytes_h = tokens * hidden_size * element_size
+    bytes_q = tokens * q_dim * element_size
+    bytes_kv = tokens * kv_dim * element_size
+    bytes_i = tokens * inter_dim * element_size
+    bytes_r = tokens * lora_rank * element_size
+    # Exact per-layer saved activation bytes per tier:
+    # Tier 3: x_in;
+    # Tier 2: x_in + y_down (skips down_proj recompute, ~I FLOPs/byte);
+    # Tier 1: x_in + y_o + y_down + gate_pre + FA(Q,K,V,O,LSE) + rstds + 4*h_A (skips attn + o_proj + down_proj);
+    # Tier 0: Tier 1 + gate_up + 3*h_A (0% recompute).
+    b3 = bytes_h
+    b2 = 2 * bytes_h
+    b1 = 3 * bytes_h + 3 * bytes_q + 2 * bytes_kv + 4 * tokens * (n_q_heads + 4 + 2 * (kv_dim // 128)) + 4 * bytes_r
+    b0 = b1 + 2 * bytes_i + 3 * bytes_r
+
+    tiers = [TIER_FULL_CKPT] * num_layers
+    used = num_layers * b3
+    if used >= available_bytes:
+        return tiers
+
+    # Step 1: upgrade all layers to Tier 2 (down_proj-exempt, highest FLOPs/byte).
+    delta_32 = b2 - b3
+    for i in range(num_layers):
+        if used + delta_32 <= available_bytes:
+            tiers[i] = TIER_DOWN_EXEMPT_CKPT
+            used += delta_32
+
+    # Step 2: upgrade to Tier 1 (attention-kept + down_proj-exempt), NoPE full-attention layers first!
+    delta_21 = b1 - b2
+    full_indices = [i for i in range(num_layers) if layer_types[i] == "full_attention"]
+    local_indices = [i for i in range(num_layers) if layer_types[i] != "full_attention"]
+    for i in (*full_indices, *local_indices):
+        if tiers[i] == TIER_DOWN_EXEMPT_CKPT and used + delta_21 <= available_bytes:
+            tiers[i] = TIER_ATTN_KEPT_DOWN_EXEMPT
+            used += delta_21
+
+    # Step 3: upgrade to Tier 0 (0% recomputation) while headroom remains.
+    delta_10 = b0 - b1
+    for i in (*full_indices, *local_indices):
+        if tiers[i] == TIER_ATTN_KEPT_DOWN_EXEMPT and used + delta_10 <= available_bytes:
+            tiers[i] = TIER_FULL_SAVE
+            used += delta_10
+
+    return tiers
+
+
+def _layer_window_size(sliding_window: int | None, seq_len: int) -> tuple[int, int]:
+    if sliding_window and seq_len > sliding_window:
+        return (sliding_window - 1, sliding_window - 1)
+    return (-1, -1)
+
+
+def _tile_seed(base_seed: int, t0: int) -> int:
+    return (base_seed ^ ((t0 + 1) * 0x9E3779B1)) & 0x7FFFFFFF
+
+
+def _sample_layer_dropout_seeds(num_layers: int, any_dropout: bool) -> list[tuple[int, int, int, int]]:
+    if not any_dropout:
+        return [(0, 0, 0, 0)] * num_layers
+    raw = torch.randint(0, 0x7FFFFFFF, (num_layers, 4), dtype=torch.int64).tolist()
+    return [(row[0], row[1], row[2], row[3]) for row in raw]
+
+
+def _qkv_lora_forward(
+    h1: torch.Tensor,
+    binding: _LayerBinding,
+    q_cols: int,
+    k_cols: int,
+    *,
+    seed_qkv: int = 0,
+    drop_h1_inplace: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    lc = binding.lora_cache
+    qkvg = torch.matmul(h1, binding.w_qkvg.t())
+    if binding.drop_qkv > 0.0:
+        h1_lora = stateless_dropout_(h1, binding.drop_qkv, seed_qkv) if drop_h1_inplace else stateless_dropout(
+            h1, binding.drop_qkv, seed_qkv
+        )
+    else:
+        h1_lora = h1
+    h_qkv = torch.matmul(h1_lora, lc.a_qkv.t())
+    rq, rk = binding.lora_q.a.shape[0], binding.lora_k.a.shape[0]
+    h_q = h_qkv[:, :rq]
+    h_k = h_qkv[:, rq : rq + rk]
+    h_v = h_qkv[:, rq + rk :]
+    qkvg[:, :q_cols].addmm_(h_q, lc.b_q.t(), alpha=binding.lora_q.scaling)
+    qkvg[:, q_cols : q_cols + k_cols].addmm_(h_k, lc.b_k.t(), alpha=binding.lora_k.scaling)
+    qkvg[:, q_cols + k_cols : q_cols + 2 * k_cols].addmm_(h_v, lc.b_v.t(), alpha=binding.lora_v.scaling)
+    return qkvg, h_q, h_k, h_v
+
+
+def _gu_lora_forward(
+    h2: torch.Tensor,
+    binding: _LayerBinding,
+    inter: int,
+    *,
+    seed_gu: int = 0,
+    drop_h2_inplace: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    lc = binding.lora_cache
+    gate_up = torch.matmul(h2, binding.w_gu.t())
+    if binding.drop_gu > 0.0:
+        h2_lora = stateless_dropout_(h2, binding.drop_gu, seed_gu) if drop_h2_inplace else stateless_dropout(
+            h2, binding.drop_gu, seed_gu
+        )
+    else:
+        h2_lora = h2
+    h_gu = torch.matmul(h2_lora, lc.a_gu.t())
+    rg = binding.lora_g.a.shape[0]
+    h_g = h_gu[:, :rg]
+    h_u = h_gu[:, rg:]
+    gate_up[:, :inter].addmm_(h_g, lc.b_g.t(), alpha=binding.lora_g.scaling)
+    gate_up[:, inter:].addmm_(h_u, lc.b_u.t(), alpha=binding.lora_u.scaling)
+    return gate_up, h_g, h_u, h2_lora
+
+
+def _mlp_tiled_forward(
+    h2: torch.Tensor,
+    binding: _LayerBinding,
+    inter: int,
+    tile: int,
+    *,
+    seed_gu: int = 0,
+    seed_d: int = 0,
+) -> torch.Tensor:
+    """Compute ``y_down [T, H]`` in token tiles so transient ``[tile, 2*I]`` gate/up buffers stay bounded at 16k-65k."""
+    tokens = h2.shape[0]
+    lc = binding.lora_cache
+    y_down = torch.empty_like(h2)
+    for t0 in range(0, tokens, tile):
+        t1 = min(t0 + tile, tokens)
+        s_gu = _tile_seed(seed_gu, t0)
+        s_d = _tile_seed(seed_d, t0)
+        gu_t, _, _, _ = _gu_lora_forward(h2[t0:t1], binding, inter, seed_gu=s_gu, drop_h2_inplace=False)
+        sw_t = (
+            _glu_forward(gu_t[:, :inter], gu_t[:, inter:], _GLU_SILU)
+            if gu_t.is_cuda
+            else _GLU_SILU._eager(gu_t[:, :inter], gu_t[:, inter:])
+        )
+        del gu_t
+        yd_t = torch.matmul(sw_t, binding.w_down.t())
+        if binding.drop_d > 0.0:
+            stateless_dropout_(sw_t, binding.drop_d, s_d)
+        hd_t = torch.matmul(sw_t, lc.a_d.t())
+        yd_t.addmm_(hd_t, lc.b_d.t(), alpha=binding.lora_d.scaling)
+        y_down[t0:t1] = yd_t
+        del sw_t, yd_t, hd_t
+    return y_down
+
+
+def _mlp_tiled_backward(
+    h2: torch.Tensor,
+    d_y_down: torch.Tensor,
+    binding: _LayerBinding,
+    inter: int,
+    tile: int,
+    zero_1x1: torch.Tensor,
+    a_g_dtype: torch.dtype,
+    b_g_dtype: torch.dtype,
+    a_u_dtype: torch.dtype,
+    b_u_dtype: torch.dtype,
+    a_d_dtype: torch.dtype,
+    b_d_dtype: torch.dtype,
+    *,
+    seed_gu: int = 0,
+    seed_d: int = 0,
+):
+    """Stream MLP backward + gate/up replay in token tiles, accumulating LoRA gradients in fp32."""
+    tokens = h2.shape[0]
+    lc = binding.lora_cache
+    d_h2 = torch.empty_like(h2)
+    d_a_d = torch.zeros_like(binding.lora_d.a, dtype=torch.float32)
+    d_b_d = torch.zeros_like(binding.lora_d.b, dtype=torch.float32)
+    d_a_gu = torch.zeros_like(lc.a_gu, dtype=torch.float32)
+    d_b_g = torch.zeros_like(binding.lora_g.b, dtype=torch.float32)
+    d_b_u = torch.zeros_like(binding.lora_u.b, dtype=torch.float32)
+    for t0 in range(0, tokens, tile):
+        t1 = min(t0 + tile, tokens)
+        s_gu = _tile_seed(seed_gu, t0)
+        s_d = _tile_seed(seed_d, t0)
+        h2_t = h2[t0:t1]
+        dyd_t = d_y_down[t0:t1]
+        gu_t, hg_t, hu_t, h2_drop_t = _gu_lora_forward(h2_t, binding, inter, seed_gu=s_gu, drop_h2_inplace=False)
+        d_sw_t = torch.matmul(dyd_t, binding.w_down)
+        d_hd_t = torch.addmm(zero_1x1, dyd_t, lc.b_d, beta=0.0, alpha=binding.lora_d.scaling)
+        if binding.drop_d > 0.0:
+            d_sw_lora = torch.matmul(d_hd_t, lc.a_d)
+            stateless_dropout_add_(d_sw_t, d_sw_lora, binding.drop_d, s_d)
+            del d_sw_lora
+        else:
+            d_sw_t.addmm_(d_hd_t, lc.a_d)
+        d_gu_t = fused_swiglu_packed_bwd_with_out(gu_t, d_sw_t, write_swiglu_inplace=True)
+        sw_t = d_sw_t
+        del gu_t
+        if binding.drop_d > 0.0:
+            stateless_dropout_(sw_t, binding.drop_d, s_d)
+        hd_t = torch.matmul(sw_t, lc.a_d.t())
+        d_b_d.add_(torch.addmm(zero_1x1, dyd_t.t(), hd_t, beta=0.0, alpha=binding.lora_d.scaling).float())
+        d_a_d.add_(torch.matmul(d_hd_t.t(), sw_t).float())
+        del d_hd_t, sw_t, hd_t
+
+        dh2_t = torch.matmul(d_gu_t, binding.w_gu)
+        d_hg_t = torch.addmm(zero_1x1, d_gu_t[:, :inter], lc.b_g, beta=0.0, alpha=binding.lora_g.scaling)
+        d_hu_t = torch.addmm(zero_1x1, d_gu_t[:, inter:], lc.b_u, beta=0.0, alpha=binding.lora_u.scaling)
+        d_hgu_t = torch.cat((d_hg_t, d_hu_t), dim=-1)
+        if binding.drop_gu > 0.0:
+            dh2_lora = torch.matmul(d_hgu_t, lc.a_gu)
+            stateless_dropout_add_(dh2_t, dh2_lora, binding.drop_gu, s_gu)
+            del dh2_lora
+        else:
+            dh2_t.addmm_(d_hgu_t, lc.a_gu)
+        d_h2[t0:t1] = dh2_t
+        d_b_g.add_(torch.addmm(zero_1x1, d_gu_t[:, :inter].t(), hg_t, beta=0.0, alpha=binding.lora_g.scaling).float())
+        d_b_u.add_(torch.addmm(zero_1x1, d_gu_t[:, inter:].t(), hu_t, beta=0.0, alpha=binding.lora_u.scaling).float())
+        d_a_gu.add_(torch.matmul(d_hgu_t.t(), h2_drop_t).float())
+        del d_gu_t, d_hg_t, d_hu_t, d_hgu_t, dh2_t, hg_t, hu_t, h2_drop_t
+
+    rg = binding.lora_g.a.shape[0]
+    return (
+        d_h2,
+        d_a_gu[:rg].to(a_g_dtype),
+        d_b_g.to(b_g_dtype),
+        d_a_gu[rg:].to(a_u_dtype),
+        d_b_u.to(b_u_dtype),
+        d_a_d.to(a_d_dtype),
+        d_b_d.to(b_d_dtype),
+    )
+
+
+class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        a_q: torch.Tensor,
+        b_q: torch.Tensor,
+        a_k: torch.Tensor,
+        b_k: torch.Tensor,
+        a_v: torch.Tensor,
+        b_v: torch.Tensor,
+        a_o: torch.Tensor,
+        b_o: torch.Tensor,
+        a_g: torch.Tensor,
+        b_g: torch.Tensor,
+        a_u: torch.Tensor,
+        b_u: torch.Tensor,
+        a_d: torch.Tensor,
+        b_d: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        binding: _LayerBinding,
+        attn_fn,
+        tier: int,
+        mlp_tile: int,
+        dropout_seeds: tuple[int, int, int, int],
+    ) -> torch.Tensor:
+        batch, seq_len, hidden = x.shape
+        tokens = batch * seq_len
+        dt = x.dtype
+        lc = binding.lora_cache
+        seed_qkv, seed_o, seed_gu, seed_d = dropout_seeds
+        x_2d = x.reshape(tokens, hidden).contiguous()
+        q_cols = binding.n_q_heads * binding.head_dim
+        k_cols = binding.n_kv_heads * binding.head_dim
+        inter = binding.inter_dim
+        window_size = _layer_window_size(binding.sliding_window, seq_len)
+
+        h1, rstd_in = centered_rmsnorm_fwd(x_2d, binding.w_in, binding.eps_in)
+        qkvg, h_q, h_k, h_v = _qkv_lora_forward(h1, binding, q_cols, k_cols, seed_qkv=seed_qkv, drop_h1_inplace=True)
+        del h1
+        q_rot, k_rot, v_out, q_rstd, k_rstd = fused_qkv_qk_norm_scale_rope_fwd(
+            qkvg,
+            cos,
+            sin,
+            batch=batch,
+            seq_len=seq_len,
+            n_q_heads=binding.n_q_heads,
+            n_kv_heads=binding.n_kv_heads,
+            head_dim=binding.head_dim,
+            qk_eps=binding.qk_eps,
+            qk_scale=binding.qk_scale,
+        )
+
+        keep_attn = tier <= TIER_ATTN_KEPT_DOWN_EXEMPT
+        if keep_attn:
+            with torch.enable_grad():
+                q_leaf = q_rot.detach().requires_grad_(True)
+                k_leaf = k_rot.detach().requires_grad_(True)
+                v_leaf = v_out.detach().requires_grad_(True)
+                attn_out = attn_fn(q_leaf, k_leaf, v_leaf, binding.attn_scaling, window_size)
+            attn_graph = (q_leaf, k_leaf, v_leaf, attn_out)
+            attn_out_2d = attn_out.detach().reshape(tokens, q_cols)
+        else:
+            attn_out = attn_fn(q_rot, k_rot, v_out, binding.attn_scaling, window_size)
+            attn_graph = None
+            attn_out_2d = attn_out.reshape(tokens, q_cols)
+        del q_rot, k_rot, v_out
+
+        gated_attn, gate_pre = fused_attn_sigmoid_gate_fwd(
+            attn_out_2d, qkvg[:, q_cols + 2 * k_cols :], save_gate=keep_attn
+        )
+        del qkvg
+        if not keep_attn:
+            del attn_out, attn_out_2d
+
+        y_o = torch.matmul(gated_attn, binding.w_o.t())
+        if binding.drop_o > 0.0:
+            stateless_dropout_(gated_attn, binding.drop_o, seed_o)
+        h_o = torch.matmul(gated_attn, lc.a_o.t())
+        y_o.addmm_(h_o, lc.b_o.t(), alpha=binding.lora_o.scaling)
+        del gated_attn
+
+        x_mid, h2, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fwd(
+            x_2d, y_o, binding.w_post_attn, binding.eps_post_attn, binding.w_pre_ff, binding.eps_pre_ff, write_x_mid=True
+        )
+        if not keep_attn:
+            del y_o, h_o, h_q, h_k, h_v, q_rstd, k_rstd, rstd_in, rstd_post_attn, rstd_pre_ff
+
+        if tier == TIER_FULL_SAVE or tokens <= mlp_tile:
+            gate_up, h_g, h_u, _ = _gu_lora_forward(h2, binding, inter, seed_gu=seed_gu, drop_h2_inplace=True)
+            del h2
+            swiglu_out = (
+                _glu_forward(gate_up[:, :inter], gate_up[:, inter:], _GLU_SILU)
+                if gate_up.is_cuda
+                else _GLU_SILU._eager(gate_up[:, :inter], gate_up[:, inter:])
+            )
+            y_down = torch.matmul(swiglu_out, binding.w_down.t())
+            if binding.drop_d > 0.0:
+                stateless_dropout_(swiglu_out, binding.drop_d, seed_d)
+            h_d = torch.matmul(swiglu_out, lc.a_d.t())
+            y_down.addmm_(h_d, lc.b_d.t(), alpha=binding.lora_d.scaling)
+            del swiglu_out
+        else:
+            y_down = _mlp_tiled_forward(h2, binding, inter, mlp_tile, seed_gu=seed_gu, seed_d=seed_d)
+            del h2
+            gate_up = h_g = h_u = h_d = None
+
+        x_out, rstd_post_ff = fused_post_norm_res_fwd(x_mid, y_down, binding.w_post_ff, binding.eps_post_ff)
+        del x_mid
+
+        ctx.binding = binding
+        ctx.attn_fn = attn_fn
+        ctx.tier = tier
+        ctx.mlp_tile = mlp_tile
+        ctx.dropout_seeds = dropout_seeds
+        ctx.shape = (batch, seq_len, hidden)
+        ctx.window_size = window_size
+        ctx._attn_graph = attn_graph
+        ctx.has_rope = cos is not None and sin is not None
+
+        empty = torch.empty(0, device=x.device, dtype=dt)
+        cos_s = cos if ctx.has_rope else empty
+        sin_s = sin if ctx.has_rope else empty
+
+        if tier == TIER_FULL_SAVE:
+            ctx.save_for_backward(
+                x_2d,
+                a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
+                cos_s, sin_s,
+                y_o, gate_pre, y_down, gate_up,
+                rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
+                h_q, h_k, h_v, h_o, h_g, h_u, h_d,
+            )
+        elif tier == TIER_ATTN_KEPT_DOWN_EXEMPT:
+            del gate_up, h_g, h_u, h_d
+            ctx.save_for_backward(
+                x_2d,
+                a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
+                cos_s, sin_s,
+                y_o, gate_pre, y_down,
+                rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
+                h_q, h_k, h_v, h_o,
+            )
+        elif tier == TIER_DOWN_EXEMPT_CKPT:
+            del gate_up, h_g, h_u, h_d
+            ctx.save_for_backward(
+                x_2d,
+                a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
+                cos_s, sin_s,
+                y_down, rstd_post_ff,
+            )
+        else:
+            del gate_up, h_g, h_u, h_d, y_down, rstd_post_ff
+            ctx.save_for_backward(
+                x_2d,
+                a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
+                cos_s, sin_s,
+            )
+
+        return x_out.view(batch, seq_len, hidden)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        binding: _LayerBinding = ctx.binding
+        lc = binding.lora_cache
+        tier: int = ctx.tier
+        mlp_tile: int = ctx.mlp_tile
+        seed_qkv, seed_o, seed_gu, seed_d = ctx.dropout_seeds
+        batch, seq_len, hidden = ctx.shape
+        tokens = batch * seq_len
+        q_cols = binding.n_q_heads * binding.head_dim
+        k_cols = binding.n_kv_heads * binding.head_dim
+        inter = binding.inter_dim
+        saved = ctx.saved_tensors
+        x_2d = saved[0]
+        a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d = saved[1:15]
+        cos_s, sin_s = saved[15], saved[16]
+        cos = cos_s if ctx.has_rope else None
+        sin = sin_s if ctx.has_rope else None
+        dt = x_2d.dtype
+        dx_out = grad_out.reshape(tokens, hidden).contiguous()
+        use_tiled_mlp = tier >= TIER_ATTN_KEPT_DOWN_EXEMPT and tokens > mlp_tile
+        h2_dropped = False
+
+        if tier == TIER_FULL_SAVE:
+            (
+                y_o, gate_pre, y_down, gate_up,
+                rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
+                h_q, h_k, h_v, h_o, h_g, h_u, h_d,
+            ) = saved[17:]
+            q_leaf, k_leaf, v_leaf, attn_out = ctx._attn_graph
+            ctx._attn_graph = None
+            x_mid, h2 = fused_post_norm_res_pre_norm_recompute(
+                x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff
+            )
+            h1 = None
+        elif tier == TIER_ATTN_KEPT_DOWN_EXEMPT:
+            (
+                y_o, gate_pre, y_down,
+                rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
+                h_q, h_k, h_v, h_o,
+            ) = saved[17:]
+            q_leaf, k_leaf, v_leaf, attn_out = ctx._attn_graph
+            ctx._attn_graph = None
+            x_mid, h2 = fused_post_norm_res_pre_norm_recompute(
+                x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff
+            )
+            if not use_tiled_mlp:
+                gate_up, h_g, h_u, _ = _gu_lora_forward(h2, binding, inter, seed_gu=seed_gu, drop_h2_inplace=True)
+                h2_dropped = True
+            h_d = None
+            h1 = None
+        else:
+            # Tier 2 (down_proj-exempt) or Tier 3 (full recompute)
+            h1, rstd_in = centered_rmsnorm_fwd(x_2d, binding.w_in, binding.eps_in)
+            qkvg, h_q, h_k, h_v = _qkv_lora_forward(
+                h1, binding, q_cols, k_cols, seed_qkv=seed_qkv, drop_h1_inplace=True
+            )
+            q_rot, k_rot, v_out, q_rstd, k_rstd = fused_qkv_qk_norm_scale_rope_fwd(
+                qkvg, cos, sin, batch=batch, seq_len=seq_len, n_q_heads=binding.n_q_heads,
+                n_kv_heads=binding.n_kv_heads, head_dim=binding.head_dim, qk_eps=binding.qk_eps,
+                qk_scale=binding.qk_scale,
+            )
+            with torch.enable_grad():
+                q_leaf = q_rot.detach().requires_grad_(True)
+                k_leaf = k_rot.detach().requires_grad_(True)
+                v_leaf = v_out.detach().requires_grad_(True)
+                attn_out = ctx.attn_fn(q_leaf, k_leaf, v_leaf, binding.attn_scaling, ctx.window_size)
+            del q_rot, k_rot, v_out
+            gated_attn, gate_pre = fused_attn_sigmoid_gate_fwd(
+                attn_out.detach().reshape(tokens, q_cols), qkvg[:, q_cols + 2 * k_cols :], save_gate=True
+            )
+            del qkvg
+            y_o = torch.matmul(gated_attn, binding.w_o.t())
+            if binding.drop_o > 0.0:
+                stateless_dropout_(gated_attn, binding.drop_o, seed_o)
+            h_o = torch.matmul(gated_attn, lc.a_o.t())
+            y_o.addmm_(h_o, lc.b_o.t(), alpha=binding.lora_o.scaling)
+            del gated_attn
+            x_mid, h2, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fwd(
+                x_2d, y_o, binding.w_post_attn, binding.eps_post_attn, binding.w_pre_ff, binding.eps_pre_ff,
+                write_x_mid=True,
+            )
+            if tier == TIER_DOWN_EXEMPT_CKPT:
+                y_down, rstd_post_ff = saved[17], saved[18]
+                if not use_tiled_mlp:
+                    gate_up, h_g, h_u, _ = _gu_lora_forward(
+                        h2, binding, inter, seed_gu=seed_gu, drop_h2_inplace=True
+                    )
+                    h2_dropped = True
+                h_d = None
+            elif use_tiled_mlp:
+                y_down = _mlp_tiled_forward(h2, binding, inter, mlp_tile, seed_gu=seed_gu, seed_d=seed_d)
+                _, rstd_post_ff = centered_rmsnorm_fwd(y_down, binding.w_post_ff, binding.eps_post_ff)
+                h_d = None
+            else:
+                gate_up, h_g, h_u, _ = _gu_lora_forward(h2, binding, inter, seed_gu=seed_gu, drop_h2_inplace=True)
+                h2_dropped = True
+                swiglu_re = (
+                    _glu_forward(gate_up[:, :inter], gate_up[:, inter:], _GLU_SILU)
+                    if gate_up.is_cuda
+                    else _GLU_SILU._eager(gate_up[:, :inter], gate_up[:, inter:])
+                )
+                y_down = torch.matmul(swiglu_re, binding.w_down.t())
+                if binding.drop_d > 0.0:
+                    stateless_dropout_(swiglu_re, binding.drop_d, seed_d)
+                h_d = torch.matmul(swiglu_re, lc.a_d.t())
+                y_down.addmm_(h_d, lc.b_d.t(), alpha=binding.lora_d.scaling)
+                del swiglu_re
+                _, rstd_post_ff = centered_rmsnorm_fwd(y_down, binding.w_post_ff, binding.eps_post_ff)
+
+        # --- 1 & 2. Post-FF RMSNorm + down_proj + SwiGLU + gate/up backward ---
+        zero_1x1 = x_2d.new_zeros((1, 1))
+        d_y_down = centered_rmsnorm_bwd_dx(dx_out, y_down, binding.w_post_ff, rstd_post_ff)
+        del y_down, rstd_post_ff
+
+        if use_tiled_mlp:
+            d_h2, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d = _mlp_tiled_backward(
+                h2, d_y_down, binding, inter, mlp_tile, zero_1x1,
+                a_g.dtype, b_g.dtype, a_u.dtype, b_u.dtype, a_d.dtype, b_d.dtype,
+                seed_gu=seed_gu, seed_d=seed_d,
+            )
+            del d_y_down, h2
+        else:
+            d_swiglu = torch.matmul(d_y_down, binding.w_down)
+            d_h_d = torch.addmm(zero_1x1, d_y_down, lc.b_d, beta=0.0, alpha=binding.lora_d.scaling)
+            if binding.drop_d > 0.0:
+                d_swiglu_lora = torch.matmul(d_h_d, lc.a_d)
+                stateless_dropout_add_(d_swiglu, d_swiglu_lora, binding.drop_d, seed_d)
+                del d_swiglu_lora
+            else:
+                d_swiglu.addmm_(d_h_d, lc.a_d)
+
+            # Overwrites d_swiglu in-place with recomputed swiglu_out!
+            d_gate_up = fused_swiglu_packed_bwd_with_out(gate_up, d_swiglu, write_swiglu_inplace=True)
+            swiglu_out = d_swiglu
+            del gate_up
+            if binding.drop_d > 0.0:
+                stateless_dropout_(swiglu_out, binding.drop_d, seed_d)
+
+            if h_d is None:
+                h_d = torch.matmul(swiglu_out, lc.a_d.t())
+            d_b_d = torch.addmm(zero_1x1, d_y_down.t(), h_d, beta=0.0, alpha=binding.lora_d.scaling).to(b_d.dtype)
+            d_a_d = torch.matmul(d_h_d.t(), swiglu_out).to(a_d.dtype)
+            del d_y_down, d_h_d, swiglu_out, h_d
+
+            d_h2 = torch.matmul(d_gate_up, binding.w_gu)
+            d_h_g = torch.addmm(zero_1x1, d_gate_up[:, :inter], lc.b_g, beta=0.0, alpha=binding.lora_g.scaling)
+            d_h_u = torch.addmm(zero_1x1, d_gate_up[:, inter:], lc.b_u, beta=0.0, alpha=binding.lora_u.scaling)
+            d_h_gu = torch.cat((d_h_g, d_h_u), dim=-1)
+            if binding.drop_gu > 0.0:
+                d_h2_lora = torch.matmul(d_h_gu, lc.a_gu)
+                stateless_dropout_add_(d_h2, d_h2_lora, binding.drop_gu, seed_gu)
+                del d_h2_lora
+                if not h2_dropped:
+                    stateless_dropout_(h2, binding.drop_gu, seed_gu)
+            else:
+                d_h2.addmm_(d_h_gu, lc.a_gu)
+            d_b_g = torch.addmm(zero_1x1, d_gate_up[:, :inter].t(), h_g, beta=0.0, alpha=binding.lora_g.scaling).to(
+                b_g.dtype
+            )
+            d_b_u = torch.addmm(zero_1x1, d_gate_up[:, inter:].t(), h_u, beta=0.0, alpha=binding.lora_u.scaling).to(
+                b_u.dtype
+            )
+            d_a_gu = torch.matmul(d_h_gu.t(), h2)
+            rg = a_g.shape[0]
+            d_a_g = d_a_gu[:rg].to(a_g.dtype)
+            d_a_u = d_a_gu[rg:].to(a_u.dtype)
+            del d_gate_up, d_h_g, d_h_u, d_h_gu, d_a_gu, h2, h_g, h_u
+
+        # --- 3. Sandwich norm backward (pre_ff_norm + res + post_attn_norm) ---
+        d_x_mid, d_y_o = fused_sandwich_bwd(
+            d_h2, dx_out, x_mid, y_o, binding.w_pre_ff, rstd_pre_ff, binding.w_post_attn, rstd_post_attn
+        )
+        del d_h2, x_mid, y_o, rstd_pre_ff, rstd_post_attn
+
+        # --- 4. o_proj + sigmoid-gate backward ---
+        d_gated = torch.matmul(d_y_o, binding.w_o)
+        d_h_o = torch.addmm(zero_1x1, d_y_o, lc.b_o, beta=0.0, alpha=binding.lora_o.scaling)
+        if binding.drop_o > 0.0:
+            d_gated_lora = torch.matmul(d_h_o, lc.a_o)
+            stateless_dropout_add_(d_gated, d_gated_lora, binding.drop_o, seed_o)
+            del d_gated_lora
+        else:
+            d_gated.addmm_(d_h_o, lc.a_o)
+
+        d_qkvg = torch.empty((tokens, q_cols + 2 * k_cols + q_cols), device=x_2d.device, dtype=dt)
+        d_attn_2d = fused_attn_sigmoid_gate_bwd(
+            d_gated,
+            attn_out.detach().reshape(tokens, q_cols),
+            gate_pre,
+            d_qkvg[:, q_cols + 2 * k_cols :],
+            recompute_gated_inplace=True,
+        )
+        gated_recomp = d_gated
+        del gate_pre
+        if binding.drop_o > 0.0:
+            stateless_dropout_(gated_recomp, binding.drop_o, seed_o)
+        d_b_o = torch.addmm(zero_1x1, d_y_o.t(), h_o, beta=0.0, alpha=binding.lora_o.scaling).to(b_o.dtype)
+        d_a_o = torch.matmul(d_h_o.t(), gated_recomp).to(a_o.dtype)
+        del d_y_o, d_h_o, gated_recomp, h_o
+
+        # --- 5. FlashAttention backward + zero-save inverse-RoPE QK-norm backward ---
+        dq_rot, dk_rot, dv_out = torch.autograd.grad(
+            attn_out, (q_leaf, k_leaf, v_leaf), d_attn_2d.view(batch, seq_len, binding.n_q_heads, binding.head_dim)
+        )
+        del d_attn_2d, attn_out, v_leaf
+        fused_qkv_qk_norm_scale_rope_bwd(
+            dq_rot, dk_rot, dv_out, q_leaf.detach(), k_leaf.detach(), q_rstd, k_rstd, cos, sin, d_qkvg,
+            qk_scale=binding.qk_scale,
+        )
+        del dq_rot, dk_rot, dv_out, q_leaf, k_leaf, q_rstd, k_rstd
+
+        # --- 6. QKV + attn_gate horizontal backward + input_layernorm backward ---
+        if h1 is None:
+            h1 = centered_rmsnorm_recompute(x_2d, binding.w_in, rstd_in)
+            if binding.drop_qkv > 0.0:
+                stateless_dropout_(h1, binding.drop_qkv, seed_qkv)
+
+        d_h_q = torch.addmm(zero_1x1, d_qkvg[:, :q_cols], lc.b_q, beta=0.0, alpha=binding.lora_q.scaling)
+        d_h_k = torch.addmm(
+            zero_1x1, d_qkvg[:, q_cols : q_cols + k_cols], lc.b_k, beta=0.0, alpha=binding.lora_k.scaling
+        )
+        d_h_v = torch.addmm(
+            zero_1x1, d_qkvg[:, q_cols + k_cols : q_cols + 2 * k_cols], lc.b_v, beta=0.0, alpha=binding.lora_v.scaling
+        )
+        d_h_qkv = torch.cat((d_h_q, d_h_k, d_h_v), dim=-1)
+
+        d_b_q = torch.addmm(zero_1x1, d_qkvg[:, :q_cols].t(), h_q, beta=0.0, alpha=binding.lora_q.scaling).to(b_q.dtype)
+        d_b_k = torch.addmm(
+            zero_1x1, d_qkvg[:, q_cols : q_cols + k_cols].t(), h_k, beta=0.0, alpha=binding.lora_k.scaling
+        ).to(b_k.dtype)
+        d_b_v = torch.addmm(
+            zero_1x1, d_qkvg[:, q_cols + k_cols : q_cols + 2 * k_cols].t(), h_v, beta=0.0, alpha=binding.lora_v.scaling
+        ).to(b_v.dtype)
+        d_a_qkv = torch.matmul(d_h_qkv.t(), h1)
+        rq, rk = a_q.shape[0], a_k.shape[0]
+        d_a_q = d_a_qkv[:rq].to(a_q.dtype)
+        d_a_k = d_a_qkv[rq : rq + rk].to(a_k.dtype)
+        d_a_v = d_a_qkv[rq + rk :].to(a_v.dtype)
+        del h1, h_q, h_k, h_v, d_a_qkv
+
+        dx_in = None
+        if ctx.needs_input_grad[0]:
+            d_h1 = torch.matmul(d_qkvg, binding.w_qkvg)
+            if binding.drop_qkv > 0.0:
+                d_h1_lora = torch.matmul(d_h_qkv, lc.a_qkv)
+                stateless_dropout_add_(d_h1, d_h1_lora, binding.drop_qkv, seed_qkv)
+                del d_h1_lora
+            else:
+                d_h1.addmm_(d_h_qkv, lc.a_qkv)
+            dx_in = centered_rmsnorm_bwd_dx(d_h1, x_2d, binding.w_in, rstd_in, add_to=d_x_mid).view(batch, seq_len, hidden)
+        del d_qkvg, d_h_qkv, d_x_mid, rstd_in
+
+        return (
+            dx_in,
+            d_a_q, d_b_q, d_a_k, d_b_k, d_a_v, d_b_v, d_a_o, d_b_o, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d,
+            None, None, None, None, None, None, None,
+        )
+
+
+def _is_single_doc_varlen(
+    cu_q: torch.Tensor | None,
+    cu_k: torch.Tensor | None,
+    max_q: int | None,
+    max_k: int | None,
+    batch: int,
+    seq_len: int,
+) -> bool:
+    """Return ``True`` when varlen markers are absent or represent one unpadded ``[0, seq_len]`` document (as emitted by
+    ``single_row_varlen_kwargs``), without forcing a device sync when ``max_length_q/k`` is provided."""
+    if cu_q is None and cu_k is None:
+        return True
+    if batch != 1 or cu_q is None or cu_q.ndim != 1 or cu_q.numel() != 2:
+        return False
+    if max_q is not None:
+        if int(max_q) != seq_len:
+            return False
+    else:
+        vals = cu_q.tolist()
+        if vals[0] != 0 or vals[1] != seq_len:
+            return False
+    if cu_k is None or cu_k is cu_q:
+        return max_k is None or int(max_k) == seq_len
+    if cu_k.ndim != 1 or cu_k.numel() != 2:
+        return False
+    if max_k is not None:
+        return int(max_k) == seq_len
+    vals_k = cu_k.tolist()
+    return vals_k[0] == 0 and vals_k[1] == seq_len
+
+
+def _is_unpadded_contiguous_batch(
+    attention_mask: torch.Tensor | dict | None,
+    position_ids: torch.LongTensor | None,
+    kwargs: dict,
+    *,
+    batch: int,
+    seq_len: int,
+) -> tuple[bool, str | None]:
+    cu_q = kwargs.get("cu_seq_lens_q")
+    if cu_q is None:
+        cu_q = kwargs.get("cu_seqlens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    if cu_k is None:
+        cu_k = kwargs.get("cu_seqlens_k")
+    max_q = kwargs.get("max_length_q")
+    if max_q is None:
+        max_q = kwargs.get("max_seqlen_q")
+    max_k = kwargs.get("max_length_k")
+    if max_k is None:
+        max_k = kwargs.get("max_seqlen_k")
+    if not _is_single_doc_varlen(cu_q, cu_k, max_q, max_k, batch, seq_len):
+        return False, "multi-document or non-full varlen cu_seq_lens"
+    if isinstance(attention_mask, dict):
+        return False, "dict attention_mask"
+    if attention_mask is not None and (
+        attention_mask.ndim != 2 or tuple(attention_mask.shape) != (batch, seq_len) or not bool(attention_mask.all())
+    ):
+        return False, "padded or non-2d attention_mask"
+    if position_ids is not None:
+        if position_ids.ndim != 2 or position_ids.shape[1] != seq_len:
+            return False, "non-2d or mismatched position_ids"
+        if seq_len > 1 and not bool((position_ids[:, 1:] == position_ids[:, :-1] + 1).all()):
+            return False, "non-contiguous position_ids"
+    return True, None
+
+
+def _available_activation_bytes(
+    device: torch.device,
+    *,
+    tokens: int,
+    hidden_size: int,
+    q_dim: int,
+    kv_dim: int,
+    inter_dim: int,
+    vocab_size: int,
+    element_size: int,
+) -> int:
+    if device.type != "cuda":
+        return 1 << 60
+    total = torch.cuda.get_device_properties(device).total_memory
+    allocated = torch.cuda.memory_allocated(device)
+    ce_scratch = min(tokens, 4096) * vocab_size * element_size + 2 * tokens * hidden_size * element_size
+    attn_bwd_scratch = tokens * (5 * q_dim + 2 * kv_dim) * element_size
+    mlp_tile_scratch = min(tokens, _MLP_TILE_TOKENS) * 5 * inter_dim * element_size
+    base_margin = max(_MIN_HEADROOM_BYTES, int(total * _HEADROOM_FRACTION))
+    headroom = base_margin + ce_scratch + attn_bwd_scratch + mlp_tile_scratch
+    return max(0, total - allocated - headroom)
+
+
+def _offloadable_vision_submodules(composite: nn.Module) -> tuple[nn.Module, ...] | None:
+    """Heavy frozen vision blocks whose CPU residency frees ~3.56 GiB while keeping ``patch_embedder`` on GPU so
+    ``model.device`` and ``next(model.parameters()).device`` stay on CUDA."""
+    tower = getattr(composite, "vision_tower", None)
+    layers = getattr(tower, "layers", None) if tower is not None else None
+    if layers is None:
+        return None
+    mods = [layers]
+    for attr in ("vision_adapter", "vision_projection"):
+        sub = getattr(composite, attr, None)
+        if sub is not None:
+            mods.append(sub)
+    return tuple(mods)
+
+
+def _restore_vision_submodules(composite: nn.Module, target_device: torch.device) -> None:
+    offloaded = getattr(composite, _VISION_OFFLOAD_ATTR, None)
+    if offloaded is None:
+        return
+    mods = _offloadable_vision_submodules(composite)
+    if mods is not None:
+        for mod in mods:
+            mod.to(target_device)
+    setattr(composite, _VISION_OFFLOAD_ATTR, None)
+
+
+def _offload_unused_vision_submodules(composite: nn.Module) -> bool:
+    """Move frozen heavy vision submodules to CPU on single-GPU text-only training, with automatic GPU restoration."""
+    if getattr(composite, _VISION_OFFLOAD_ATTR, None) is not None:
+        return True
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        return False
+    mods = _offloadable_vision_submodules(composite)
+    if mods is None:
+        return False
+    src_device = None
+    for mod in mods:
+        if _has_hooks(mod):
+            return False
+        for param in mod.parameters():
+            if param.requires_grad or type(param) is not nn.Parameter or type(param.data) is not torch.Tensor:
+                return False
+            if not param.is_cuda:
+                return False
+            src_device = param.device
+    if src_device is None:
+        return False
+    for mod in mods:
+        mod.to("cpu", non_blocking=False)
+    setattr(composite, _VISION_OFFLOAD_ATTR, src_device)
+    tower = composite.vision_tower
+    if getattr(composite, _VISION_HOOK_ATTR, None) is None:
+        def _restore_on_vision_call(_module, args, kwargs):
+            pv = kwargs.get("pixel_values")
+            if pv is None and args:
+                pv = args[0]
+            dev = pv.device if isinstance(pv, torch.Tensor) else getattr(composite, _VISION_OFFLOAD_ATTR, None)
+            if dev is not None:
+                _restore_vision_submodules(composite, dev)
+
+        handle = tower.register_forward_pre_hook(_restore_on_vision_call, with_kwargs=True)
+        setattr(composite, _VISION_HOOK_ATTR, handle)
+    torch.cuda.empty_cache()
+    return True
+
+
+def _build_composite_model_forward(original):
+    @functools.wraps(original)
+    def composite_model_forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        pixel_values_videos: torch.Tensor | None = None,
+        video_grid_thw: torch.LongTensor | None = None,
+        mm_encoder_outputs=None,
+        **kwargs,
+    ):
+        if pixel_values is not None or pixel_values_videos is not None:
+            media = pixel_values if pixel_values is not None else pixel_values_videos
+            _restore_vision_submodules(self, media.device)
+        elif uses_muse_glimmer_fused_layer() and mm_encoder_outputs is None:
+            if self.training:
+                _offload_unused_vision_submodules(self)
+            if inputs_embeds is None and input_ids is not None:
+                # Avoid upstream boolean-index assignment (syncing nonzero on CUDA) on text-only rows.
+                multimodal_mask = (input_ids == self.config.image_token_id) | (input_ids == self.config.video_token_id)
+                inputs_embeds = self.get_input_embeddings()(input_ids.masked_fill(multimodal_mask, 0))
+                input_ids = None
+        return original(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            pixel_values_videos=pixel_values_videos,
+            video_grid_thw=video_grid_thw,
+            mm_encoder_outputs=mm_encoder_outputs,
+            **kwargs,
+        )
+
+    setattr(composite_model_forward, _COMPOSITE_FORWARD_ATTR, True)
+    return composite_model_forward
+
+
+def _log_fused_skip_once(model: nn.Module, reason: str) -> None:
+    if getattr(model, "_halo_logged_skip", None) != reason:
+        model._halo_logged_skip = reason
+        logger.info("Muse Glimmer fused path skipped: %s", reason)
+
+
+def run_fused_decoder_layer(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    attn_fn,
+    tier: int,
+    *,
+    mlp_tile: int = _MLP_TILE_TOKENS,
+    dropout_seeds: tuple[int, int, int, int] | None = None,
+) -> torch.Tensor | None:
+    """Run one ``MuseGlimmerTextDecoderLayer`` through the fused whole-layer autograd function, or return ``None`` if
+    the layer is ineligible (e.g. hooks, non-LoRA, sharded DTensor)."""
+    binding = _bind_layer(layer, hidden_states.dtype)
+    if binding is None:
+        return None
+    _sync_lora_caches((binding.lora_cache,))
+    cos = position_embeddings[0] if position_embeddings is not None else None
+    sin = position_embeddings[1] if position_embeddings is not None else None
+    if dropout_seeds is None:
+        has_drop = (binding.drop_qkv > 0.0) or (binding.drop_o > 0.0) or (binding.drop_gu > 0.0) or (binding.drop_d > 0.0)
+        dropout_seeds = _sample_layer_dropout_seeds(1, has_drop)[0]
+    return _MuseGlimmerFusedLayerFn.apply(
+        hidden_states,
+        binding.lora_q.a, binding.lora_q.b,
+        binding.lora_k.a, binding.lora_k.b,
+        binding.lora_v.a, binding.lora_v.b,
+        binding.lora_o.a, binding.lora_o.b,
+        binding.lora_g.a, binding.lora_g.b,
+        binding.lora_u.a, binding.lora_u.b,
+        binding.lora_d.a, binding.lora_d.b,
+        cos, sin,
+        binding,
+        attn_fn,
+        tier,
+        mlp_tile,
+        dropout_seeds,
+    )
+
+
+def _build_text_model_forward(original):
+    @functools.wraps(original)
+    def fused_text_model_forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs,
+    ):
+        def _fallback(reason: str | None = None, *, embeds=None):
+            if reason is not None:
+                _log_fused_skip_once(self, reason)
+            return original(
+                self,
+                input_ids=None if embeds is not None else input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=embeds if embeds is not None else inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        if not uses_muse_glimmer_fused_layer() or not self.training or not torch.is_grad_enabled():
+            return _fallback()
+        if use_cache or cache is not None or kwargs.get("output_hidden_states") or kwargs.get("output_attentions"):
+            return _fallback("cache or output_hidden_states/output_attentions requested")
+
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        ref_tensor = inputs_embeds if inputs_embeds is not None else input_ids
+        batch, seq_len = int(ref_tensor.shape[0]), int(ref_tensor.shape[1])
+
+        ok_batch, batch_reason = _is_unpadded_contiguous_batch(
+            attention_mask, position_ids, kwargs, batch=batch, seq_len=seq_len
+        )
+        if not ok_batch:
+            return _fallback(batch_reason)
+
+        attn_impl = getattr(self.config, "_attn_implementation", None)
+        attn_fn = _resolve_flash_callable(attn_impl)
+        if attn_fn is None:
+            return _fallback(f"non-flash attn_implementation={attn_impl!r}")
+
+        hidden_states = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+        if not hidden_states.is_cuda or hidden_states.dtype not in _SUPPORTED_DTYPES:
+            return _fallback(f"unsupported device/dtype ({hidden_states.device}, {hidden_states.dtype})", embeds=hidden_states)
+
+        layers = self.layers[: self.config.num_hidden_layers]
+        bindings: list[_LayerBinding] = []
+        for idx, layer in enumerate(layers):
+            binding, reason = _bind_layer_or_reason(layer, hidden_states.dtype)
+            if binding is None:
+                return _fallback(f"layer {idx}: {reason}", embeds=hidden_states)
+            bindings.append(binding)
+        _sync_lora_caches(b.lora_cache for b in bindings)
+
+        hidden = int(hidden_states.shape[2])
+        if position_ids is None:
+            position_ids = torch.arange(seq_len, device=hidden_states.device).unsqueeze(0)
+        cos, sin = self.rotary_emb(hidden_states, position_ids)
+
+        b0 = bindings[0]
+        tokens = batch * seq_len
+        q_dim = b0.n_q_heads * b0.head_dim
+        kv_dim = b0.n_kv_heads * b0.head_dim
+        avail_bytes = _available_activation_bytes(
+            hidden_states.device,
+            tokens=tokens,
+            hidden_size=hidden,
+            q_dim=q_dim,
+            kv_dim=kv_dim,
+            inter_dim=b0.inter_dim,
+            vocab_size=int(getattr(self.config, "vocab_size", 202048)),
+            element_size=hidden_states.element_size(),
+        )
+        tiers = resolve_layer_tiers(
+            len(layers),
+            self.config.layer_types[: len(layers)],
+            tokens=tokens,
+            hidden_size=hidden,
+            q_dim=q_dim,
+            kv_dim=kv_dim,
+            inter_dim=b0.inter_dim,
+            n_q_heads=b0.n_q_heads,
+            element_size=hidden_states.element_size(),
+            available_bytes=avail_bytes,
+            lora_rank=max(b0.lora_q.a.shape[0], b0.lora_g.a.shape[0]),
+            override=_remat_tier_override(),
+        )
+        shape_key = (batch, seq_len, tuple(tiers))
+        if getattr(self, "_halo_logged_plan", None) != shape_key:
+            self._halo_logged_plan = shape_key
+            counts = {t: tiers.count(t) for t in sorted(set(tiers))}
+            logger.info(
+                "Muse Glimmer fused path active: shape=%dx%d, avail=%.2f GiB, lora_drop=%.3f, tiers=%s",
+                batch,
+                seq_len,
+                avail_bytes / 1024**3,
+                b0.drop_qkv,
+                counts,
+            )
+
+        any_drop = any(
+            (b.drop_qkv > 0.0) or (b.drop_o > 0.0) or (b.drop_gu > 0.0) or (b.drop_d > 0.0) for b in bindings
+        )
+        seeds = _sample_layer_dropout_seeds(len(bindings), any_drop)
+        rope_thetas = self.config.layer_rope_theta
+        for i, binding in enumerate(bindings):
+            use_rope = bool(rope_thetas[i])
+            hidden_states = _MuseGlimmerFusedLayerFn.apply(
+                hidden_states,
+                binding.lora_q.a, binding.lora_q.b,
+                binding.lora_k.a, binding.lora_k.b,
+                binding.lora_v.a, binding.lora_v.b,
+                binding.lora_o.a, binding.lora_o.b,
+                binding.lora_g.a, binding.lora_g.b,
+                binding.lora_u.a, binding.lora_u.b,
+                binding.lora_d.a, binding.lora_d.b,
+                cos if use_rope else None,
+                sin if use_rope else None,
+                binding,
+                attn_fn,
+                tiers[i],
+                _MLP_TILE_TOKENS,
+                seeds[i],
+            )
+
+        hidden_states = self.norm(hidden_states)
+        return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
+
+    setattr(fused_text_model_forward, _FORWARD_ATTR, True)
+    return fused_text_model_forward
+
+
+def _warm_muse_glimmer(model: nn.Module) -> None:
+    if not uses_muse_glimmer_fused_layer():
+        return
+    if not model_type_matches(getattr(model, "config", None), "muse_glimmer"):
+        return
+    backbone = backbone_with_layers(model)
+    layers = decoder_layers(backbone) if backbone is not None else None
+    if not layers:
+        return
+    layer0 = layers[0]
+    attn = layer0.self_attn
+    q_mod = getattr(attn.q_proj, "base_layer", attn.q_proj)
+    k_mod = getattr(attn.k_proj, "base_layer", attn.k_proj)
+    gate_mod = getattr(layer0.mlp.gate_proj, "base_layer", layer0.mlp.gate_proj)
+    w_q = q_mod.weight
+    if not w_q.is_cuda or w_q.dtype not in _SUPPORTED_DTYPES:
+        return
+    head_dim = attn.head_dim
+    warm_muse_glimmer_kernels(
+        w_q.device,
+        w_q.dtype,
+        layer0.input_layernorm.weight.dtype,
+        layer0.hidden_size,
+        q_mod.out_features // head_dim,
+        k_mod.out_features // head_dim,
+        head_dim,
+        gate_mod.out_features,
+    )
+
+
+def apply_muse_glimmer_patches() -> None:
+    """Install the fused whole-layer LoRA fast path, vision CPU offload, and kernel warm-up for Muse Glimmer."""
+    text_model = muse_glimmer_modeling.MuseGlimmerTextModel
+    if not getattr(text_model.forward, _FORWARD_ATTR, False):
+        verify_upstream_parameters(
+            text_model.forward,
+            ("self", "input_ids", "attention_mask", "position_ids", "cache", "inputs_embeds", "use_cache", "kwargs"),
+            "fused_text_model_forward",
+        )
+        patch_layer_forward(text_model, _build_text_model_forward(text_model.forward))
+    composite_model = muse_glimmer_modeling.MuseGlimmerModel
+    if not getattr(composite_model.forward, _COMPOSITE_FORWARD_ATTR, False):
+        verify_upstream_parameters(
+            composite_model.forward,
+            (
+                "self",
+                "input_ids",
+                "attention_mask",
+                "position_ids",
+                "cache",
+                "inputs_embeds",
+                "use_cache",
+                "pixel_values",
+                "image_grid_thw",
+                "pixel_values_videos",
+                "video_grid_thw",
+                "mm_encoder_outputs",
+                "kwargs",
+            ),
+            "composite_model_forward",
+        )
+        patch_layer_forward(composite_model, _build_composite_model_forward(composite_model.forward))
+    register_kernel_warmup(_warm_muse_glimmer)

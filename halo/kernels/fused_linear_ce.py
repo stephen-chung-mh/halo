@@ -1,0 +1,444 @@
+"""Active-token-compacted, token-chunked single-pass fused linear cross-entropy with optional logit scaling and tanh
+softcapping. Computes loss, token accuracy, and input/weight gradients in one pass without materializing full
+``[B, S, V]`` logits or recomputing the output projection during backward."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+from torch.autograd.function import once_differentiable
+from triton.language.extra import libdevice
+
+from halo.env import env_flag
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+
+# Target ~1.5 GiB ceiling for the bf16 chunk logit scratch buffer at V=202k (4096 rows).
+_CHUNK_ELEMENTS_BUDGET = 4096 * 204800
+_MIN_CHUNK_ROWS = 512
+_MAX_CHUNK_ROWS = 4096
+_BLOCK_V = 4096
+
+
+def fused_sft_head_enabled() -> bool:
+    """Whether ``DistributedSFTTrainer`` uses the active-token single-pass fused head when Liger is off."""
+    return env_flag("HALO_FUSED_SFT_HEAD", True)
+
+
+def _chunk_rows(n_active: int, vocab_size: int) -> int:
+    if n_active <= 0:
+        return 1
+    by_budget = max(_MIN_CHUNK_ROWS, _CHUNK_ELEMENTS_BUDGET // max(vocab_size, 1))
+    return min(n_active, _MAX_CHUNK_ROWS, by_budget)
+
+
+@triton.jit
+def _softcapped_ce_inplace_bwd_kernel(
+    logits_ptr,
+    bias_ptr,
+    targets_ptr,
+    losses_ptr,
+    correct_ptr,
+    inv_denom_ptr,
+    stride_row,
+    vocab_size,
+    logit_scale,
+    softcap,
+    inv_softcap,
+    HAS_BIAS: tl.constexpr,
+    HAS_LOGIT_SCALE: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
+    RETURN_ACC: tl.constexpr,
+    COMPUTE_GRAD: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    row_offset = row * stride_row
+    target_idx = tl.load(targets_ptr + row).to(tl.int64)
+    valid_t = (target_idx >= 0) & (target_idx < vocab_size)
+
+    raw_t = tl.load(logits_ptr + row_offset + target_idx, mask=valid_t, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        raw_t += tl.load(bias_ptr + target_idx, mask=valid_t, other=0.0).to(tl.float32)
+    if HAS_LOGIT_SCALE:
+        raw_t = raw_t * logit_scale
+    if HAS_SOFTCAP:  # noqa: SIM108
+        z_t = softcap * libdevice.tanh(raw_t * inv_softcap)
+    else:
+        z_t = raw_t
+
+    row_max = -float("inf")
+    row_sum = 0.0
+    best_val = -float("inf")
+    best_idx = tl.full((), -1, dtype=tl.int64)
+
+    for v_start in range(0, vocab_size, BLOCK_V):
+        cols = v_start + tl.arange(0, BLOCK_V)
+        mask = cols < vocab_size
+        raw = tl.load(logits_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_BIAS:
+            raw += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_LOGIT_SCALE:
+            raw = raw * logit_scale
+        if HAS_SOFTCAP:  # noqa: SIM108
+            z = softcap * libdevice.tanh(raw * inv_softcap)
+        else:
+            z = raw
+        z_masked = tl.where(mask, z, -float("inf"))
+        b_max = tl.max(z_masked, axis=0)
+        new_max = tl.maximum(row_max, b_max)
+        row_sum = row_sum * tl.exp(row_max - new_max) + tl.sum(tl.where(mask, tl.exp(z_masked - new_max), 0.0), axis=0)
+        row_max = new_max
+        if RETURN_ACC:
+            block_argmax = v_start + tl.argmax(z_masked, axis=0).to(tl.int64)
+            take = b_max > best_val
+            best_val = tl.where(take, b_max, best_val)
+            best_idx = tl.where(take, block_argmax, best_idx)
+
+    lse = row_max + tl.log(row_sum)
+    tl.store(losses_ptr + row, tl.where(valid_t, lse - z_t, 0.0))
+    if RETURN_ACC:
+        tl.store(correct_ptr + row, (valid_t & (best_idx == target_idx)).to(tl.int32))
+
+    if COMPUTE_GRAD:
+        inv_denom = tl.load(inv_denom_ptr).to(tl.float32)
+        eff_scale = tl.where(valid_t, inv_denom, 0.0)
+        for v_start in range(0, vocab_size, BLOCK_V):
+            cols = v_start + tl.arange(0, BLOCK_V)
+            mask = cols < vocab_size
+            raw = tl.load(logits_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
+            if HAS_BIAS:
+                raw += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            if HAS_LOGIT_SCALE:
+                raw = raw * logit_scale
+            if HAS_SOFTCAP:
+                t = libdevice.tanh(raw * inv_softcap)
+                z = softcap * t
+            else:
+                t = raw
+                z = raw
+            p = tl.exp(z - lse)
+            dz = tl.where(cols.to(tl.int64) == target_idx, p - 1.0, p) * eff_scale
+            if HAS_SOFTCAP:
+                dz = dz * (1.0 - t * t)
+            if HAS_LOGIT_SCALE:
+                dz = dz * logit_scale
+            tl.store(logits_ptr + row_offset + cols, dz.to(logits_ptr.dtype.element_ty), mask=mask)
+
+
+def _chunk_ce_and_grad_eager(
+    logits_c: torch.Tensor,
+    bias: torch.Tensor | None,
+    targets_c: torch.Tensor,
+    *,
+    logit_scale: float | None,
+    softcap: float | None,
+    inv_denom: float,
+    compute_grad: bool,
+    return_acc: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Reference eager path for CPU or non-CUDA tensors."""
+    raw = logits_c.float()
+    if bias is not None:
+        raw = raw + bias.float()
+    if logit_scale is not None:
+        raw = raw * logit_scale
+    if softcap is not None:
+        tanh = torch.tanh(raw / softcap)
+        z = tanh * softcap
+    else:
+        tanh = None
+        z = raw
+    log_probs = F.log_softmax(z, dim=-1)
+    nll = -log_probs.gather(1, targets_c.unsqueeze(1)).squeeze(1)
+    correct = (z.argmax(dim=-1) == targets_c).to(torch.int32) if return_acc else None
+    if not compute_grad:
+        return nll, correct, None
+    probs = log_probs.exp()
+    probs.scatter_add_(1, targets_c.unsqueeze(1), torch.full_like(targets_c, -1.0, dtype=torch.float32).unsqueeze(1))
+    dz = probs * inv_denom
+    if tanh is not None:
+        dz = dz * (1.0 - tanh.square())
+    if logit_scale is not None:
+        dz = dz * logit_scale
+    return nll, correct, dz.to(logits_c.dtype)
+
+
+class _FusedSoftcappedLinearCE(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        labels: torch.Tensor,
+        num_items_in_batch: float | None,
+        hidden_scale: float | None,
+        logit_scale: float | None,
+        softcap: float | None,
+        vocab_cut: int | None,
+        ignore_index: int,
+        return_acc: bool,
+    ):
+        batch, seq_len, hidden_dim = hidden_states.shape
+        device = hidden_states.device
+        w_eff = weight if vocab_cut is None else weight[:vocab_cut]
+        b_eff = None if bias is None else (bias if vocab_cut is None else bias[:vocab_cut])
+        vocab_size = w_eff.shape[0]
+        need_x_grad = ctx.needs_input_grad[0]
+        need_w_grad = ctx.needs_input_grad[1]
+        need_b_grad = b_eff is not None and ctx.needs_input_grad[2]
+        compute_grad = need_x_grad or need_w_grad or need_b_grad
+
+        if seq_len <= 1:
+            ctx.save_for_backward()
+            ctx.has_grad = False
+            ctx.input_shapes = (hidden_states.shape, weight.shape, None if bias is None else bias.shape)
+            ctx.input_dtypes = (hidden_states.dtype, weight.dtype, None if bias is None else bias.dtype)
+            ctx.input_device = device
+            ctx.needs = (need_x_grad, need_w_grad, need_b_grad)
+            zero_loss = torch.zeros((), device=device, dtype=torch.float32)
+            zero_acc = torch.zeros((), device=device, dtype=torch.float32)
+            ctx.mark_non_differentiable(zero_acc)
+            return zero_loss, zero_acc
+
+        shift_labels = labels[:, 1:].reshape(-1)
+        active_idx = torch.nonzero(shift_labels != ignore_index, as_tuple=False).squeeze(-1)
+        n_active = int(active_idx.numel())
+        if n_active == 0:
+            ctx.save_for_backward()
+            ctx.has_grad = False
+            ctx.input_shapes = (hidden_states.shape, weight.shape, None if bias is None else bias.shape)
+            ctx.input_dtypes = (hidden_states.dtype, weight.dtype, None if bias is None else bias.dtype)
+            ctx.input_device = device
+            ctx.needs = (need_x_grad, need_w_grad, need_b_grad)
+            zero_loss = torch.zeros((), device=device, dtype=torch.float32)
+            zero_acc = torch.zeros((), device=device, dtype=torch.float32)
+            ctx.mark_non_differentiable(zero_acc)
+            return zero_loss, zero_acc
+
+        if isinstance(num_items_in_batch, torch.Tensor):
+            inv_denom = num_items_in_batch.to(device=device, dtype=torch.float32).reciprocal()
+        else:
+            denom = float(num_items_in_batch) if num_items_in_batch is not None else float(n_active)
+            inv_denom = torch.tensor(1.0 / denom, device=device, dtype=torch.float32)
+
+        shift_hidden = hidden_states[:, :-1, :].reshape(-1, hidden_dim)
+        x_active = shift_hidden.index_select(0, active_idx)
+        if hidden_scale is not None:
+            x_active = x_active * hidden_scale
+        y_active = shift_labels.index_select(0, active_idx)
+
+        chunk = _chunk_rows(n_active, vocab_size)
+        loss_sum = torch.zeros((), device=device, dtype=torch.float32)
+        correct_sum = torch.zeros((), device=device, dtype=torch.int64)
+        dx_active = torch.empty_like(x_active) if need_x_grad else None
+        dw_eff = torch.zeros_like(w_eff, dtype=torch.float32) if need_w_grad else None
+        db_eff = torch.zeros_like(b_eff, dtype=torch.float32) if need_b_grad else None
+
+        use_triton = hidden_states.is_cuda
+        has_bias = b_eff is not None
+        has_scale = logit_scale is not None
+        has_cap = softcap is not None
+        l_scale = 1.0 if logit_scale is None else float(logit_scale)
+        s_cap = 1.0 if softcap is None else float(softcap)
+        inv_cap = 1.0 / s_cap
+        bias_arg = b_eff.contiguous() if has_bias else w_eff
+
+        for start in range(0, n_active, chunk):
+            end = min(start + chunk, n_active)
+            x_c = x_active[start:end]
+            if x_c.dtype != w_eff.dtype:
+                x_c = x_c.to(w_eff.dtype)
+            y_c = y_active[start:end].contiguous()
+            m = end - start
+            logits_c = torch.matmul(x_c, w_eff.t())
+            if use_triton:
+                losses_c = torch.empty(m, device=device, dtype=torch.float32)
+                correct_c = torch.empty(m, device=device, dtype=torch.int32) if return_acc else losses_c
+                _softcapped_ce_inplace_bwd_kernel[(m,)](
+                    logits_c,
+                    bias_arg,
+                    y_c,
+                    losses_c,
+                    correct_c,
+                    inv_denom,
+                    logits_c.stride(0),
+                    vocab_size,
+                    l_scale,
+                    s_cap,
+                    inv_cap,
+                    HAS_BIAS=has_bias,
+                    HAS_LOGIT_SCALE=has_scale,
+                    HAS_SOFTCAP=has_cap,
+                    RETURN_ACC=return_acc,
+                    COMPUTE_GRAD=compute_grad,
+                    BLOCK_V=_BLOCK_V,
+                    num_warps=8,
+                )
+                dz_c = logits_c
+            else:
+                losses_c, correct_c, dz_c = _chunk_ce_and_grad_eager(
+                    logits_c,
+                    b_eff,
+                    y_c,
+                    logit_scale=logit_scale,
+                    softcap=softcap,
+                    inv_denom=inv_denom,
+                    compute_grad=compute_grad,
+                    return_acc=return_acc,
+                )
+            loss_sum += losses_c.sum()
+            if return_acc:
+                correct_sum += correct_c.sum()
+            if compute_grad:
+                if need_x_grad:
+                    dx_c = torch.matmul(dz_c, w_eff)
+                    if hidden_scale is not None:
+                        dx_c = dx_c * hidden_scale
+                    dx_active[start:end] = dx_c
+                if need_w_grad:
+                    dw_eff += torch.matmul(dz_c.t(), x_c).float()
+                if need_b_grad:
+                    db_eff += dz_c.float().sum(dim=0)
+
+        loss = loss_sum * inv_denom
+        token_acc = (correct_sum.float() / float(n_active)) if return_acc else torch.zeros((), device=device)
+
+        grad_hidden = None
+        if need_x_grad:
+            grad_hidden = torch.zeros(hidden_states.shape, device=device, dtype=hidden_states.dtype)
+            shift_len = seq_len - 1
+            full_idx = (active_idx // shift_len) * seq_len + (active_idx % shift_len)
+            grad_hidden.view(-1, hidden_dim).index_copy_(0, full_idx, dx_active)
+
+        grad_weight = None
+        if need_w_grad:
+            if vocab_cut is None:
+                grad_weight = dw_eff.to(weight.dtype)
+            else:
+                grad_weight = torch.zeros_like(weight)
+                grad_weight[:vocab_cut] = dw_eff.to(weight.dtype)
+
+        grad_bias = None
+        if need_b_grad:
+            if vocab_cut is None:
+                grad_bias = db_eff.to(bias.dtype)
+            else:
+                grad_bias = torch.zeros_like(bias)
+                grad_bias[:vocab_cut] = db_eff.to(bias.dtype)
+
+        ctx.has_grad = True
+        ctx.save_for_backward(
+            grad_hidden if grad_hidden is not None else torch.empty(0, device=device),
+            grad_weight if grad_weight is not None else torch.empty(0, device=device),
+            grad_bias if grad_bias is not None else torch.empty(0, device=device),
+        )
+        ctx.needs = (need_x_grad, need_w_grad, need_b_grad)
+        ctx.mark_non_differentiable(token_acc)
+        return loss, token_acc
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_loss: torch.Tensor, _grad_acc: torch.Tensor | None):
+        if not ctx.has_grad:
+            need_x, need_w, need_b = getattr(ctx, "needs", (False, False, False))
+            if not (need_x or need_w or need_b):
+                return (None,) * 11
+            shapes, dtypes, dev = ctx.input_shapes, ctx.input_dtypes, ctx.input_device
+            return (
+                torch.zeros(shapes[0], device=dev, dtype=dtypes[0]) if need_x else None,
+                torch.zeros(shapes[1], device=dev, dtype=dtypes[1]) if need_w else None,
+                torch.zeros(shapes[2], device=dev, dtype=dtypes[2]) if need_b else None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+
+        grad_hidden, grad_weight, grad_bias = ctx.saved_tensors
+        need_x, need_w, need_b = ctx.needs
+        gx = grad_hidden.mul_(grad_loss.to(grad_hidden.dtype)) if need_x else None
+        gw = grad_weight.mul_(grad_loss.to(grad_weight.dtype)) if need_w else None
+        gb = grad_bias.mul_(grad_loss.to(grad_bias.dtype)) if need_b else None
+        return gx, gw, gb, None, None, None, None, None, None, None, None
+
+
+def fused_linear_cross_entropy(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    num_items_in_batch: torch.Tensor | int | float | None = None,
+    hidden_scale: float | None = None,
+    logit_scale: float | None = None,
+    softcap: float | None = None,
+    vocab_cut: int | None = None,
+    ignore_index: int = LABEL_IGNORE_INDEX,
+    return_token_accuracy: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Causal next-token cross-entropy over active positions without materializing ``[B, S, V]`` logits."""
+    denom = num_items_in_batch if isinstance(num_items_in_batch, torch.Tensor) else (
+        None if num_items_in_batch is None else float(num_items_in_batch)
+    )
+    return _FusedSoftcappedLinearCE.apply(
+        hidden_states,
+        weight,
+        bias,
+        labels,
+        denom,
+        hidden_scale,
+        logit_scale,
+        softcap,
+        vocab_cut,
+        ignore_index,
+        return_token_accuracy,
+    )
+
+
+def warm_fused_linear_ce_kernel(
+    device: torch.device,
+    dtype: torch.dtype,
+    vocab_size: int,
+    *,
+    has_bias: bool = False,
+    logit_scale: float | None = None,
+    softcap: float | None = None,
+    return_acc: bool = True,
+) -> None:
+    """Compile the Triton softcapped linear-CE kernel once on a 1-row dummy buffer at model load."""
+    if device.type != "cuda":
+        return
+    logits = torch.zeros((1, vocab_size), device=device, dtype=dtype)
+    bias = torch.zeros(vocab_size, device=device, dtype=dtype) if has_bias else logits
+    targets = torch.zeros(1, device=device, dtype=torch.long)
+    losses = torch.empty(1, device=device, dtype=torch.float32)
+    correct = torch.empty(1, device=device, dtype=torch.int32)
+    inv_denom = torch.ones((), device=device, dtype=torch.float32)
+    s_cap = 1.0 if softcap is None else float(softcap)
+    _softcapped_ce_inplace_bwd_kernel[(1,)](
+        logits,
+        bias,
+        targets,
+        losses,
+        correct,
+        inv_denom,
+        logits.stride(0),
+        vocab_size,
+        1.0 if logit_scale is None else float(logit_scale),
+        s_cap,
+        1.0 / s_cap,
+        HAS_BIAS=has_bias,
+        HAS_LOGIT_SCALE=logit_scale is not None,
+        HAS_SOFTCAP=softcap is not None,
+        RETURN_ACC=return_acc,
+        COMPUTE_GRAD=True,
+        BLOCK_V=_BLOCK_V,
+        num_warps=8,
+    )

@@ -1,0 +1,122 @@
+#!/usr/bin/env python
+"""CPU equivalence tests for active-token-compacted single-pass fused softcapped linear cross-entropy."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from halo.kernels.fused_linear_ce import fused_linear_cross_entropy
+
+pytestmark = pytest.mark.cpu
+
+
+def _eager_reference(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    num_items_in_batch: int | None = None,
+    hidden_scale: float | None = None,
+    logit_scale: float | None = None,
+    softcap: float | None = None,
+    vocab_cut: int | None = None,
+):
+    h = hidden if hidden_scale is None else hidden * hidden_scale
+    w = weight if vocab_cut is None else weight[:vocab_cut]
+    b = None if bias is None else (bias if vocab_cut is None else bias[:vocab_cut])
+    logits = F.linear(h, w, b).float()
+    if logit_scale is not None:
+        logits = logits * logit_scale
+    if softcap is not None:
+        logits = torch.tanh(logits / softcap) * softcap
+    shift_logits = logits[:, :-1, :].reshape(-1, logits.shape[-1])
+    shift_labels = labels[:, 1:].reshape(-1)
+    mask = shift_labels != -100
+    if not mask.any():
+        return (logits.sum() * 0.0), torch.zeros(())
+    if num_items_in_batch is not None:
+        loss = F.cross_entropy(shift_logits, shift_labels, ignore_index=-100, reduction="sum") / float(
+            num_items_in_batch
+        )
+    else:
+        loss = F.cross_entropy(shift_logits, shift_labels, ignore_index=-100, reduction="mean")
+    acc = ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum().float() / mask.sum().float()
+    return loss, acc
+
+
+@pytest.mark.parametrize(
+    ("logit_scale", "softcap", "hidden_scale", "vocab_cut", "use_bias", "train_weight", "num_items"),
+    [
+        (0.196, 20.0, None, None, False, False, None),
+        (0.196, 20.0, None, None, False, True, 40),
+        (None, None, 0.5, 96, True, True, None),
+        (0.5, None, None, None, False, False, None),
+    ],
+)
+def test_fused_linear_ce_matches_eager_forward_and_backward(
+    logit_scale, softcap, hidden_scale, vocab_cut, use_bias, train_weight, num_items
+):
+    torch.manual_seed(7)
+    batch, seq_len, hidden_dim, vocab = 2, 19, 32, 128
+    h_ref = torch.randn(batch, seq_len, hidden_dim, dtype=torch.float32, requires_grad=True)
+    w_ref = torch.randn(vocab, hidden_dim, dtype=torch.float32, requires_grad=train_weight)
+    b_ref = torch.randn(vocab, dtype=torch.float32, requires_grad=train_weight) if use_bias else None
+
+    h_fused = h_ref.detach().clone().requires_grad_(True)
+    w_fused = w_ref.detach().clone().requires_grad_(train_weight)
+    b_fused = b_ref.detach().clone().requires_grad_(train_weight) if use_bias else None
+
+    eff_vocab = vocab if vocab_cut is None else vocab_cut
+    labels = torch.randint(0, eff_vocab, (batch, seq_len))
+    labels[:, :5] = -100
+    labels[1, 12:15] = -100
+
+    loss_ref, acc_ref = _eager_reference(
+        h_ref,
+        w_ref,
+        labels,
+        bias=b_ref,
+        num_items_in_batch=num_items,
+        hidden_scale=hidden_scale,
+        logit_scale=logit_scale,
+        softcap=softcap,
+        vocab_cut=vocab_cut,
+    )
+    loss_ref.backward()
+
+    loss_fused, acc_fused = fused_linear_cross_entropy(
+        h_fused,
+        w_fused,
+        labels,
+        bias=b_fused,
+        num_items_in_batch=num_items,
+        hidden_scale=hidden_scale,
+        logit_scale=logit_scale,
+        softcap=softcap,
+        vocab_cut=vocab_cut,
+    )
+    loss_fused.backward()
+
+    torch.testing.assert_close(loss_fused, loss_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(acc_fused, acc_ref, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(h_fused.grad, h_ref.grad, atol=1e-5, rtol=1e-5)
+    if train_weight:
+        torch.testing.assert_close(w_fused.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
+        if use_bias:
+            torch.testing.assert_close(b_fused.grad, b_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_fused_linear_ce_handles_all_masked_labels():
+    h = torch.randn(2, 8, 16, requires_grad=True)
+    w = torch.randn(32, 16, requires_grad=False)
+    labels = torch.full((2, 8), -100, dtype=torch.long)
+    loss, acc = fused_linear_cross_entropy(h, w, labels, logit_scale=0.196, softcap=20.0)
+    loss.backward()
+    assert float(loss.detach()) == 0.0
+    assert float(acc.detach()) == 0.0
+    assert torch.equal(h.grad, torch.zeros_like(h))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

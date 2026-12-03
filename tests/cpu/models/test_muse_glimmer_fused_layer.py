@@ -1,0 +1,380 @@
+#!/usr/bin/env python
+"""CPU equivalence tests for Muse Glimmer's fused whole-layer LoRA autograd, horizontal weight packing, and adaptive
+multi-tier rematerialization across all four tiers and both RoPE/NoPE layer kinds."""
+
+import copy
+
+import pytest
+import torch
+from datasets import Dataset
+from peft import LoraConfig, get_peft_model
+from trl import SFTConfig
+
+from halo.distributed.parallelism_config import ParallelismConfig
+from halo.kernels.muse_glimmer import stateless_dropout
+from halo.models.families.muse_glimmer import (
+    TIER_ATTN_KEPT_DOWN_EXEMPT,
+    TIER_DOWN_EXEMPT_CKPT,
+    TIER_FULL_CKPT,
+    TIER_FULL_SAVE,
+    _is_unpadded_contiguous_batch,
+    _offloadable_vision_submodules,
+    apply_muse_glimmer_patches,
+    resolve_layer_tiers,
+    run_fused_decoder_layer,
+)
+from halo.models.segment_markers import single_row_varlen_kwargs
+from halo.trainers.sft import DistributedSFTTrainer
+from tests.common.equivalence.cp_equivalence import reference_flash_attn
+from tests.common.offline_grpo import make_offline_tokenizer
+from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
+
+pytestmark = pytest.mark.cpu
+
+_FAMILY = TINY_DENSE_FAMILIES["muse_glimmer"]
+_LORA_REGEX = (
+    r".*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
+)
+
+
+def _reference_attn_callable(q, k, v, scaling, window_size):
+    return reference_flash_attn(q, k, v, softmax_scale=scaling, causal=True, window_size=window_size)
+
+
+def _build_peft_tiny_model(lora_dropout: float = 0.0):
+    torch.manual_seed(11)
+    base = tiny_family_model(_FAMILY).float().train()
+    base.config._attn_implementation = base.config.text_config._attn_implementation = "eager"
+    cfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=lora_dropout, target_modules=_LORA_REGEX, bias="none")
+    model = get_peft_model(base, cfg)
+    # Give lora_B non-zero values so every LoRA backward term (dA, dB, dX_lora) is strictly exercised.
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "lora_B" in name:
+                param.normal_(mean=0.0, std=0.05)
+    return model
+
+
+@pytest.mark.parametrize("tier", [TIER_FULL_SAVE, TIER_ATTN_KEPT_DOWN_EXEMPT, TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT])
+@pytest.mark.parametrize("layer_idx", [0, 3])
+def test_fused_layer_matches_stock_forward_and_all_lora_gradients(tier, layer_idx):
+    ref_model = _build_peft_tiny_model()
+    fused_model = copy.deepcopy(ref_model)
+
+    ref_lm = ref_model.base_model.model.model.language_model
+    fused_lm = fused_model.base_model.model.model.language_model
+    ref_layer = ref_lm.layers[layer_idx]
+    fused_layer = fused_lm.layers[layer_idx]
+    use_rope = bool(ref_lm.config.layer_rope_theta[layer_idx])
+
+    torch.manual_seed(19)
+    batch, seq_len, hidden = 2, 16, ref_lm.config.hidden_size
+    x_ref = torch.randn(batch, seq_len, hidden, requires_grad=True)
+    x_fused = x_ref.detach().clone().requires_grad_(True)
+    pos_ids = torch.arange(seq_len).unsqueeze(0)
+    pos_emb = ref_lm.rotary_emb(x_ref, pos_ids) if use_rope else None
+
+    # Build exact causal / sliding-window mask for stock SDPA reference.
+    idx = torch.arange(seq_len)
+    mask = idx[None, :] <= idx[:, None]
+    if ref_layer.self_attn.sliding_window is not None:
+        mask = mask & ((idx[:, None] - idx[None, :]) < ref_layer.self_attn.sliding_window)
+    attn_mask = torch.where(mask, 0.0, torch.finfo(torch.float32).min).view(1, 1, seq_len, seq_len)
+
+    out_ref = ref_layer(x_ref, position_embeddings=pos_emb, attention_mask=attn_mask, position_ids=pos_ids)
+    out_fused = run_fused_decoder_layer(fused_layer, x_fused, pos_emb, _reference_attn_callable, tier)
+    assert out_fused is not None
+
+    torch.testing.assert_close(out_fused, out_ref, atol=2e-5, rtol=2e-5)
+
+    grad_out = torch.randn_like(out_ref)
+    out_ref.backward(grad_out)
+    out_fused.backward(grad_out)
+
+    torch.testing.assert_close(x_fused.grad, x_ref.grad, atol=3e-5, rtol=3e-5)
+    checked = 0
+    for (name_r, p_r), (name_f, p_f) in zip(
+        ref_layer.named_parameters(), fused_layer.named_parameters(), strict=True
+    ):
+        assert name_r == name_f
+        if p_r.requires_grad:
+            assert p_f.grad is not None, f"missing grad on {name_f}"
+            torch.testing.assert_close(p_f.grad, p_r.grad, atol=5e-4, rtol=3e-4, msg=lambda m: f"{name_f}: {m}")
+            cos = torch.nn.functional.cosine_similarity(p_f.grad.flatten(), p_r.grad.flatten(), dim=0).item()
+            assert cos >= 0.999999, f"{name_f}: grad cosine {cos} < 0.999999"
+            checked += 1
+        else:
+            assert p_f.grad is None
+            # Verify zero-copy packed views retain bit-identical base weights for state_dict/save.
+            assert torch.equal(p_f.data, p_r.data), f"base weight mismatch on {name_f}"
+    assert checked == 14
+
+
+def test_resolve_layer_tiers_prioritizes_nope_and_respects_budget():
+    layer_types = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"] * 13
+    kwargs = {
+        "hidden_size": 6656,
+        "q_dim": 4096,
+        "kv_dim": 256,
+        "inter_dim": 19968,
+        "n_q_heads": 32,
+        "element_size": 2,
+    }
+    # 4096x1 with 62 GiB budget: all 52 layers fit in Tier 0 (0% recompute).
+    tiers_4k = resolve_layer_tiers(52, layer_types, tokens=4096, available_bytes=62 * 1024**3, **kwargs)
+    assert all(t == TIER_FULL_SAVE for t in tiers_4k)
+
+    # 16384x1 with 62 GiB budget: all 52 fit in Tier 1, plus some upgraded to Tier 0 (NoPE first).
+    tiers_16k = resolve_layer_tiers(52, layer_types, tokens=16384, available_bytes=62 * 1024**3, **kwargs)
+    assert max(tiers_16k) <= TIER_ATTN_KEPT_DOWN_EXEMPT
+    assert any(t == TIER_FULL_SAVE for t in tiers_16k)
+
+    # 32768x1 with 62 GiB budget: all 13 NoPE full-attention layers get Tier 1 before SWA layers.
+    tiers_32k = resolve_layer_tiers(52, layer_types, tokens=32768, available_bytes=62 * 1024**3, **kwargs)
+    nope_tiers = [tiers_32k[i] for i, kind in enumerate(layer_types) if kind == "full_attention"]
+    swa_tiers = [tiers_32k[i] for i, kind in enumerate(layer_types) if kind != "full_attention"]
+    assert all(t <= TIER_ATTN_KEPT_DOWN_EXEMPT for t in nope_tiers)
+    assert max(nope_tiers) <= max(swa_tiers)
+
+
+def test_distributed_sft_trainer_fused_head_matches_stock_on_tiny_muse_glimmer(tmp_path, monkeypatch):
+    ref_model = _build_peft_tiny_model()
+    fused_model = copy.deepcopy(ref_model)
+    vocab = ref_model.config.text_config.vocab_size
+    torch.manual_seed(23)
+    input_ids = torch.randint(0, vocab, (2, 16))
+    labels = input_ids.clone()
+    labels[:, :5] = -100
+    attention_mask = torch.ones_like(input_ids)
+    stand_in = Dataset.from_dict({"input_ids": input_ids.tolist(), "labels": labels.tolist()})
+
+    def _make_trainer(model, flag: str):
+        monkeypatch.setenv("HALO_FUSED_SFT_HEAD", flag)
+        args = SFTConfig(
+            output_dir=str(tmp_path / f"run_{flag}"),
+            use_cpu=True,
+            bf16=False,
+            report_to="none",
+            use_liger_kernel=False,
+            dataset_kwargs={"skip_prepare_dataset": True},
+        )
+        return DistributedSFTTrainer(
+            model=model,
+            args=args,
+            train_dataset=stand_in,
+            processing_class=make_offline_tokenizer(),
+            parallelism_config=ParallelismConfig(),
+        )
+
+    ref_trainer = _make_trainer(ref_model, "0")
+    assert ref_trainer._resolve_fused_sft_projected(ref_model) is None
+    batch_ref = {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}
+    num_items = (labels[:, 1:] != -100).sum()
+    loss_ref = ref_trainer.compute_loss(ref_model, batch_ref, num_items_in_batch=num_items)
+    loss_ref.backward()
+
+    fused_trainer = _make_trainer(fused_model, "1")
+    assert fused_trainer._resolve_fused_sft_projected(fused_model) is not None
+    batch_fused = {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}
+    loss_fused = fused_trainer.compute_loss(fused_model, batch_fused, num_items_in_batch=num_items)
+    loss_fused.backward()
+
+    torch.testing.assert_close(loss_fused, loss_ref, atol=1e-5, rtol=1e-5)
+    for (n_r, p_r), (n_f, p_f) in zip(ref_model.named_parameters(), fused_model.named_parameters(), strict=True):
+        assert n_r == n_f
+        if p_r.requires_grad:
+            assert p_f.grad is not None, f"missing grad on {n_f}"
+            torch.testing.assert_close(p_f.grad, p_r.grad, atol=2e-5, rtol=2e-5, msg=lambda m: f"{n_f}: {m}")
+
+
+@pytest.mark.parametrize("tier", [TIER_ATTN_KEPT_DOWN_EXEMPT, TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT])
+def test_token_tiled_mlp_matches_stock_and_two_adamw_steps_invalidate_lora_cache(tier):
+    ref_model = _build_peft_tiny_model()
+    fused_model = copy.deepcopy(ref_model)
+    ref_lm = ref_model.base_model.model.model.language_model
+    fused_lm = fused_model.base_model.model.model.language_model
+    ref_layer, fused_layer = ref_lm.layers[0], fused_lm.layers[0]
+    opt_ref = torch.optim.AdamW([p for p in ref_layer.parameters() if p.requires_grad], lr=1e-2)
+    opt_fus = torch.optim.AdamW([p for p in fused_layer.parameters() if p.requires_grad], lr=1e-2)
+
+    batch, seq_len, hidden = 2, 16, ref_lm.config.hidden_size
+    pos_ids = torch.arange(seq_len).unsqueeze(0)
+    idx = torch.arange(seq_len)
+    mask = idx[None, :] <= idx[:, None]
+    if ref_layer.self_attn.sliding_window is not None:
+        mask = mask & ((idx[:, None] - idx[None, :]) < ref_layer.self_attn.sliding_window)
+    attn_mask = torch.where(mask, 0.0, torch.finfo(torch.float32).min).view(1, 1, seq_len, seq_len)
+
+    for step in range(2):
+        torch.manual_seed(31 + step)
+        x_ref = torch.randn(batch, seq_len, hidden, requires_grad=True)
+        x_fus = x_ref.detach().clone().requires_grad_(True)
+        pos_emb = ref_lm.rotary_emb(x_ref, pos_ids)
+        opt_ref.zero_grad()
+        opt_fus.zero_grad()
+        out_r = ref_layer(x_ref, position_embeddings=pos_emb, attention_mask=attn_mask, position_ids=pos_ids)
+        out_f = run_fused_decoder_layer(fused_layer, x_fus, pos_emb, _reference_attn_callable, tier, mlp_tile=8)
+        torch.testing.assert_close(out_f, out_r, atol=5e-5, rtol=5e-5)
+        go = torch.randn_like(out_r)
+        out_r.backward(go)
+        out_f.backward(go)
+        torch.testing.assert_close(x_fus.grad, x_ref.grad, atol=5e-5, rtol=5e-5)
+        opt_ref.step()
+        opt_fus.step()
+
+    for (nr, pr), (nf, pf) in zip(ref_layer.named_parameters(), fused_layer.named_parameters(), strict=True):
+        if pr.requires_grad:
+            torch.testing.assert_close(pf, pr, atol=2e-4, rtol=2e-4, msg=lambda m: f"{nf}: {m}")
+
+
+def test_apply_patches_idempotent_and_vision_submodules_keep_first_param():
+    apply_muse_glimmer_patches()
+    apply_muse_glimmer_patches()
+    model = _build_peft_tiny_model()
+    composite = model.base_model.model.model
+    mods = _offloadable_vision_submodules(composite)
+    assert mods is not None and len(mods) >= 1
+    first_param = next(model.parameters())
+    offload_param_ids = {id(p) for mod in mods for p in mod.parameters()}
+    assert id(first_param) not in offload_param_ids
+
+
+def _drop_with_mask(x: torch.Tensor, p: float, seed: int) -> torch.Tensor:
+    mask = stateless_dropout(torch.ones_like(x), p, seed)
+    return x * mask
+
+
+def _eager_layer_with_stateless_dropout(layer, x, pos_emb, attn_fn, p: float, seeds: tuple[int, int, int, int]):
+    seed_qkv, seed_o, seed_gu, seed_d = seeds
+    batch, seq_len, hidden = x.shape
+    tokens = batch * seq_len
+    attn, mlp = layer.self_attn, layer.mlp
+    h1 = layer.input_layernorm(x).reshape(tokens, hidden)
+    h1_d = _drop_with_mask(h1, p, seed_qkv)
+
+    def _lora(mod, base_in, lora_in):
+        ad = mod.active_adapters[0]
+        return mod.base_layer(base_in) + mod.lora_B[ad](mod.lora_A[ad](lora_in)) * mod.scaling[ad]
+
+    q = _lora(attn.q_proj, h1, h1_d).view(batch, seq_len, -1, attn.head_dim)
+    k = _lora(attn.k_proj, h1, h1_d).view(batch, seq_len, -1, attn.head_dim)
+    v = _lora(attn.v_proj, h1, h1_d).view(batch, seq_len, -1, attn.head_dim)
+    q = attn.qk_norm(q) * attn.qk_scale_factor
+    k = attn.qk_norm(k)
+    if pos_emb is not None:
+        cos, sin = pos_emb
+        half = attn.head_dim // 2
+        c = cos.unsqueeze(2)[..., :half]
+        s = sin.unsqueeze(2)[..., :half]
+        q = torch.cat((q[..., :half] * c - q[..., half:] * s, q[..., half:] * c + q[..., :half] * s), dim=-1)
+        k = torch.cat((k[..., :half] * c - k[..., half:] * s, k[..., half:] * c + k[..., :half] * s), dim=-1)
+    win = (attn.sliding_window - 1, attn.sliding_window - 1) if (attn.sliding_window and seq_len > attn.sliding_window) else (-1, -1)
+    a_out = attn_fn(q, k, v, attn.scaling, win).reshape(tokens, -1)
+    gated = a_out * torch.sigmoid(attn.gate_proj(h1))
+    y_o = _lora(attn.o_proj, gated, _drop_with_mask(gated, p, seed_o)).view(batch, seq_len, hidden)
+    x_mid = x + layer.post_attention_layernorm(y_o)
+    h2 = layer.pre_feedforward_layernorm(x_mid).reshape(tokens, hidden)
+    h2_d = _drop_with_mask(h2, p, seed_gu)
+    g = _lora(mlp.gate_proj, h2, h2_d)
+    u = _lora(mlp.up_proj, h2, h2_d)
+    sw = torch.nn.functional.silu(g) * u
+    y_down = _lora(mlp.down_proj, sw, _drop_with_mask(sw, p, seed_d)).view(batch, seq_len, hidden)
+    return x_mid + layer.post_feedforward_layernorm(y_down)
+
+
+@pytest.mark.parametrize("tier", [TIER_FULL_SAVE, TIER_ATTN_KEPT_DOWN_EXEMPT, TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT])
+@pytest.mark.parametrize("layer_idx", [0, 3])
+def test_lora_dropout_exact_autograd_and_tier_equivalence(tier, layer_idx):
+    p = 0.25
+    seeds = (101, 202, 303, 404)
+    ref_model = _build_peft_tiny_model(lora_dropout=p)
+    fused_model = copy.deepcopy(ref_model)
+    ref_lm = ref_model.base_model.model.model.language_model
+    fused_lm = fused_model.base_model.model.model.language_model
+    use_rope = bool(ref_lm.config.layer_rope_theta[layer_idx])
+
+    torch.manual_seed(77)
+    x_ref = torch.randn(2, 12, ref_lm.config.hidden_size, requires_grad=True)
+    x_fus = x_ref.detach().clone().requires_grad_(True)
+    pos_ids = torch.arange(12).unsqueeze(0)
+    pos_emb = ref_lm.rotary_emb(x_ref, pos_ids) if use_rope else None
+
+    out_r = _eager_layer_with_stateless_dropout(
+        ref_lm.layers[layer_idx], x_ref, pos_emb, _reference_attn_callable, p, seeds
+    )
+    out_f = run_fused_decoder_layer(
+        fused_lm.layers[layer_idx], x_fus, pos_emb, _reference_attn_callable, tier, dropout_seeds=seeds
+    )
+    assert out_f is not None
+    torch.testing.assert_close(out_f, out_r, atol=5e-5, rtol=5e-5)
+
+    go = torch.randn_like(out_r)
+    out_r.backward(go)
+    out_f.backward(go)
+    torch.testing.assert_close(x_fus.grad, x_ref.grad, atol=5e-5, rtol=5e-5)
+    for (nr, pr), (nf, pf) in zip(
+        ref_lm.layers[layer_idx].named_parameters(), fused_lm.layers[layer_idx].named_parameters(), strict=True
+    ):
+        assert nr == nf
+        if pr.requires_grad:
+            assert pf.grad is not None, f"missing grad on {nf}"
+            torch.testing.assert_close(pf.grad, pr.grad, atol=6e-4, rtol=5e-4, msg=lambda m: f"{nf}: {m}")
+            rel_l2 = (pf.grad - pr.grad).norm().item() / (pr.grad.norm().item() + 1e-12)
+            assert rel_l2 < 2e-4, f"{nf}: grad rel_l2 {rel_l2} >= 2e-4"
+            cos = torch.nn.functional.cosine_similarity(pf.grad.flatten(), pr.grad.flatten(), dim=0).item()
+            assert cos >= 0.999999, f"{nf}: grad cosine {cos} < 0.999999"
+
+
+def test_lora_dropout_tiled_mlp_matches_across_tiers():
+    p = 0.25
+    seeds = (17, 29, 43, 61)
+    base_model = _build_peft_tiny_model(lora_dropout=p)
+    torch.manual_seed(88)
+    x0 = torch.randn(2, 16, base_model.base_model.model.model.language_model.config.hidden_size)
+    pos_ids = torch.arange(16).unsqueeze(0)
+    pos_emb = base_model.base_model.model.model.language_model.rotary_emb(x0, pos_ids)
+    go = torch.randn_like(x0)
+
+    results = {}
+    for tier in (TIER_ATTN_KEPT_DOWN_EXEMPT, TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT):
+        m = copy.deepcopy(base_model)
+        layer = m.base_model.model.model.language_model.layers[0]
+        x = x0.detach().clone().requires_grad_(True)
+        out = run_fused_decoder_layer(layer, x, pos_emb, _reference_attn_callable, tier, mlp_tile=8, dropout_seeds=seeds)
+        assert out is not None
+        out.backward(go)
+        grads = {n: p_.grad.clone() for n, p_ in layer.named_parameters() if p_.requires_grad}
+        results[tier] = (out.detach(), x.grad.clone(), grads)
+
+    out_ref, dx_ref, grads_ref = results[TIER_ATTN_KEPT_DOWN_EXEMPT]
+    for tier in (TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT):
+        out_t, dx_t, grads_t = results[tier]
+        torch.testing.assert_close(out_t, out_ref, atol=5e-5, rtol=5e-5)
+        torch.testing.assert_close(dx_t, dx_ref, atol=5e-5, rtol=5e-5)
+        for name, g_ref in grads_ref.items():
+            torch.testing.assert_close(grads_t[name], g_ref, atol=5e-5, rtol=5e-5, msg=lambda m: f"tier {tier} {name}: {m}")
+
+
+def test_unpadded_contiguous_batch_accepts_single_doc_varlen_and_rejects_packed():
+    batch_dict = {"input_ids": torch.ones(1, 16, dtype=torch.long), "attention_mask": torch.ones(1, 16, dtype=torch.long)}
+    varlen = single_row_varlen_kwargs(batch_dict)
+    ok, reason = _is_unpadded_contiguous_batch(batch_dict["attention_mask"], None, varlen, batch=1, seq_len=16)
+    assert ok and reason is None
+
+    # Multi-document packed row must be rejected.
+    packed = {"cu_seq_lens_q": torch.tensor([0, 8, 16], dtype=torch.int32), "max_length_q": 8}
+    ok_p, _ = _is_unpadded_contiguous_batch(None, None, packed, batch=1, seq_len=16)
+    assert not ok_p
+
+    # Truncated single document must be rejected.
+    trunc = {"cu_seq_lens_q": torch.tensor([0, 14], dtype=torch.int32), "max_length_q": 14}
+    ok_t, _ = _is_unpadded_contiguous_batch(None, None, trunc, batch=1, seq_len=16)
+    assert not ok_t
+
+    # Batch > 1 with varlen must be rejected.
+    ok_b2, _ = _is_unpadded_contiguous_batch(None, None, varlen, batch=2, seq_len=16)
+    assert not ok_b2
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

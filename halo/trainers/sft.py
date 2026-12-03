@@ -1,21 +1,32 @@
 """TRL's SFTTrainer under the trainer spine, with tree packing, router aux-loss weighting, the CP loss and its own loss
 metrics, folded across the world once per log."""
 
+import functools
 import inspect
 import logging
 from functools import cached_property
+from types import SimpleNamespace
 from typing import ClassVar
 
 import datasets
 import torch
 from transformers import Trainer
 from trl import SFTTrainer
+from trl.models.utils import _ForwardRedirection
 from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
+from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
+from halo.kernels.fused_linear_ce import (
+    fused_linear_cross_entropy,
+    fused_sft_head_enabled,
+    warm_fused_linear_ce_kernel,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.head_transform import HeadTransform, resolve_head_transform
+from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
@@ -24,6 +35,8 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.head_projection import resolve_output_embedding
+from halo.trainers.hidden_state_forward import ProjectedModel, reject_backbone_without_image_inputs
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -148,6 +161,108 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self._fused_sft_projected_cache: dict[int, ProjectedModel | None] = {}
+        self._fused_head_transforms: dict[int, HeadTransform] = {}
+        self._warm_fused_sft_head()
+
+    @property
+    def _fused_forward_redirection(self) -> _ForwardRedirection:
+        fr = getattr(self, "_forward_redirection", None)
+        if fr is None:
+            fr = _ForwardRedirection()
+            self._forward_redirection = fr
+        return fr
+
+    def _warm_fused_sft_head(self) -> None:
+        if self.model is None:
+            return
+        projected = self._resolve_fused_sft_projected(self.model)
+        if projected is None:
+            return
+        weight = projected.head.linear.weight
+        if not weight.is_cuda:
+            return
+        transform = projected.head.transform
+        vocab_size = transform.vocab_size if transform.vocab_size is not None else weight.shape[0]
+        warm_fused_linear_ce_kernel(
+            weight.device,
+            weight.dtype,
+            vocab_size,
+            has_bias=getattr(projected.head.linear, "bias", None) is not None,
+            logit_scale=transform.logit_scale,
+            softcap=transform.softcap,
+            return_acc=True,
+        )
+
+    def _resolve_fused_sft_projected(self, model) -> ProjectedModel | None:
+        config = self.parallelism_config
+        if (
+            not fused_sft_head_enabled()
+            or self.args.use_liger_kernel
+            or self.LOSS_READS_LOGITS
+            or self.aux_loss_enabled
+            or self.label_smoother is not None
+            or self.compute_loss_func is not None
+            or getattr(self.args, "loss_type", "nll") != "nll"
+            or config.is_cp_mode
+            or config.is_tp_mode
+            or config.is_pp_mode
+        ):
+            return None
+        base = base_transformers_model(model)
+        if base._forward_hooks:
+            return None
+        key = id(base)
+        if key in self._fused_sft_projected_cache:
+            return self._fused_sft_projected_cache[key]
+        try:
+            reject_backbone_without_image_inputs(model)
+            backbone = hidden_state_backbone(model)
+            if key not in self._fused_head_transforms:
+                self._fused_head_transforms[key] = resolve_head_transform(base)
+            head = resolve_output_embedding(model, self._fused_head_transforms[key])
+            projected = None if (backbone is None or head.tuner is not None) else ProjectedModel(backbone, head)
+        except (TypeError, ValueError):
+            projected = None
+        self._fused_sft_projected_cache[key] = projected
+        return projected
+
+    def _fused_sft_head_forward(
+        self, projected: ProjectedModel, labels: torch.Tensor, num_items_in_batch, **backbone_inputs
+    ):
+        bump_forward_generation()
+        hidden = projected.backbone(**{**backbone_inputs, "use_cache": False}).last_hidden_state
+        head_proj = projected.head.projector()
+        loss, token_acc = fused_linear_cross_entropy(
+            hidden,
+            head_proj.weight,
+            labels,
+            bias=head_proj.bias,
+            num_items_in_batch=num_items_in_batch,
+            hidden_scale=head_proj.transform.hidden_scale,
+            logit_scale=head_proj.transform.logit_scale,
+            softcap=head_proj.transform.softcap,
+            return_token_accuracy=True,
+        )
+        if self.model_accepts_loss_kwargs and num_items_in_batch is not None and self.args.average_tokens_across_devices:
+            if self.args.n_gpu > 1:
+                loss = loss * self.args.n_gpu
+            else:
+                loss = loss * (self.accelerator.num_processes // self.get_tp_size())
+        return SimpleNamespace(loss=loss, logits=None, token_accuracy=token_acc)
+
+    def _can_use_fused_sft_head(
+        self, model, inputs, labels, *, return_outputs: bool, prediction_loss_only: bool | None
+    ) -> ProjectedModel | None:
+        if labels is None or inputs.get("output_hidden_states") or inputs.get("output_attentions"):
+            return None
+        if return_outputs and not (
+            prediction_loss_only is True
+            and self.compute_metrics is None
+            and self.preprocess_logits_for_metrics is None
+        ):
+            return None
+        return self._resolve_fused_sft_projected(model)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -164,6 +279,28 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if cp_shard is not None:
             # No num_items_in_batch: per-token loss scaling is wrong under CP.
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
+        elif (
+            projected := self._can_use_fused_sft_head(
+                model, inputs, labels, return_outputs=return_outputs, prediction_loss_only=prediction_loss_only
+            )
+        ) is not None:
+            tree_plan = inputs.get(TREE_ATTENTION_KEY)
+            backbone_inputs = {k: v for k, v in inputs.items() if k != "labels"}
+            effective_num_items = num_items_in_batch if self.model_accepts_loss_kwargs else None
+            fused_fn = functools.partial(
+                self._fused_sft_head_forward,
+                projected=projected,
+                labels=labels,
+                num_items_in_batch=effective_num_items,
+            )
+            with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
+                outputs = self._fused_forward_redirection(
+                    model,
+                    self.accelerator.unwrap_model(model),
+                    fused_fn,
+                    **backbone_inputs,
+                )
+            loss = outputs.loss
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
