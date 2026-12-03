@@ -118,5 +118,31 @@ def test_fused_linear_ce_handles_all_masked_labels():
     assert torch.equal(h.grad, torch.zeros_like(h))
 
 
+def test_fused_linear_ce_saturated_softcap_precomputed_active_and_grad_scale():
+    torch.manual_seed(41)
+    batch, seq_len, hidden_dim, vocab = 2, 16, 32, 128
+    # Scale inputs so |raw * logit_scale / softcap| reaches >= 3.0 (saturated tanh regime).
+    h_ref = (torch.randn(batch, seq_len, hidden_dim) * 8.0).requires_grad_(True)
+    w_ref = (torch.randn(vocab, hidden_dim) * 1.5).requires_grad_(True)
+    h_fus = h_ref.detach().clone().requires_grad_(True)
+    w_fus = w_ref.detach().clone().requires_grad_(True)
+    labels = torch.randint(0, vocab, (batch, seq_len))
+    labels[:, :4] = -100
+    active_idx = torch.nonzero(labels[:, 1:].reshape(-1) != -100, as_tuple=False).squeeze(-1)
+
+    loss_r, acc_r = _eager_reference(h_ref, w_ref, labels, logit_scale=0.196, softcap=20.0)
+    (loss_r * 3.5).backward()
+
+    loss_f, acc_f = fused_linear_cross_entropy(
+        h_fus, w_fus, labels, logit_scale=0.196, softcap=20.0, active_indices=active_idx
+    )
+    (loss_f * 3.5).backward()
+
+    torch.testing.assert_close(loss_f, loss_r, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(acc_f, acc_r, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(h_fus.grad, h_ref.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(w_fus.grad, w_ref.grad, atol=1e-4, rtol=1e-4)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -180,6 +180,7 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         vocab_cut: int | None,
         ignore_index: int,
         return_acc: bool,
+        active_indices: torch.Tensor | None,
     ):
         batch, seq_len, hidden_dim = hidden_states.shape
         device = hidden_states.device
@@ -204,7 +205,10 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
             return zero_loss, zero_acc
 
         shift_labels = labels[:, 1:].reshape(-1)
-        active_idx = torch.nonzero(shift_labels != ignore_index, as_tuple=False).squeeze(-1)
+        if active_indices is not None:
+            active_idx = active_indices.to(device=device, non_blocking=True)
+        else:
+            active_idx = torch.nonzero(shift_labels != ignore_index, as_tuple=False).squeeze(-1)
         n_active = int(active_idx.numel())
         if n_active == 0:
             ctx.save_for_backward()
@@ -345,12 +349,13 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         if not ctx.has_grad:
             need_x, need_w, need_b = getattr(ctx, "needs", (False, False, False))
             if not (need_x or need_w or need_b):
-                return (None,) * 11
+                return (None,) * 12
             shapes, dtypes, dev = ctx.input_shapes, ctx.input_dtypes, ctx.input_device
             return (
                 torch.zeros(shapes[0], device=dev, dtype=dtypes[0]) if need_x else None,
                 torch.zeros(shapes[1], device=dev, dtype=dtypes[1]) if need_w else None,
                 torch.zeros(shapes[2], device=dev, dtype=dtypes[2]) if need_b else None,
+                None,
                 None,
                 None,
                 None,
@@ -366,7 +371,7 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         gx = grad_hidden.mul_(grad_loss.to(grad_hidden.dtype)) if need_x else None
         gw = grad_weight.mul_(grad_loss.to(grad_weight.dtype)) if need_w else None
         gb = grad_bias.mul_(grad_loss.to(grad_bias.dtype)) if need_b else None
-        return gx, gw, gb, None, None, None, None, None, None, None, None
+        return gx, gw, gb, None, None, None, None, None, None, None, None, None
 
 
 def fused_linear_cross_entropy(
@@ -382,6 +387,7 @@ def fused_linear_cross_entropy(
     vocab_cut: int | None = None,
     ignore_index: int = LABEL_IGNORE_INDEX,
     return_token_accuracy: bool = True,
+    active_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Causal next-token cross-entropy over active positions without materializing ``[B, S, V]`` logits."""
     denom = num_items_in_batch if isinstance(num_items_in_batch, torch.Tensor) else (
@@ -399,6 +405,7 @@ def fused_linear_cross_entropy(
         vocab_cut,
         ignore_index,
         return_token_accuracy,
+        active_indices,
     )
 
 

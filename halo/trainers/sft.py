@@ -231,6 +231,13 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self, projected: ProjectedModel, labels: torch.Tensor, num_items_in_batch, **backbone_inputs
     ):
         bump_forward_generation()
+        # Precompute active shifted positions before enqueuing the backbone so CUDA nonzero never drains the
+        # full decoder forward launch queue mid-step.
+        active_indices = (
+            torch.nonzero(labels[:, 1:].reshape(-1) != LABEL_IGNORE_INDEX, as_tuple=False).squeeze(-1)
+            if labels.ndim == 2 and labels.shape[1] > 1
+            else None
+        )
         hidden = projected.backbone(**{**backbone_inputs, "use_cache": False}).last_hidden_state
         head_proj = projected.head.projector()
         loss, token_acc = fused_linear_cross_entropy(
@@ -243,6 +250,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             logit_scale=head_proj.transform.logit_scale,
             softcap=head_proj.transform.softcap,
             return_token_accuracy=True,
+            active_indices=active_indices,
         )
         if self.model_accepts_loss_kwargs and num_items_in_batch is not None and self.args.average_tokens_across_devices:
             if self.args.n_gpu > 1:

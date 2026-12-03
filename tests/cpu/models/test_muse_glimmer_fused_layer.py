@@ -239,26 +239,27 @@ def test_apply_patches_idempotent_and_vision_submodules_keep_first_param():
     assert id(first_param) not in offload_param_ids
 
 
-def _drop_with_mask(x: torch.Tensor, p: float, seed: int) -> torch.Tensor:
-    mask = stateless_dropout(torch.ones_like(x), p, seed)
+def _drop_with_mask(x: torch.Tensor, p: float, seed: int, *, base_row: int = 0) -> torch.Tensor:
+    mask = stateless_dropout(torch.ones_like(x), p, seed, base_row=base_row)
     return x * mask
 
 
-def _eager_layer_with_stateless_dropout(layer, x, pos_emb, attn_fn, p: float, seeds: tuple[int, int, int, int]):
-    seed_qkv, seed_o, seed_gu, seed_d = seeds
+def _eager_layer_with_stateless_dropout(
+    layer, x, pos_emb, attn_fn, p: float, seeds: tuple[int, int, int, int, int, int, int]
+):
+    seed_q, seed_k, seed_v, seed_o, seed_g, seed_u, seed_d = seeds
     batch, seq_len, hidden = x.shape
     tokens = batch * seq_len
     attn, mlp = layer.self_attn, layer.mlp
     h1 = layer.input_layernorm(x).reshape(tokens, hidden)
-    h1_d = _drop_with_mask(h1, p, seed_qkv)
 
     def _lora(mod, base_in, lora_in):
         ad = mod.active_adapters[0]
         return mod.base_layer(base_in) + mod.lora_B[ad](mod.lora_A[ad](lora_in)) * mod.scaling[ad]
 
-    q = _lora(attn.q_proj, h1, h1_d).view(batch, seq_len, -1, attn.head_dim)
-    k = _lora(attn.k_proj, h1, h1_d).view(batch, seq_len, -1, attn.head_dim)
-    v = _lora(attn.v_proj, h1, h1_d).view(batch, seq_len, -1, attn.head_dim)
+    q = _lora(attn.q_proj, h1, _drop_with_mask(h1, p, seed_q)).view(batch, seq_len, -1, attn.head_dim)
+    k = _lora(attn.k_proj, h1, _drop_with_mask(h1, p, seed_k)).view(batch, seq_len, -1, attn.head_dim)
+    v = _lora(attn.v_proj, h1, _drop_with_mask(h1, p, seed_v)).view(batch, seq_len, -1, attn.head_dim)
     q = attn.qk_norm(q) * attn.qk_scale_factor
     k = attn.qk_norm(k)
     if pos_emb is not None:
@@ -274,9 +275,8 @@ def _eager_layer_with_stateless_dropout(layer, x, pos_emb, attn_fn, p: float, se
     y_o = _lora(attn.o_proj, gated, _drop_with_mask(gated, p, seed_o)).view(batch, seq_len, hidden)
     x_mid = x + layer.post_attention_layernorm(y_o)
     h2 = layer.pre_feedforward_layernorm(x_mid).reshape(tokens, hidden)
-    h2_d = _drop_with_mask(h2, p, seed_gu)
-    g = _lora(mlp.gate_proj, h2, h2_d)
-    u = _lora(mlp.up_proj, h2, h2_d)
+    g = _lora(mlp.gate_proj, h2, _drop_with_mask(h2, p, seed_g))
+    u = _lora(mlp.up_proj, h2, _drop_with_mask(h2, p, seed_u))
     sw = torch.nn.functional.silu(g) * u
     y_down = _lora(mlp.down_proj, sw, _drop_with_mask(sw, p, seed_d)).view(batch, seq_len, hidden)
     return x_mid + layer.post_feedforward_layernorm(y_down)
@@ -286,7 +286,7 @@ def _eager_layer_with_stateless_dropout(layer, x, pos_emb, attn_fn, p: float, se
 @pytest.mark.parametrize("layer_idx", [0, 3])
 def test_lora_dropout_exact_autograd_and_tier_equivalence(tier, layer_idx):
     p = 0.25
-    seeds = (101, 202, 303, 404)
+    seeds = (101, 202, 303, 404, 505, 606, 707)
     ref_model = _build_peft_tiny_model(lora_dropout=p)
     fused_model = copy.deepcopy(ref_model)
     ref_lm = ref_model.base_model.model.model.language_model
@@ -325,9 +325,9 @@ def test_lora_dropout_exact_autograd_and_tier_equivalence(tier, layer_idx):
             assert cos >= 0.999999, f"{nf}: grad cosine {cos} < 0.999999"
 
 
-def test_lora_dropout_tiled_mlp_matches_across_tiers():
+def test_lora_dropout_tiled_mlp_matches_untiled_across_all_tiers():
     p = 0.25
-    seeds = (17, 29, 43, 61)
+    seeds = (17, 29, 43, 61, 79, 97, 113)
     base_model = _build_peft_tiny_model(lora_dropout=p)
     torch.manual_seed(88)
     x0 = torch.randn(2, 16, base_model.base_model.model.model.language_model.config.hidden_size)
@@ -336,7 +336,7 @@ def test_lora_dropout_tiled_mlp_matches_across_tiers():
     go = torch.randn_like(x0)
 
     results = {}
-    for tier in (TIER_ATTN_KEPT_DOWN_EXEMPT, TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT):
+    for tier in (TIER_FULL_SAVE, TIER_ATTN_KEPT_DOWN_EXEMPT, TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT):
         m = copy.deepcopy(base_model)
         layer = m.base_model.model.model.language_model.layers[0]
         x = x0.detach().clone().requires_grad_(True)
@@ -346,8 +346,8 @@ def test_lora_dropout_tiled_mlp_matches_across_tiers():
         grads = {n: p_.grad.clone() for n, p_ in layer.named_parameters() if p_.requires_grad}
         results[tier] = (out.detach(), x.grad.clone(), grads)
 
-    out_ref, dx_ref, grads_ref = results[TIER_ATTN_KEPT_DOWN_EXEMPT]
-    for tier in (TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT):
+    out_ref, dx_ref, grads_ref = results[TIER_FULL_SAVE]
+    for tier in (TIER_ATTN_KEPT_DOWN_EXEMPT, TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT):
         out_t, dx_t, grads_t = results[tier]
         torch.testing.assert_close(out_t, out_ref, atol=5e-5, rtol=5e-5)
         torch.testing.assert_close(dx_t, dx_ref, atol=5e-5, rtol=5e-5)

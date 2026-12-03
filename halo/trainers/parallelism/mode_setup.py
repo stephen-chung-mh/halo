@@ -146,6 +146,8 @@ class ModeSetupMixin:
                     excluded_params=self._fsdp_excluded_params(),
                     dp_replicate_size=config.dp_replicate_size,
                 )
+        else:
+            self._install_local_deferred_clip()
         if mode and is_global_main_process():
             logger.info(f"✓ {mode} mode configured")
 

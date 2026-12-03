@@ -122,6 +122,29 @@ class GradientClippingMixin:
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
 
+    def _install_local_deferred_clip(self) -> None:
+        """On a single-device run, hand the L2 clip coefficient to a deferring optimizer (AdamWBF16) instead of
+        running a separate ``_foreach_mul_`` pass over every bf16 gradient."""
+        base_clip = self.accelerator.clip_grad_norm_
+
+        def local_deferred_clip_grad_norm_(parameters, max_norm, norm_type=2):
+            if norm_type != 2:
+                return base_clip(parameters, max_norm, norm_type)
+            params = trainable_clip_params(parameters)
+            deferred = self._grad_scale_deferring_optimizer(params)
+            if deferred is None:
+                return base_clip(params, max_norm, norm_type)
+            shards = local_grad_shards(params)
+            if len({g.device for g in shards}) > 1:
+                return base_clip(params, max_norm, norm_type)
+            device = shards[0].device if shards else current_device()
+            total_norm = local_grad_norm_sq(shards, device=device).sqrt()
+            if shards and is_clipping_enabled(max_norm):
+                deferred.defer_grad_scale(clip_coefficient(float(max_norm), total_norm))
+            return total_norm
+
+        self.accelerator.clip_grad_norm_ = local_deferred_clip_grad_norm_
+
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
         coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads."""

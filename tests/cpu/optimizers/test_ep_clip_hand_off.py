@@ -136,5 +136,34 @@ def test_installing_the_clip_without_an_ep_config_raises():
         _NoEPConfig()
 
 
+def test_local_deferred_clip_matches_clip_then_step_for_adamw_bf16():
+    """Single-device runs hand the L2 clip scale directly to AdamWBF16 with bit-exact results."""
+    params = _params(torch.bfloat16)
+    grads_before = [p.grad.clone() for p in params]
+    optimizer = AdamWBF16(_named(params), lr=1e-2)
+    fallback_calls = []
+
+    class _LocalTrainer(GradientClippingMixin):
+        def __init__(self):
+            self.optimizer = optimizer
+            self.accelerator = SimpleNamespace(
+                clip_grad_norm_=lambda ps, mn, nt=2: fallback_calls.append((len(list(ps)), mn, nt)) or torch.tensor(0.0)
+            )
+            self._install_local_deferred_clip()
+
+    trainer = _LocalTrainer()
+    norm = trainer.accelerator.clip_grad_norm_(params, MAX_NORM)
+    assert not fallback_calls
+    assert torch.equal(optimizer._grad_scale, clip_coefficient(MAX_NORM, norm).reshape(()))
+    for p, before in zip(params, grads_before, strict=True):
+        assert torch.equal(p.grad, before), "gradients should remain untouched until AdamWBF16 reads them"
+    optimizer.step()
+    _assert_steps_match(optimizer, _clip_then_step(AdamWBF16, torch.bfloat16))
+
+    # Non-L2 norm delegates cleanly to the underlying clip callable.
+    trainer.accelerator.clip_grad_norm_(params, MAX_NORM, norm_type=float("inf"))
+    assert len(fallback_calls) == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -9,9 +9,12 @@ import triton
 import triton.language as tl
 
 from halo.kernels.fused_glu import GluCombine, _glu_forward
+from halo.kernels.masked_lora import cpu_philox_mask, drop_threshold_u32, fmix32
 
 _MAX_SINGLE_PASS_HIDDEN = 8192
-_ELEM_BLOCK = 1024
+_ELEM_BLOCK = 2048
+_DROP_BLOCK = 4096
+_QK_BLOCK_H = 4
 
 
 def _single_pass_block(hidden: int) -> int:
@@ -38,9 +41,21 @@ def _centered_rmsnorm_fwd_1pass(
     tl.store(out_ptr + row * stride_out + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
 def _centered_rmsnorm_fwd_with_rstd_1pass(
-    x_ptr, w_ptr, rstd_ptr, out_ptr, stride_x, stride_out, hidden, BLOCK: tl.constexpr
+    x_ptr,
+    w_ptr,
+    rstd_ptr,
+    out_ptr,
+    stride_x,
+    stride_out,
+    hidden,
+    base_row,
+    thresh_u32,
+    drop_scale,
+    drop_seed,
+    HAS_DROPOUT: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
@@ -48,8 +63,12 @@ def _centered_rmsnorm_fwd_with_rstd_1pass(
     rstd = tl.load(rstd_ptr + row)
     x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    y = (x * rstd) * (1.0 + w)
-    tl.store(out_ptr + row * stride_out + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
+    y_dt = ((x * rstd) * (1.0 + w)).to(out_ptr.dtype.element_ty)
+    if HAS_DROPOUT:
+        lin = ((base_row + row) * hidden + cols).to(tl.uint32)
+        keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+        y_dt = tl.where(keep, y_dt.to(tl.float32) * drop_scale, 0.0).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * stride_out + cols, y_dt, mask=mask)
 
 
 @triton.jit
@@ -99,7 +118,7 @@ def _post_norm_res_fwd_1pass(
     tl.store(out_ptr + row * stride_out + cols, (res + normed).to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
 def _post_norm_res_pre_norm_fwd_1pass(
     res_ptr,
     y_ptr,
@@ -113,8 +132,14 @@ def _post_norm_res_pre_norm_fwd_1pass(
     hidden,
     eps_post,
     eps_pre,
+    base_row,
+    thresh_u32,
+    drop_scale,
+    drop_seed,
     USE_SAVED_RSTD: tl.constexpr,
     WRITE_X_MID: tl.constexpr,
+    WRITE_H_NEXT: tl.constexpr,
+    HAS_DROPOUT_NEXT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -128,20 +153,26 @@ def _post_norm_res_pre_norm_fwd_1pass(
         rstd_post = tl.rsqrt(tl.sum(y * y, axis=0) / hidden + eps_post)
         tl.store(rstd_post_ptr + row, rstd_post)
     w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    normed = ((y * rstd_post) * (1.0 + w_post)).to(h_next_ptr.dtype.element_ty).to(tl.float32)
+    out_dt = x_mid_ptr.dtype.element_ty
+    normed = ((y * rstd_post) * (1.0 + w_post)).to(out_dt).to(tl.float32)
     res = tl.load(res_ptr + off, mask=mask, other=0.0).to(tl.float32)
-    x_mid_dt = (res + normed).to(h_next_ptr.dtype.element_ty)
+    x_mid_dt = (res + normed).to(out_dt)
     if WRITE_X_MID:
         tl.store(x_mid_ptr + off, x_mid_dt, mask=mask)
-    x_mid = x_mid_dt.to(tl.float32)
-    if USE_SAVED_RSTD:
-        rstd_pre = tl.load(rstd_pre_ptr + row)
-    else:
-        rstd_pre = tl.rsqrt(tl.sum(x_mid * x_mid, axis=0) / hidden + eps_pre)
-        tl.store(rstd_pre_ptr + row, rstd_pre)
-    w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    h_next = (x_mid * rstd_pre) * (1.0 + w_pre)
-    tl.store(h_next_ptr + off, h_next.to(h_next_ptr.dtype.element_ty), mask=mask)
+    if WRITE_H_NEXT:
+        x_mid = x_mid_dt.to(tl.float32)
+        if USE_SAVED_RSTD:
+            rstd_pre = tl.load(rstd_pre_ptr + row)
+        else:
+            rstd_pre = tl.rsqrt(tl.sum(x_mid * x_mid, axis=0) / hidden + eps_pre)
+            tl.store(rstd_pre_ptr + row, rstd_pre)
+        w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        h_next_dt = ((x_mid * rstd_pre) * (1.0 + w_pre)).to(h_next_ptr.dtype.element_ty)
+        if HAS_DROPOUT_NEXT:
+            lin = ((base_row + row) * hidden + cols).to(tl.uint32)
+            keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+            h_next_dt = tl.where(keep, h_next_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_ptr.dtype.element_ty)
+        tl.store(h_next_ptr + off, h_next_dt, mask=mask)
 
 
 @triton.jit
@@ -204,16 +235,41 @@ def centered_rmsnorm_fwd(x: torch.Tensor, weight: torch.Tensor, eps: float) -> t
     return out, rstd
 
 
-def centered_rmsnorm_recompute(x: torch.Tensor, weight: torch.Tensor, rstd: torch.Tensor) -> torch.Tensor:
-    """Recompute ``y`` from saved ``x`` and ``rstd`` with zero reduction."""
+def centered_rmsnorm_recompute(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    *,
+    drop_p: float = 0.0,
+    drop_seed: int = 0,
+    base_row: int = 0,
+) -> torch.Tensor:
+    """Recompute ``y`` from saved ``x`` and ``rstd`` with zero reduction and optional fused Philox dropout."""
     rows, hidden = x.shape
+    has_drop = drop_p > 0.0
     if x.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
         out = torch.empty_like(x)
         _centered_rmsnorm_fwd_with_rstd_1pass[(rows,)](
-            x, weight, rstd, out, x.stride(0), out.stride(0), hidden, BLOCK=_single_pass_block(hidden), num_warps=8
+            x,
+            weight,
+            rstd,
+            out,
+            x.stride(0),
+            out.stride(0),
+            hidden,
+            int(base_row),
+            drop_threshold_u32(drop_p),
+            float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+            int(drop_seed) & 0x7FFFFFFF,
+            HAS_DROPOUT=has_drop,
+            BLOCK=_single_pass_block(hidden),
+            num_warps=8,
         )
         return out
-    return (x.float() * rstd.unsqueeze(-1) * (1.0 + weight.float())).to(x.dtype)
+    out = (x.float() * rstd.unsqueeze(-1) * (1.0 + weight.float())).to(x.dtype)
+    if has_drop:
+        stateless_dropout_(out, drop_p, drop_seed, base_row=base_row)
+    return out
 
 
 def centered_rmsnorm_bwd_dx(
@@ -306,8 +362,14 @@ def fused_post_norm_res_pre_norm_fwd(
             hidden,
             eps_post,
             eps_pre,
+            0,
+            0,
+            1.0,
+            0,
             USE_SAVED_RSTD=False,
             WRITE_X_MID=write_x_mid,
+            WRITE_H_NEXT=True,
+            HAS_DROPOUT_NEXT=False,
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
@@ -324,12 +386,18 @@ def fused_post_norm_res_pre_norm_recompute(
     rstd_post: torch.Tensor,
     w_pre: torch.Tensor,
     rstd_pre: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Recompute ``(x_mid, h_next)`` from saved ``residual``, ``y`` and ``rstd`` pair with zero reductions."""
+    *,
+    write_h_next: bool = True,
+    drop_p: float = 0.0,
+    drop_seed: int = 0,
+    base_row: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Recompute ``(x_mid, h_next_or_None)`` from saved ``residual``, ``y`` and ``rstd`` pair with zero reductions."""
     rows, hidden = y.shape
+    has_drop = write_h_next and drop_p > 0.0
     if y.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
         x_mid = torch.empty_like(y)
-        h_next = torch.empty_like(y)
+        h_next = torch.empty_like(y) if write_h_next else x_mid
         _post_norm_res_pre_norm_fwd_1pass[(rows,)](
             residual,
             y,
@@ -343,14 +411,22 @@ def fused_post_norm_res_pre_norm_recompute(
             hidden,
             0.0,
             0.0,
+            int(base_row),
+            drop_threshold_u32(drop_p),
+            float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+            int(drop_seed) & 0x7FFFFFFF,
             USE_SAVED_RSTD=True,
             WRITE_X_MID=True,
+            WRITE_H_NEXT=write_h_next,
+            HAS_DROPOUT_NEXT=has_drop,
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
-        return x_mid, h_next
+        return x_mid, (h_next if write_h_next else None)
     x_mid = residual + centered_rmsnorm_recompute(y, w_post, rstd_post)
-    h_next = centered_rmsnorm_recompute(x_mid, w_pre, rstd_pre)
+    if not write_h_next:
+        return x_mid, None
+    h_next = centered_rmsnorm_recompute(x_mid, w_pre, rstd_pre, drop_p=drop_p, drop_seed=drop_seed, base_row=base_row)
     return x_mid, h_next
 
 
@@ -412,27 +488,35 @@ def _qkv_qk_norm_scale_rope_fwd_kernel(
     seq_len,
     n_q_heads,
     n_kv_heads,
+    q_blocks,
+    kv_blocks,
     qk_eps,
     qk_scale,
     HAS_ROPE: tl.constexpr,
     HALF_D: tl.constexpr,
+    BLOCK_H: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
+    blk = tl.program_id(1).to(tl.int64)
     d = 2 * HALF_D
-    idx = tl.arange(0, HALF_D)
+    idx = tl.arange(0, HALF_D)[None, :]
+    h_offs = tl.arange(0, BLOCK_H)
     q_cols = n_q_heads * d
     k_cols = n_kv_heads * d
 
-    if head < n_q_heads:
-        base = tok * stride_qkvg + head * d
-        x1 = tl.load(qkvg_ptr + base + idx).to(tl.float32)
-        x2 = tl.load(qkvg_ptr + base + HALF_D + idx).to(tl.float32)
-        ms = (tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)) / d + qk_eps
+    if blk < q_blocks:
+        heads = blk * BLOCK_H + h_offs
+        h_mask_1d = heads < n_q_heads
+        h_mask = h_mask_1d[:, None]
+        base = tok * stride_qkvg + heads[:, None] * d
+        x1 = tl.load(qkvg_ptr + base + idx, mask=h_mask, other=0.0).to(tl.float32)
+        x2 = tl.load(qkvg_ptr + base + HALF_D + idx, mask=h_mask, other=0.0).to(tl.float32)
+        ms = (tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) / d + qk_eps
         rstd = tl.rsqrt(ms)
-        tl.store(q_rstd_ptr + tok * n_q_heads + head, rstd)
-        u1 = x1 * rstd * qk_scale
-        u2 = x2 * rstd * qk_scale
+        tl.store(q_rstd_ptr + tok * n_q_heads + heads, rstd, mask=h_mask_1d)
+        scale_vec = (rstd * qk_scale)[:, None]
+        u1 = x1 * scale_vec
+        u2 = x2 * scale_vec
         if HAS_ROPE:
             b = tok // seq_len
             s = tok % seq_len
@@ -443,19 +527,22 @@ def _qkv_qk_norm_scale_rope_fwd_kernel(
             y2 = u2 * c + u1 * sn
         else:
             y1, y2 = u1, u2
-        out_base = (tok * n_q_heads + head) * d
-        tl.store(q_out_ptr + out_base + idx, y1.to(q_out_ptr.dtype.element_ty))
-        tl.store(q_out_ptr + out_base + HALF_D + idx, y2.to(q_out_ptr.dtype.element_ty))
-    elif head < n_q_heads + n_kv_heads:
-        kh = head - n_q_heads
-        base = tok * stride_qkvg + q_cols + kh * d
-        x1 = tl.load(qkvg_ptr + base + idx).to(tl.float32)
-        x2 = tl.load(qkvg_ptr + base + HALF_D + idx).to(tl.float32)
-        ms = (tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)) / d + qk_eps
+        out_base = (tok * n_q_heads + heads[:, None]) * d
+        tl.store(q_out_ptr + out_base + idx, y1.to(q_out_ptr.dtype.element_ty), mask=h_mask)
+        tl.store(q_out_ptr + out_base + HALF_D + idx, y2.to(q_out_ptr.dtype.element_ty), mask=h_mask)
+    elif blk < q_blocks + kv_blocks:
+        kh = (blk - q_blocks) * BLOCK_H + h_offs
+        h_mask_1d = kh < n_kv_heads
+        h_mask = h_mask_1d[:, None]
+        base = tok * stride_qkvg + q_cols + kh[:, None] * d
+        x1 = tl.load(qkvg_ptr + base + idx, mask=h_mask, other=0.0).to(tl.float32)
+        x2 = tl.load(qkvg_ptr + base + HALF_D + idx, mask=h_mask, other=0.0).to(tl.float32)
+        ms = (tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) / d + qk_eps
         rstd = tl.rsqrt(ms)
-        tl.store(k_rstd_ptr + tok * n_kv_heads + kh, rstd)
-        u1 = x1 * rstd
-        u2 = x2 * rstd
+        tl.store(k_rstd_ptr + tok * n_kv_heads + kh, rstd, mask=h_mask_1d)
+        rstd_col = rstd[:, None]
+        u1 = x1 * rstd_col
+        u2 = x2 * rstd_col
         if HAS_ROPE:
             b = tok // seq_len
             s = tok % seq_len
@@ -466,17 +553,18 @@ def _qkv_qk_norm_scale_rope_fwd_kernel(
             y2 = u2 * c + u1 * sn
         else:
             y1, y2 = u1, u2
-        out_base = (tok * n_kv_heads + kh) * d
-        tl.store(k_out_ptr + out_base + idx, y1.to(k_out_ptr.dtype.element_ty))
-        tl.store(k_out_ptr + out_base + HALF_D + idx, y2.to(k_out_ptr.dtype.element_ty))
+        out_base = (tok * n_kv_heads + kh[:, None]) * d
+        tl.store(k_out_ptr + out_base + idx, y1.to(k_out_ptr.dtype.element_ty), mask=h_mask)
+        tl.store(k_out_ptr + out_base + HALF_D + idx, y2.to(k_out_ptr.dtype.element_ty), mask=h_mask)
     else:
-        vh = head - n_q_heads - n_kv_heads
-        base = tok * stride_qkvg + q_cols + k_cols + vh * d
-        v1 = tl.load(qkvg_ptr + base + idx)
-        v2 = tl.load(qkvg_ptr + base + HALF_D + idx)
-        out_base = (tok * n_kv_heads + vh) * d
-        tl.store(v_out_ptr + out_base + idx, v1)
-        tl.store(v_out_ptr + out_base + HALF_D + idx, v2)
+        vh = (blk - q_blocks - kv_blocks) * BLOCK_H + h_offs
+        h_mask = (vh < n_kv_heads)[:, None]
+        base = tok * stride_qkvg + q_cols + k_cols + vh[:, None] * d
+        v1 = tl.load(qkvg_ptr + base + idx, mask=h_mask, other=0.0)
+        v2 = tl.load(qkvg_ptr + base + HALF_D + idx, mask=h_mask, other=0.0)
+        out_base = (tok * n_kv_heads + vh[:, None]) * d
+        tl.store(v_out_ptr + out_base + idx, v1, mask=h_mask)
+        tl.store(v_out_ptr + out_base + HALF_D + idx, v2, mask=h_mask)
 
 
 @triton.jit
@@ -497,25 +585,32 @@ def _qkv_qk_norm_scale_rope_bwd_kernel(
     seq_len,
     n_q_heads,
     n_kv_heads,
+    q_blocks,
+    kv_blocks,
     qk_scale,
     inv_qk_scale,
     HAS_ROPE: tl.constexpr,
     HALF_D: tl.constexpr,
+    BLOCK_H: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
+    blk = tl.program_id(1).to(tl.int64)
     d = 2 * HALF_D
-    idx = tl.arange(0, HALF_D)
+    idx = tl.arange(0, HALF_D)[None, :]
+    h_offs = tl.arange(0, BLOCK_H)
     q_cols = n_q_heads * d
     k_cols = n_kv_heads * d
 
-    if head < n_q_heads:
-        in_base = (tok * n_q_heads + head) * d
-        dy1 = tl.load(dq_rot_ptr + in_base + idx).to(tl.float32)
-        dy2 = tl.load(dq_rot_ptr + in_base + HALF_D + idx).to(tl.float32)
-        y1 = tl.load(q_rot_ptr + in_base + idx).to(tl.float32)
-        y2 = tl.load(q_rot_ptr + in_base + HALF_D + idx).to(tl.float32)
-        rstd = tl.load(q_rstd_ptr + tok * n_q_heads + head)
+    if blk < q_blocks:
+        heads = blk * BLOCK_H + h_offs
+        h_mask_1d = heads < n_q_heads
+        h_mask = h_mask_1d[:, None]
+        in_base = (tok * n_q_heads + heads[:, None]) * d
+        dy1 = tl.load(dq_rot_ptr + in_base + idx, mask=h_mask, other=0.0).to(tl.float32)
+        dy2 = tl.load(dq_rot_ptr + in_base + HALF_D + idx, mask=h_mask, other=0.0).to(tl.float32)
+        y1 = tl.load(q_rot_ptr + in_base + idx, mask=h_mask, other=0.0).to(tl.float32)
+        y2 = tl.load(q_rot_ptr + in_base + HALF_D + idx, mask=h_mask, other=0.0).to(tl.float32)
+        rstd = tl.load(q_rstd_ptr + tok * n_q_heads + heads, mask=h_mask_1d, other=0.0)[:, None]
         if HAS_ROPE:
             b = tok // seq_len
             s = tok % seq_len
@@ -534,20 +629,22 @@ def _qkv_qk_norm_scale_rope_bwd_kernel(
         du2 = dv2 * qk_scale
         u1 = v1 * inv_qk_scale
         u2 = v2 * inv_qk_scale
-        dot = (tl.sum(du1 * u1, axis=0) + tl.sum(du2 * u2, axis=0)) / d
+        dot = ((tl.sum(du1 * u1, axis=1) + tl.sum(du2 * u2, axis=1)) / d)[:, None]
         dq1 = rstd * (du1 - u1 * dot)
         dq2 = rstd * (du2 - u2 * dot)
-        out_base = tok * stride_dqkvg + head * d
-        tl.store(dqkvg_ptr + out_base + idx, dq1.to(dqkvg_ptr.dtype.element_ty))
-        tl.store(dqkvg_ptr + out_base + HALF_D + idx, dq2.to(dqkvg_ptr.dtype.element_ty))
-    elif head < n_q_heads + n_kv_heads:
-        kh = head - n_q_heads
-        in_base = (tok * n_kv_heads + kh) * d
-        dy1 = tl.load(dk_rot_ptr + in_base + idx).to(tl.float32)
-        dy2 = tl.load(dk_rot_ptr + in_base + HALF_D + idx).to(tl.float32)
-        y1 = tl.load(k_rot_ptr + in_base + idx).to(tl.float32)
-        y2 = tl.load(k_rot_ptr + in_base + HALF_D + idx).to(tl.float32)
-        rstd = tl.load(k_rstd_ptr + tok * n_kv_heads + kh)
+        out_base = tok * stride_dqkvg + heads[:, None] * d
+        tl.store(dqkvg_ptr + out_base + idx, dq1.to(dqkvg_ptr.dtype.element_ty), mask=h_mask)
+        tl.store(dqkvg_ptr + out_base + HALF_D + idx, dq2.to(dqkvg_ptr.dtype.element_ty), mask=h_mask)
+    elif blk < q_blocks + kv_blocks:
+        kh = (blk - q_blocks) * BLOCK_H + h_offs
+        h_mask_1d = kh < n_kv_heads
+        h_mask = h_mask_1d[:, None]
+        in_base = (tok * n_kv_heads + kh[:, None]) * d
+        dy1 = tl.load(dk_rot_ptr + in_base + idx, mask=h_mask, other=0.0).to(tl.float32)
+        dy2 = tl.load(dk_rot_ptr + in_base + HALF_D + idx, mask=h_mask, other=0.0).to(tl.float32)
+        y1 = tl.load(k_rot_ptr + in_base + idx, mask=h_mask, other=0.0).to(tl.float32)
+        y2 = tl.load(k_rot_ptr + in_base + HALF_D + idx, mask=h_mask, other=0.0).to(tl.float32)
+        rstd = tl.load(k_rstd_ptr + tok * n_kv_heads + kh, mask=h_mask_1d, other=0.0)[:, None]
         if HAS_ROPE:
             b = tok // seq_len
             s = tok % seq_len
@@ -562,20 +659,21 @@ def _qkv_qk_norm_scale_rope_bwd_kernel(
         else:
             du1, du2 = dy1, dy2
             u1, u2 = y1, y2
-        dot = (tl.sum(du1 * u1, axis=0) + tl.sum(du2 * u2, axis=0)) / d
+        dot = ((tl.sum(du1 * u1, axis=1) + tl.sum(du2 * u2, axis=1)) / d)[:, None]
         dk1 = rstd * (du1 - u1 * dot)
         dk2 = rstd * (du2 - u2 * dot)
-        out_base = tok * stride_dqkvg + q_cols + kh * d
-        tl.store(dqkvg_ptr + out_base + idx, dk1.to(dqkvg_ptr.dtype.element_ty))
-        tl.store(dqkvg_ptr + out_base + HALF_D + idx, dk2.to(dqkvg_ptr.dtype.element_ty))
+        out_base = tok * stride_dqkvg + q_cols + kh[:, None] * d
+        tl.store(dqkvg_ptr + out_base + idx, dk1.to(dqkvg_ptr.dtype.element_ty), mask=h_mask)
+        tl.store(dqkvg_ptr + out_base + HALF_D + idx, dk2.to(dqkvg_ptr.dtype.element_ty), mask=h_mask)
     else:
-        vh = head - n_q_heads - n_kv_heads
-        in_base = (tok * n_kv_heads + vh) * d
-        v1 = tl.load(dv_out_ptr + in_base + idx)
-        v2 = tl.load(dv_out_ptr + in_base + HALF_D + idx)
-        out_base = tok * stride_dqkvg + q_cols + k_cols + vh * d
-        tl.store(dqkvg_ptr + out_base + idx, v1)
-        tl.store(dqkvg_ptr + out_base + HALF_D + idx, v2)
+        vh = (blk - q_blocks - kv_blocks) * BLOCK_H + h_offs
+        h_mask = (vh < n_kv_heads)[:, None]
+        in_base = (tok * n_kv_heads + vh[:, None]) * d
+        v1 = tl.load(dv_out_ptr + in_base + idx, mask=h_mask, other=0.0)
+        v2 = tl.load(dv_out_ptr + in_base + HALF_D + idx, mask=h_mask, other=0.0)
+        out_base = tok * stride_dqkvg + q_cols + k_cols + vh[:, None] * d
+        tl.store(dqkvg_ptr + out_base + idx, v1, mask=h_mask)
+        tl.store(dqkvg_ptr + out_base + HALF_D + idx, v2, mask=h_mask)
 
 
 def fused_qkv_qk_norm_scale_rope_fwd(
@@ -606,7 +704,9 @@ def fused_qkv_qk_norm_scale_rope_fwd(
         sin_arg = sin.contiguous() if has_rope else qkvg
         cos_sb = 0 if (not has_rope or cos_arg.shape[0] == 1) else cos_arg.stride(0)
         cos_ss = cos_arg.stride(1) if has_rope else 0
-        grid = (tokens, n_q_heads + 2 * n_kv_heads)
+        q_blocks = triton.cdiv(n_q_heads, _QK_BLOCK_H)
+        kv_blocks = triton.cdiv(n_kv_heads, _QK_BLOCK_H)
+        grid = (tokens, q_blocks + 2 * kv_blocks)
         _qkv_qk_norm_scale_rope_fwd_kernel[grid](
             qkvg,
             cos_arg,
@@ -622,11 +722,14 @@ def fused_qkv_qk_norm_scale_rope_fwd(
             seq_len,
             n_q_heads,
             n_kv_heads,
+            q_blocks,
+            kv_blocks,
             qk_eps,
             qk_scale,
             HAS_ROPE=has_rope,
             HALF_D=head_dim // 2,
-            num_warps=1,
+            BLOCK_H=_QK_BLOCK_H,
+            num_warps=4,
         )
         return q_out, k_out, v_out, q_rstd, k_rstd
 
@@ -678,7 +781,9 @@ def fused_qkv_qk_norm_scale_rope_bwd(
         sin_arg = sin.contiguous() if has_rope else dqkvg
         cos_sb = 0 if (not has_rope or cos_arg.shape[0] == 1) else cos_arg.stride(0)
         cos_ss = cos_arg.stride(1) if has_rope else 0
-        grid = (tokens, n_q_heads + 2 * n_kv_heads)
+        q_blocks = triton.cdiv(n_q_heads, _QK_BLOCK_H)
+        kv_blocks = triton.cdiv(n_kv_heads, _QK_BLOCK_H)
+        grid = (tokens, q_blocks + 2 * kv_blocks)
         _qkv_qk_norm_scale_rope_bwd_kernel[grid](
             dq_rot.contiguous(),
             dk_rot.contiguous(),
@@ -696,11 +801,14 @@ def fused_qkv_qk_norm_scale_rope_bwd(
             seq_len,
             n_q_heads,
             n_kv_heads,
+            q_blocks,
+            kv_blocks,
             qk_scale,
             1.0 / qk_scale,
             HAS_ROPE=has_rope,
             HALF_D=head_dim // 2,
-            num_warps=1,
+            BLOCK_H=_QK_BLOCK_H,
+            num_warps=4,
         )
         return
 
@@ -765,7 +873,7 @@ def _attn_sigmoid_gate_fwd_kernel(
     tl.store(gated_out_ptr + row * stride_out + cols, (a * sig).to(gated_out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
 def _attn_sigmoid_gate_bwd_kernel(
     dgated_ptr,
     attn_ptr,
@@ -778,11 +886,16 @@ def _attn_sigmoid_gate_bwd_kernel(
     stride_dattn,
     stride_dgate,
     width,
+    base_row,
+    thresh_u32,
+    drop_scale,
+    drop_seed,
     WRITE_RECOMP_GATED: tl.constexpr,
+    HAS_DROPOUT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Computes ``d_attn`` and ``d_gate`` (scattered directly into ``dqkvg``), overwriting ``dgated`` with recomputed
-    ``attn * sigmoid(gate)`` when requested."""
+    ``attn * sigmoid(gate)`` (optionally ``fmix32``-dropped) when requested."""
     row = tl.program_id(0).to(tl.int64)
     col_block = tl.program_id(1).to(tl.int64)
     cols = col_block * BLOCK + tl.arange(0, BLOCK)
@@ -796,7 +909,12 @@ def _attn_sigmoid_gate_bwd_kernel(
     tl.store(dattn_out_ptr + row * stride_dattn + cols, da.to(dattn_out_ptr.dtype.element_ty), mask=mask)
     tl.store(dgate_out_ptr + row * stride_dgate + cols, dg.to(dgate_out_ptr.dtype.element_ty), mask=mask)
     if WRITE_RECOMP_GATED:
-        tl.store(dgated_ptr + row * stride_dgated + cols, (a * sig).to(dgated_ptr.dtype.element_ty), mask=mask)
+        recomp = (a * sig).to(dgated_ptr.dtype.element_ty)
+        if HAS_DROPOUT:
+            lin = ((base_row + row) * width + cols).to(tl.uint32)
+            keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+            recomp = tl.where(keep, recomp.to(tl.float32) * drop_scale, 0.0).to(dgated_ptr.dtype.element_ty)
+        tl.store(dgated_ptr + row * stride_dgated + cols, recomp, mask=mask)
 
 
 def fused_attn_sigmoid_gate_fwd(
@@ -819,7 +937,7 @@ def fused_attn_sigmoid_gate_fwd(
             width,
             SAVE_GATE=save_gate,
             BLOCK=_ELEM_BLOCK,
-            num_warps=4,
+            num_warps=8,
         )
         return gated, gate_save
     if save_gate:
@@ -835,11 +953,15 @@ def fused_attn_sigmoid_gate_bwd(
     d_gate_dest: torch.Tensor,
     *,
     recompute_gated_inplace: bool = True,
+    drop_p: float = 0.0,
+    drop_seed: int = 0,
+    base_row: int = 0,
 ) -> torch.Tensor:
     """Returns ``d_attn_out [T, Q]``, writes ``d_gate`` into ``d_gate_dest``, and optionally overwrites ``d_gated`` with
-    recomputed ``attn_out * sigmoid(gate_pre)``."""
+    recomputed ``attn_out * sigmoid(gate_pre)`` (optionally ``fmix32``-dropped)."""
     rows, width = attn_out.shape
     d_attn = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype)
+    has_drop = recompute_gated_inplace and drop_p > 0.0
     if attn_out.is_cuda:
         grid = (rows, triton.cdiv(width, _ELEM_BLOCK))
         _attn_sigmoid_gate_bwd_kernel[grid](
@@ -854,9 +976,14 @@ def fused_attn_sigmoid_gate_bwd(
             d_attn.stride(0),
             d_gate_dest.stride(0),
             width,
+            int(base_row),
+            drop_threshold_u32(drop_p),
+            float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+            int(drop_seed) & 0x7FFFFFFF,
             WRITE_RECOMP_GATED=recompute_gated_inplace,
+            HAS_DROPOUT=has_drop,
             BLOCK=_ELEM_BLOCK,
-            num_warps=4,
+            num_warps=8,
         )
         return d_attn
     sig = torch.sigmoid(gate_pre.float())
@@ -866,10 +993,12 @@ def fused_attn_sigmoid_gate_bwd(
     d_gate_dest.copy_((dy * a * sig * (1.0 - sig)).to(d_gate_dest.dtype))
     if recompute_gated_inplace:
         d_gated.copy_((a * sig).to(d_gated.dtype))
+        if has_drop:
+            stateless_dropout_(d_gated, drop_p, drop_seed, base_row=base_row)
     return d_attn
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
 def _swiglu_packed_bwd_with_out_kernel(
     gate_up_ptr,
     dy_ptr,
@@ -878,7 +1007,12 @@ def _swiglu_packed_bwd_with_out_kernel(
     stride_dy,
     stride_dgu,
     inter_dim,
+    base_row,
+    thresh_u32,
+    drop_scale,
+    drop_seed,
     WRITE_SWIGLU_INPLACE: tl.constexpr,
+    HAS_DROPOUT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -895,17 +1029,29 @@ def _swiglu_packed_bwd_with_out_kernel(
     tl.store(dgate_up_ptr + row * stride_dgu + cols, dg.to(dgate_up_ptr.dtype.element_ty), mask=mask)
     tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du.to(dgate_up_ptr.dtype.element_ty), mask=mask)
     if WRITE_SWIGLU_INPLACE:
-        tl.store(dy_ptr + row * stride_dy + cols, (silu_g * u).to(dy_ptr.dtype.element_ty), mask=mask)
+        sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
+        if HAS_DROPOUT:
+            lin = ((base_row + row) * inter_dim + cols).to(tl.uint32)
+            keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+            sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
+        tl.store(dy_ptr + row * stride_dy + cols, sw, mask=mask)
 
 
 def fused_swiglu_packed_bwd_with_out(
-    gate_up: torch.Tensor, d_swiglu: torch.Tensor, *, write_swiglu_inplace: bool = True
+    gate_up: torch.Tensor,
+    d_swiglu: torch.Tensor,
+    *,
+    write_swiglu_inplace: bool = True,
+    drop_p: float = 0.0,
+    drop_seed: int = 0,
+    base_row: int = 0,
 ) -> torch.Tensor:
     """Computes ``d_gate_up [T, 2*I]`` from packed ``gate_up`` and optionally overwrites ``d_swiglu`` in place with
-    recomputed ``silu(gate) * up``."""
+    recomputed ``silu(gate) * up`` (optionally ``fmix32``-dropped)."""
     rows, two_i = gate_up.shape
     inter = two_i // 2
     d_gate_up = torch.empty_like(gate_up)
+    has_drop = write_swiglu_inplace and drop_p > 0.0
     if gate_up.is_cuda:
         grid = (rows, triton.cdiv(inter, _ELEM_BLOCK))
         _swiglu_packed_bwd_with_out_kernel[grid](
@@ -916,9 +1062,14 @@ def fused_swiglu_packed_bwd_with_out(
             d_swiglu.stride(0),
             d_gate_up.stride(0),
             inter,
+            int(base_row),
+            drop_threshold_u32(drop_p),
+            float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+            int(drop_seed) & 0x7FFFFFFF,
             WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
+            HAS_DROPOUT=has_drop,
             BLOCK=_ELEM_BLOCK,
-            num_warps=4,
+            num_warps=8,
         )
         return d_gate_up
     g = gate_up[:, :inter].float()
@@ -930,20 +1081,23 @@ def fused_swiglu_packed_bwd_with_out(
     d_gate_up[:, inter:] = (dy * silu_g).to(gate_up.dtype)
     if write_swiglu_inplace:
         d_swiglu.copy_((silu_g * u).to(d_swiglu.dtype))
+        if has_drop:
+            stateless_dropout_(d_swiglu, drop_p, drop_seed, base_row=base_row)
     return d_gate_up
 
 
 # ---------------------------------------------------------------------------
-# 4. Zero-VRAM Stateless Philox Dropout (Forward/Recompute/Backward Exact)
+# 4. Zero-VRAM Stateless Counter-Keyed Dropout (Forward/Recompute/Backward Exact)
 # ---------------------------------------------------------------------------
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["base_elem", "thresh_u32", "scale", "seed"])
 def _stateless_dropout_kernel(
     dst_ptr,
     src_ptr,
     n_elements,
-    p,
+    base_elem,
+    thresh_u32,
     scale,
     seed,
     ADD_TO_DST: tl.constexpr,
@@ -953,20 +1107,24 @@ def _stateless_dropout_kernel(
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
     x = tl.load(src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    r = tl.rand(seed, offs.to(tl.int32))
-    y = tl.where(r >= p, x * scale, 0.0)
+    keep = fmix32((base_elem + offs).to(tl.uint32) ^ seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+    y = tl.where(keep, x * scale, 0.0)
     if ADD_TO_DST:
         y = tl.load(dst_ptr + offs, mask=mask, other=0.0).to(tl.float32) + y
     tl.store(dst_ptr + offs, y.to(dst_ptr.dtype.element_ty), mask=mask)
 
 
-def _cpu_stateless_dropout_mask(shape: tuple[int, ...], p: float, seed: int) -> torch.Tensor:
-    gen = torch.Generator(device="cpu").manual_seed(int(seed) & 0x7FFFFFFF)
-    return torch.rand(shape, generator=gen, dtype=torch.float32) >= p
+def _cpu_stateless_dropout_mask(shape: tuple[int, ...], p: float, seed: int, *, base_row: int = 0) -> torch.Tensor:
+    if len(shape) == 2:
+        return cpu_philox_mask(shape[0], shape[1], p, seed, base_row=base_row)
+    total = 1
+    for dim in shape:
+        total *= dim
+    return cpu_philox_mask(1, total, p, seed, base_row=0).view(shape)
 
 
-def stateless_dropout(x: torch.Tensor, p: float, seed: int) -> torch.Tensor:
-    """Out-of-place deterministic dropout using counter-based Philox RNG (0 saved mask bytes)."""
+def stateless_dropout(x: torch.Tensor, p: float, seed: int, *, base_row: int = 0) -> torch.Tensor:
+    """Out-of-place deterministic dropout using counter-based ``fmix32`` hash (0 saved mask bytes)."""
     if p <= 0.0:
         return x
     src = x.contiguous()
@@ -974,35 +1132,57 @@ def stateless_dropout(x: torch.Tensor, p: float, seed: int) -> torch.Tensor:
     scale = 1.0 / (1.0 - p)
     if src.is_cuda:
         n = src.numel()
-        _stateless_dropout_kernel[(triton.cdiv(n, _ELEM_BLOCK),)](
-            out, src, n, p, scale, int(seed) & 0x7FFFFFFF, ADD_TO_DST=False, BLOCK=_ELEM_BLOCK, num_warps=4
+        base_elem = int(base_row) * (src.shape[1] if src.ndim == 2 else 1)
+        _stateless_dropout_kernel[(triton.cdiv(n, _DROP_BLOCK),)](
+            out,
+            src,
+            n,
+            base_elem,
+            drop_threshold_u32(p),
+            scale,
+            int(seed) & 0x7FFFFFFF,
+            ADD_TO_DST=False,
+            BLOCK=_DROP_BLOCK,
+            num_warps=8,
         )
         return out
-    keep = _cpu_stateless_dropout_mask(tuple(src.shape), p, seed).to(src.device)
+    keep = _cpu_stateless_dropout_mask(tuple(src.shape), p, seed, base_row=base_row).to(src.device)
     out.copy_(torch.where(keep, src.float() * scale, 0.0).to(src.dtype))
     return out
 
 
-def stateless_dropout_(x: torch.Tensor, p: float, seed: int) -> torch.Tensor:
-    """In-place deterministic dropout using counter-based Philox RNG (0 saved mask bytes)."""
+def stateless_dropout_(x: torch.Tensor, p: float, seed: int, *, base_row: int = 0) -> torch.Tensor:
+    """In-place deterministic dropout using counter-based ``fmix32`` hash (0 saved mask bytes)."""
     if p <= 0.0:
         return x
     if not x.is_contiguous():
-        x.copy_(stateless_dropout(x, p, seed))
+        x.copy_(stateless_dropout(x, p, seed, base_row=base_row))
         return x
     scale = 1.0 / (1.0 - p)
     if x.is_cuda:
         n = x.numel()
-        _stateless_dropout_kernel[(triton.cdiv(n, _ELEM_BLOCK),)](
-            x, x, n, p, scale, int(seed) & 0x7FFFFFFF, ADD_TO_DST=False, BLOCK=_ELEM_BLOCK, num_warps=4
+        base_elem = int(base_row) * (x.shape[1] if x.ndim == 2 else 1)
+        _stateless_dropout_kernel[(triton.cdiv(n, _DROP_BLOCK),)](
+            x,
+            x,
+            n,
+            base_elem,
+            drop_threshold_u32(p),
+            scale,
+            int(seed) & 0x7FFFFFFF,
+            ADD_TO_DST=False,
+            BLOCK=_DROP_BLOCK,
+            num_warps=8,
         )
         return x
-    keep = _cpu_stateless_dropout_mask(tuple(x.shape), p, seed).to(x.device)
+    keep = _cpu_stateless_dropout_mask(tuple(x.shape), p, seed, base_row=base_row).to(x.device)
     x.copy_(torch.where(keep, x.float() * scale, 0.0).to(x.dtype))
     return x
 
 
-def stateless_dropout_add_(dst: torch.Tensor, src: torch.Tensor, p: float, seed: int) -> torch.Tensor:
+def stateless_dropout_add_(
+    dst: torch.Tensor, src: torch.Tensor, p: float, seed: int, *, base_row: int = 0
+) -> torch.Tensor:
     """In-place fused ``dst += stateless_dropout(src, p, seed)`` with 0 saved mask bytes."""
     if p <= 0.0:
         return dst.add_(src)
@@ -1010,11 +1190,21 @@ def stateless_dropout_add_(dst: torch.Tensor, src: torch.Tensor, p: float, seed:
     scale = 1.0 / (1.0 - p)
     if dst.is_cuda and dst.is_contiguous():
         n = dst.numel()
-        _stateless_dropout_kernel[(triton.cdiv(n, _ELEM_BLOCK),)](
-            dst, src_c, n, p, scale, int(seed) & 0x7FFFFFFF, ADD_TO_DST=True, BLOCK=_ELEM_BLOCK, num_warps=4
+        base_elem = int(base_row) * (dst.shape[1] if dst.ndim == 2 else 1)
+        _stateless_dropout_kernel[(triton.cdiv(n, _DROP_BLOCK),)](
+            dst,
+            src_c,
+            n,
+            base_elem,
+            drop_threshold_u32(p),
+            scale,
+            int(seed) & 0x7FFFFFFF,
+            ADD_TO_DST=True,
+            BLOCK=_DROP_BLOCK,
+            num_warps=8,
         )
         return dst
-    keep = _cpu_stateless_dropout_mask(tuple(src_c.shape), p, seed).to(dst.device)
+    keep = _cpu_stateless_dropout_mask(tuple(src_c.shape), p, seed, base_row=base_row).to(dst.device)
     dst.add_(torch.where(keep, src_c.float() * scale, 0.0).to(dst.dtype))
     return dst
 
@@ -1036,12 +1226,14 @@ def warm_muse_glimmer_kernels(
     w = torch.zeros(hidden_size, device=device, dtype=norm_weight_dtype)
     y, rstd = centered_rmsnorm_fwd(x, w, 1e-6)
     centered_rmsnorm_recompute(x, w, rstd)
+    centered_rmsnorm_recompute(x, w, rstd, drop_p=0.05, drop_seed=1)
     centered_rmsnorm_bwd_dx(y, x, w, rstd)
     centered_rmsnorm_bwd_dx(y, x, w, rstd, add_to=x)
     x_out, rstd_post = fused_post_norm_res_fwd(x, y, w, 1e-6)
     x_mid, h_next, r1, r2 = fused_post_norm_res_pre_norm_fwd(x, y, w, 1e-6, w, 1e-6, write_x_mid=True)
     fused_post_norm_res_pre_norm_fwd(x, y, w, 1e-6, w, 1e-6, write_x_mid=False)
     fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2)
+    fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2, drop_p=0.05, drop_seed=1)
     fused_sandwich_bwd(h_next, x_out, x_mid, y, w, r2, w, r1)
 
     q_cols = n_q_heads * head_dim
@@ -1073,6 +1265,9 @@ def warm_muse_glimmer_kernels(
     fused_attn_sigmoid_gate_fwd(attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=False)
     fused_attn_sigmoid_gate_bwd(gated, attn_2d, gate_save, qkvg_1[:, q_cols + 2 * k_cols :], recompute_gated_inplace=True)
     fused_attn_sigmoid_gate_bwd(
+        gated, attn_2d, gate_save, qkvg_1[:, q_cols + 2 * k_cols :], recompute_gated_inplace=True, drop_p=0.05, drop_seed=1
+    )
+    fused_attn_sigmoid_gate_bwd(
         gated, attn_2d, gate_save, qkvg_1[:, q_cols + 2 * k_cols :], recompute_gated_inplace=False
     )
 
@@ -1080,6 +1275,7 @@ def warm_muse_glimmer_kernels(
     dy = torch.zeros((1, inter), device=device, dtype=dtype)
     _glu_forward(gu[:, :inter], gu[:, inter:], GluCombine.silu())
     fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True)
+    fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
     fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=False)
     stateless_dropout_(x, 0.05, 1)
     stateless_dropout_add_(x, y, 0.05, 1)
