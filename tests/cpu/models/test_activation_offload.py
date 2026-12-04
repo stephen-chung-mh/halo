@@ -267,6 +267,42 @@ def test_pending_forward_exclusively_owns_prefetched_tiles() -> None:
     assert pool.total_pinned_bytes == 0
 
 
+@pytest.mark.parametrize("tokens", [14, 16])
+def test_paired_writers_restore_to_backward_slots(tokens: int) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    session = TileOffloadSession(
+        pool, [2, 0, 1], tokens=tokens, tile_rows=4, cols=4, dtype=torch.float32,
+        pair_forward_tiles=True, keep_terminal_tiles=True, max_host_bytes=256,
+    )
+    assert session.active_layers == {0, 2}
+    assert pool.total_pinned_bytes == 256
+    for layer in (0, 2):
+        writers = []
+        for tile in session.forward_tiles(layer):
+            rows = min(4, tokens - 4 * tile)
+            slot = session.acquire_fwd_slot(layer, tile, rows)
+            writers.append(slot.data_ptr())
+            slot.fill_(10 * layer + tile)
+            session.commit_fwd_tile(layer, tile, rows)
+        assert writers[0] == writers[1] and writers[2] == writers[3] and writers[0] != writers[2]
+
+    session.start_backward_prefetch()
+    # Consume the lower layer first, displacing the prefetch for layer 2.
+    for layer in (0, 2):
+        for tile in range(4):
+            rows = min(4, tokens - 4 * tile)
+            assert session.replays_tile(tile, layer) == (tile % 2 == 0)
+            if session.replays_tile(tile, layer):
+                assert session.acquire_replay_slot(layer, tile, rows).data_ptr() == writers[0]
+            else:
+                restored = session.acquire_bwd_tile(layer, tile, rows)
+                assert restored.data_ptr() == writers[3]
+                assert torch.all(restored == 10 * layer + tile)
+            session.release_bwd_tile(layer, tile)
+        session.release_layer(layer)
+    assert not pool._stage_in_use
+
+
 def test_adjacent_layers_can_complete_a_chain_at_the_host_limit() -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     session = TileOffloadSession(
