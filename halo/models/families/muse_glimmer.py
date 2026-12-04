@@ -2014,7 +2014,7 @@ def _build_text_model_forward(original):
             ]
             if offload_candidates:
                 # On datacenter Blackwell the projections outrun the host link during long tiled MLPs.
-                # The final tile can transfer while computation proceeds into the next decoder layer.
+                # With four full tiles, successive pairs of writers leave time for each outgoing copy.
                 blackwell = torch.cuda.get_device_capability(hidden_states.device)[0] == 10
                 offload_session = TileOffloadSession(
                     pool,
@@ -2026,6 +2026,7 @@ def _build_text_model_forward(original):
                     keep_terminal_tiles=True,
                     host_tail_only=blackwell and tokens > 3 * _MLP_TILE_TOKENS,
                     replay_before_streamed=blackwell and tokens == 2 * _MLP_TILE_TOKENS,
+                    pair_forward_tiles=blackwell and tokens == 4 * _MLP_TILE_TOKENS,
                 )
                 if offload_session.active_layers:
                     tiers = offload_tiers
