@@ -28,6 +28,7 @@ from halo.kernels.masked_lora import (
 from halo.kernels.muse_glimmer import (
     centered_rmsnorm_bwd_dx,
     centered_rmsnorm_fwd,
+    expand_swiglu_derivative_,
     fused_attn_sigmoid_gate_bwd,
     fused_attn_sigmoid_gate_fwd,
     fused_post_norm_res_fwd,
@@ -37,6 +38,7 @@ from halo.kernels.muse_glimmer import (
     fused_qkv_qk_norm_scale_rope_fwd,
     fused_sandwich_bwd,
     fused_swiglu_packed_bwd_with_out,
+    replay_dropped_swiglu_,
     warm_muse_glimmer_kernels,
 )
 from halo.models.activation_offload import (
@@ -1165,23 +1167,33 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
             del d_y_down, h2
         else:
-            d_swiglu = torch.mm(d_y_down, binding.w_down)
-            d_h_d = torch.mm(d_y_down, lc.b_d)
+            pack_derivatives = tier == TIER_FULL_SAVE and tokens > mlp_tile
+            if pack_derivatives:
+                d_gate_up = gate_up.new_empty((tokens, 2 * inter))
+                d_swiglu = d_gate_up.view(-1)[: tokens * inter].view(tokens, inter)
+                replay_dropped_swiglu_(gate_up, d_swiglu, binding.drop_d, seed_d, mlp_tile)
+                d_h_d = torch.mm(d_y_down, lc.b_d)
+                d_a_d = _scaled_mm_grad(d_h_d.t(), d_swiglu, binding.lora_d.scaling, a_d.dtype)
+                torch.mm(d_y_down, binding.w_down, out=d_swiglu)
+            else:
+                d_swiglu = torch.mm(d_y_down, binding.w_down)
+                d_h_d = torch.mm(d_y_down, lc.b_d)
             fused_masked_lora_dx_add_(
                 d_swiglu, (d_h_d,), (lc.a_d,), (binding.lora_d.scaling,), drop_p=binding.drop_d, seeds=(seed_d,)
             )
-            # Overwrites d_swiglu in-place with recomputed (optionally Philox-dropped) swiglu_out!
-            d_gate_up = fused_swiglu_packed_bwd_with_out(
-                gate_up, d_swiglu, write_swiglu_inplace=True, drop_p=binding.drop_d, drop_seed=seed_d
-            )
-            swiglu_out = d_swiglu
-            del gate_up, d_swiglu
-
-            if h_d is None:
-                h_d = torch.mm(swiglu_out, lc.a_d.t())
+            if pack_derivatives:
+                expand_swiglu_derivative_(gate_up, d_gate_up, mlp_tile)
+            else:
+                d_gate_up = fused_swiglu_packed_bwd_with_out(
+                    gate_up, d_swiglu, write_swiglu_inplace=True, drop_p=binding.drop_d, drop_seed=seed_d
+                )
+                if h_d is None:
+                    h_d = torch.mm(d_swiglu, lc.a_d.t())
+            del gate_up
             d_b_d = _scaled_mm_grad(d_y_down.t(), h_d, binding.lora_d.scaling, b_d.dtype)
-            d_a_d = _scaled_mm_grad(d_h_d.t(), swiglu_out, binding.lora_d.scaling, a_d.dtype)
-            del d_y_down, d_h_d, swiglu_out, h_d
+            if not pack_derivatives:
+                d_a_d = _scaled_mm_grad(d_h_d.t(), d_swiglu, binding.lora_d.scaling, a_d.dtype)
+            del d_y_down, d_h_d, d_swiglu, h_d
 
             d_h2 = torch.mm(d_gate_up, binding.w_gu)
             d_h_g = torch.mm(d_gate_up[:, :inter], lc.b_g)

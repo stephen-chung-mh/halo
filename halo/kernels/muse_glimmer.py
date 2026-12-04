@@ -1014,6 +1014,7 @@ def _swiglu_packed_bwd_with_out_kernel(
     WRITE_SWIGLU_INPLACE: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
     BLOCK: tl.constexpr,
+    GRADIENT: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     col_block = tl.program_id(1).to(tl.int64)
@@ -1021,13 +1022,14 @@ def _swiglu_packed_bwd_with_out_kernel(
     mask = cols < inter_dim
     g = tl.load(gate_up_ptr + row * stride_gu + cols, mask=mask, other=0.0).to(tl.float32)
     u = tl.load(gate_up_ptr + row * stride_gu + inter_dim + cols, mask=mask, other=0.0).to(tl.float32)
-    dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
     sig = tl.sigmoid(g)
     silu_g = g * sig
-    du = dy * silu_g
-    dg = dy * u * sig * (1.0 + g * (1.0 - sig))
-    tl.store(dgate_up_ptr + row * stride_dgu + cols, dg.to(dgate_up_ptr.dtype.element_ty), mask=mask)
-    tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du.to(dgate_up_ptr.dtype.element_ty), mask=mask)
+    if GRADIENT:
+        dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
+        du = dy * silu_g
+        dg = dy * u * sig * (1.0 + g * (1.0 - sig))
+        tl.store(dgate_up_ptr + row * stride_dgu + cols, dg.to(dgate_up_ptr.dtype.element_ty), mask=mask)
+        tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du.to(dgate_up_ptr.dtype.element_ty), mask=mask)
     if WRITE_SWIGLU_INPLACE:
         sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
         if HAS_DROPOUT:
@@ -1035,6 +1037,88 @@ def _swiglu_packed_bwd_with_out_kernel(
             keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
             sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
         tl.store(dy_ptr + row * stride_dy + cols, sw, mask=mask)
+
+
+def replay_dropped_swiglu_(
+    gate_up: torch.Tensor, out: torch.Tensor, drop_p: float, seed: int, tile_rows: int
+) -> None:
+    """Recreate the resident backward's activation into an owned contiguous workspace."""
+    rows, width = out.shape
+    if out.is_cuda:
+        _swiglu_packed_bwd_with_out_kernel[(rows, triton.cdiv(width, _ELEM_BLOCK))](
+            gate_up, out, out, gate_up.stride(0), width, width, width, 0, drop_threshold_u32(drop_p),
+            1.0 / (1.0 - drop_p) if drop_p else 1.0, int(seed) & 0x7FFFFFFF,
+            WRITE_SWIGLU_INPLACE=True, HAS_DROPOUT=drop_p > 0.0, BLOCK=_ELEM_BLOCK, GRADIENT=False, num_warps=8,
+        )
+        return
+    for start in range(0, rows, tile_rows):
+        span = slice(start, start + tile_rows)
+        gate = gate_up[span, :width].float()
+        out[span].copy_(gate * torch.sigmoid(gate) * gate_up[span, width:].float())
+        if drop_p:
+            stateless_dropout_(out[span], drop_p, seed, base_row=start)
+
+
+@triton.jit
+def _expand_swiglu_subtrees(
+    gate_up_ptr, work_ptr, rows, width, stride_gu, first_root,
+    ROOT_GROUP: tl.constexpr, LEVELS: tl.constexpr, COLS: tl.constexpr,
+):
+    root = first_root + tl.program_id(0).to(tl.int64)
+    lane = tl.arange(0, 1 << LEVELS)
+    # A subtree level of size k begins at global row root*k and local lane k.
+    group_width = tl.full((1 << LEVELS,), 1, tl.int32)
+    for level in tl.static_range(1, LEVELS):
+        group_width = tl.where(lane >= (1 << level), 1 << level, group_width)
+    row = (root - 1) * group_width + lane
+    col = tl.program_id(1).to(tl.int64) * COLS + tl.arange(0, COLS)
+    mask = ((row < rows) & ((lane != 0) | ROOT_GROUP))[:, None] & (col < width)[None, :]
+    src = row[:, None] * width + col[None, :]
+    dst = (2 * row[:, None]) * width + col[None, :]
+    dy = tl.load(work_ptr + src, mask, other=0.0).to(tl.float32)
+    # Outputs 2*r and 2*r+1 may replace inputs held by other warps of this subtree.
+    tl.debug_barrier()
+    gu = gate_up_ptr + row[:, None] * stride_gu + col[None, :]
+    gate = tl.load(gu, mask, other=0.0).to(tl.float32)
+    up = tl.load(gu + width, mask, other=0.0).to(tl.float32)
+    sig = tl.sigmoid(gate)
+    tl.store(work_ptr + dst, dy * up * sig * (1.0 + gate * (1.0 - sig)), mask)
+    tl.store(work_ptr + dst + width, dy * (gate * sig), mask)
+
+
+def _swiglu_expansion_groups(rows: int):
+    # In descending depth order, partition the row tree into disjoint subtrees in each launch.
+    levels = max(1, (rows - 1).bit_length())
+    while levels:
+        count = min(5, levels)
+        levels -= count
+        yield 1 << levels, count
+
+
+def expand_swiglu_derivative_(gate_up: torch.Tensor, packed: torch.Tensor, tile_rows: int) -> None:
+    """Expand a contiguous [T, I] derivative in the prefix of packed into [T, 2*I], preserving gate_up."""
+    rows, two_i = packed.shape
+    width = two_i // 2
+    if packed.is_cuda:
+        for first_root, levels in _swiglu_expansion_groups(rows):
+            _expand_swiglu_subtrees[(first_root, triton.cdiv(width, 128))](
+                gate_up, packed, rows, width, gate_up.stride(0), first_root,
+                ROOT_GROUP=first_root == 1, LEVELS=levels, COLS=128,
+                num_warps=4,
+            )
+        return
+    dy = packed.view(-1)[: rows * width].view(rows, width)
+    end = rows
+    while end:
+        start = max((end + 1) // 2 if end > 1 else 0, end - tile_rows)
+        span = slice(start, end)
+        gate, up = gate_up[span, :width].float(), gate_up[span, width:].float()
+        incoming = dy[span].float()
+        sig = torch.sigmoid(gate)
+        du = incoming * (gate * sig)
+        packed[span, :width].copy_(incoming * up * sig * (1.0 + gate * (1.0 - sig)))
+        packed[span, width:].copy_(du)
+        end = start
 
 
 def fused_swiglu_packed_bwd_with_out(
