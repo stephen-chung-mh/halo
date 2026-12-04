@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import math
 import threading
+from collections.abc import Iterable
+from itertools import chain
 
 import torch
 
@@ -222,7 +224,8 @@ def get_offload_pool(device: torch.device) -> PinnedTileOffloadPool:
 
 
 class TileOffloadSession:
-    """Lease the shared staging slots for one forward and its backward. Overlapping forwards use recomputation."""
+    """Lease the stage for one graph. With terminal retention, producers traverse layers in model order and each
+    layer's tiles in `forward_tiles` order. Backward consumes tiles in increasing token order."""
 
     def __init__(
         self,
@@ -234,6 +237,7 @@ class TileOffloadSession:
         cols: int,
         dtype: torch.dtype,
         max_host_bytes: int | None = None,
+        keep_terminal_tiles: bool = False,
     ) -> None:
         self.pool = pool
         self.device = pool.device
@@ -242,6 +246,8 @@ class TileOffloadSession:
         self.cols = cols
         self.dtype = dtype
         self.n_tiles = math.ceil(tokens / tile_rows)
+        self._resident_count = min(2, self.n_tiles) if keep_terminal_tiles else 0
+        self._resident_layer: int | None = None
         self._layer_slabs: dict[int, list[torch.Tensor]] = {}
         self._d2h_events: dict[tuple[int, int], torch.cuda.Event] = {}
         self._h2d_events: dict[tuple[int, int], torch.cuda.Event] = {}
@@ -265,17 +271,19 @@ class TileOffloadSession:
     def _prepare(self, offloaded_layers: list[int], max_host_bytes: int | None) -> None:
         pool = self.pool
         tile_rows, cols, dtype = self.tile_rows, self.cols, self.dtype
-        requested_slabs = len(offloaded_layers) * self.n_tiles
+        requested_slabs = len(offloaded_layers) * self.n_tiles - self._resident_count
         slabs = pool.lease_host_slabs(requested_slabs, tile_rows, cols, dtype, max_host_bytes=max_host_bytes)
-        admitted_layers = len(slabs) // self.n_tiles
-        # Return any partial remainder slabs so every admitted layer has all its tiles.
-        remainder = slabs[admitted_layers * self.n_tiles :]
+        admitted_layers = (len(slabs) + self._resident_count) // self.n_tiles
+        used_slabs = max(0, admitted_layers * self.n_tiles - self._resident_count)
+        remainder = slabs[used_slabs:]
         if remainder:
             pool.return_host_slabs(tile_rows, cols, dtype, remainder)
         admitted = sorted(offloaded_layers[:admitted_layers])
+        if self._resident_count and admitted:
+            self._resident_layer = admitted[-1]
         for idx, li in enumerate(admitted):
             start = idx * self.n_tiles
-            self._layer_slabs[li] = slabs[start : start + self.n_tiles]
+            self._layer_slabs[li] = slabs[start : min(start + self.n_tiles, used_slabs)]
         self._bwd_order = list(reversed(admitted))
         self.active_layers = frozenset(admitted)
         if self.active_layers:
@@ -291,9 +299,25 @@ class TileOffloadSession:
     def has_layer(self, layer_idx: int) -> bool:
         return layer_idx in self._layer_slabs
 
+    def forward_tiles(self, layer_idx: int) -> Iterable[int]:
+        """Produce the first backward tiles last so they can remain in the two stage slots."""
+        if layer_idx == self._resident_layer:
+            kept = range(self._resident_count)
+            return chain(range(self._resident_count, self.n_tiles), reversed(kept) if self.n_tiles % 2 else kept)
+        return range(self.n_tiles)
+
+    def _host_slab(self, layer_idx: int, tile_idx: int) -> torch.Tensor:
+        if layer_idx == self._resident_layer:
+            tile_idx -= self._resident_count
+            if tile_idx < 0:
+                raise RuntimeError("The resident activation tile has not been produced")
+        return self._layer_slabs[layer_idx][tile_idx]
+
     def acquire_fwd_slot(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
         """Wait for any prior D2H reading ``gpu_stage[slot]`` and return the slice view for writing."""
         slot = tile_idx & 1
+        if self._resident_layer is not None and (self._resident_layer, slot) in self._prefetched:
+            raise RuntimeError("A forward write would overwrite a resident activation tile")
         if self.device.type == "cuda":
             prev_d2h = self.pool._gpu_d2h_slot[slot]
             if prev_d2h is not None:
@@ -303,7 +327,13 @@ class TileOffloadSession:
     def commit_fwd_tile(self, layer_idx: int, tile_idx: int, rows: int) -> None:
         """Queue async D2H copy of ``gpu_stage[slot][:rows]`` to its leased pinned host slab."""
         slot = tile_idx & 1
-        host_dst = self._layer_slabs[layer_idx][tile_idx][:rows]
+        if layer_idx == self._resident_layer and tile_idx < self._resident_count:
+            key = (layer_idx, tile_idx)
+            self._prefetched.add(key)
+            if self.device.type == "cuda":
+                self._h2d_events[key] = torch.cuda.current_stream(self.device).record_event()
+            return
+        host_dst = self._host_slab(layer_idx, tile_idx)[:rows]
         gpu_src = self._gpu_stage[slot][:rows]
         if self.device.type != "cuda":
             host_dst.copy_(gpu_src)
@@ -328,10 +358,10 @@ class TileOffloadSession:
         key = (layer_idx, tile_idx)
         if key in self._prefetched or layer_idx not in self._layer_slabs:
             return
-        self._prefetched.add(key)
         slot = tile_idx & 1
         rows = self._tile_rows_for(tile_idx)
-        host_src = self._layer_slabs[layer_idx][tile_idx][:rows]
+        host_src = self._host_slab(layer_idx, tile_idx)[:rows]
+        self._prefetched.add(key)
         gpu_dst = self._gpu_stage[slot][:rows]
         if self.device.type != "cuda":
             gpu_dst.copy_(host_src)
@@ -351,20 +381,32 @@ class TileOffloadSession:
 
     def start_backward_prefetch(self) -> None:
         """Called at decoder exit so the first offloaded tiles stream H2D behind the LM head + CE."""
-        if not self._bwd_order:
+        if not self._layer_slabs:
             return
+        if self._resident_layer is not None and any(
+            (self._resident_layer, slot) not in self._prefetched for slot in range(self._resident_count)
+        ):
+            self.release_layer(self._resident_layer)
+            if not self._layer_slabs:
+                return
         if self.device.type == "cuda":
             main_stream = torch.cuda.current_stream(self.device)
             # Ensure both staging slots are free from any final forward compute before H2D overwrites them.
             self._gpu_consumed[0].record(main_stream)
             self._gpu_consumed[1].record(main_stream)
-        first_layer = self._bwd_order[0]
+            if self._resident_layer is not None:
+                for slot in range(self._resident_count):
+                    self._h2d_events[self._resident_layer, slot] = self._gpu_consumed[slot]
+        first_layer = next(layer for layer in self._bwd_order if self.has_layer(layer))
         self._enqueue_h2d(first_layer, 0)
         if self.n_tiles > 1:
             self._enqueue_h2d(first_layer, 1)
 
     def acquire_bwd_tile(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
         """Wait for H2D readiness of ``(layer_idx, tile_idx)`` and return the GPU staging slice."""
+        if self._resident_layer is not None and layer_idx < self._resident_layer:
+            # A partial backward can start below the resident layer. A later traversal recomputes it.
+            self.release_layer(self._resident_layer)
         key = (layer_idx, tile_idx)
         if key not in self._prefetched:
             self._enqueue_h2d(layer_idx, tile_idx)
@@ -397,7 +439,9 @@ class TileOffloadSession:
         """Return a layer's pinned host slabs to the pool once its backward has consumed all tiles.
         Safe without host sync because all D2H/H2D transfers execute sequentially on ``self.pool.copy_stream``."""
         slabs = self._layer_slabs.pop(layer_idx, None)
-        if slabs:
+        if layer_idx == self._resident_layer:
+            self._resident_layer = None
+        if slabs is not None:
             for ti in range(self.n_tiles):
                 self._h2d_events.pop((layer_idx, ti), None)
                 self._d2h_events.pop((layer_idx, ti), None)
@@ -411,6 +455,8 @@ class TileOffloadSession:
             if self._compute_stream is not None:
                 # Cover both the last compute reader and any copies queued by an abandoned forward.
                 self.pool.copy_stream.wait_stream(self._compute_stream)
+                for consumed in self.pool._gpu_consumed or ():
+                    self.pool.copy_stream.wait_event(consumed)
             self.pool.return_stage()
             self._owns_stage = False
 

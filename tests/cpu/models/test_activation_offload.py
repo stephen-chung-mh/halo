@@ -113,6 +113,58 @@ def test_tile_offload_session_respects_host_budget() -> None:
     session.release_all()
 
 
+@pytest.mark.parametrize(("tokens", "slabs", "admitted"), [(7, 0, {3}), (9, 4, {1, 3}), (16, 10, {1, 3, 5})])
+def test_terminal_tiles_preserve_backward_order_with_a_bounded_host_pool(tokens, slabs, admitted) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    spec = {"tokens": tokens, "tile_rows": 4, "cols": 8, "dtype": torch.float32, "max_host_bytes": slabs * 128}
+    session = TileOffloadSession(pool, [3, 1, 5], keep_terminal_tiles=True, **spec)
+    assert session.active_layers == admitted
+    expected = {}
+    for layer in sorted(admitted):
+        order = list(session.forward_tiles(layer))
+        assert sorted(order) == list(range(session.n_tiles))
+        if layer == max(admitted):
+            assert set(order[-2:]) == {0, 1}
+            assert all(a % 2 != b % 2 for a, b in zip(order, order[1:], strict=False))
+        for index in order:
+            rows = min(tokens - 4 * index, 4)
+            tile = torch.full((rows, 8), 100 * layer + index, dtype=torch.float32)
+            expected[layer, index] = tile
+            session.acquire_fwd_slot(layer, index, rows).copy_(tile)
+            session.commit_fwd_tile(layer, index, rows)
+    assert not TileOffloadSession(pool, [0], keep_terminal_tiles=True, **spec).active_layers
+    session.start_backward_prefetch()
+    for layer in sorted(admitted, reverse=True):
+        for index in range(session.n_tiles):
+            tile = expected[layer, index]
+            assert torch.equal(session.acquire_bwd_tile(layer, index, len(tile)), tile)
+            session.release_bwd_tile(layer, index)
+        session.release_layer(layer)
+    assert pool.total_pinned_bytes == (len(admitted) * session.n_tiles - 2) * 128
+    assert not pool._stage_in_use
+
+
+@pytest.mark.parametrize("produce_last_layer", [False, True])
+def test_partial_backward_drops_the_skipped_resident_layer(produce_last_layer) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    spec = {"tokens": 7, "tile_rows": 4, "cols": 3, "dtype": torch.float32, "max_host_bytes": 96}
+    session = TileOffloadSession(pool, [0, 1], keep_terminal_tiles=True, **spec)
+    assert session.active_layers == {0, 1}
+    for layer in range(2 if produce_last_layer else 1):
+        for index in session.forward_tiles(layer):
+            rows = min(7 - index * 4, 4)
+            session.acquire_fwd_slot(layer, index, rows).fill_(layer * 10 + index)
+            session.commit_fwd_tile(layer, index, rows)
+    session.start_backward_prefetch()
+    for index in (0, 1):
+        tile = session.acquire_bwd_tile(0, index, min(7 - index * 4, 4))
+        assert torch.all(tile == index)
+        session.release_bwd_tile(0, index)
+    assert not session.has_layer(1)
+    session.release_layer(0)
+    assert not pool._stage_in_use
+
+
 def test_gpu_stage_residency_follows_admission_and_storage_geometry() -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     args = {"tokens": 16, "tile_rows": 8, "cols": 4, "dtype": torch.bfloat16}

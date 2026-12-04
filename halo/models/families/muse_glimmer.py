@@ -709,7 +709,9 @@ def _mlp_tiled_forward(
     lc = binding.lora_cache
     y_down = torch.empty_like(h2)
     offload = offload_session is not None and offload_session.has_layer(layer_idx)
-    for ti, t0 in enumerate(range(0, tokens, tile)):
+    tile_indices = offload_session.forward_tiles(layer_idx) if offload else range((tokens + tile - 1) // tile)
+    for ti in tile_indices:
+        t0 = ti * tile
         t1 = min(t0 + tile, tokens)
         rows = t1 - t0
         if offload:
@@ -1719,6 +1721,7 @@ def _build_text_model_forward(original):
                     tile_rows=_MLP_TILE_TOKENS,
                     cols=2 * b0.inter_dim,
                     dtype=hidden_states.dtype,
+                    keep_terminal_tiles=True,
                 )
                 if offload_session.active_layers:
                     tiers = offload_tiers
