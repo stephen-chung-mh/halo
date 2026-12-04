@@ -5,9 +5,41 @@ from __future__ import annotations
 import pytest
 import torch
 
+from halo.models import activation_offload
 from halo.models.activation_offload import PinnedTileOffloadPool, TileOffloadSession
 
 pytestmark = pytest.mark.cpu
+
+
+def test_pinned_pool_charges_rounded_blocks_and_reuses_disjoint_views(monkeypatch) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    pool.device = torch.device("cuda")
+    empty = torch.empty
+    blocks = []
+
+    def cpu_backing(*args, **kwargs):
+        if kwargs.pop("pin_memory", False):
+            blocks.append(args[0])
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_backing)
+    monkeypatch.setattr(activation_offload, "_MAX_HOST_BLOCK_BYTES", 8192)
+    spec = (8, 39, torch.bfloat16)
+    slabs = pool.lease_host_slabs(208, *spec, max_host_bytes=130 * 1024)
+    assert len(slabs) == 208
+    assert blocks == [(13, 8, 39)] * 16
+    assert pool.total_pinned_bytes == 128 * 1024
+    for index, slab in enumerate(slabs):
+        assert slab.is_contiguous()
+        slab.fill_(index)
+    assert all(torch.all(slab == index) for index, slab in enumerate(slabs))
+
+    pool.return_host_slabs(*spec, slabs)
+    extra = pool.lease_host_slabs(212, *spec, max_host_bytes=130 * 1024)
+    assert len(extra) == 211
+    assert len(blocks) == 17 and blocks[-1] == (3, 8, 39)
+    assert pool.total_pinned_bytes == 130 * 1024
+    assert {s.data_ptr() for s in slabs} <= {s.data_ptr() for s in extra}
 
 
 def test_tile_offload_session_roundtrip_partial_tile_and_pool_reuse() -> None:

@@ -13,6 +13,7 @@ from halo.env import env_flag, env_str
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_HOST_GIB = 130.0
+_MAX_HOST_BLOCK_BYTES = 8 << 30
 _HOST_AVAIL_FRACTION = 0.50
 _POOL_LOCK = threading.Lock()
 _DEVICE_POOLS: dict[int, PinnedTileOffloadPool] = {}
@@ -51,10 +52,49 @@ def _available_host_ram_bytes() -> int | None:
     return None
 
 
+def _pinned_slab_blocks(count: int, slab_bytes: int, budget: int) -> list[tuple[int, int]]:
+    """Pack as many tiles as fit into PyTorch's power-of-two pinned host blocks."""
+    smallest = 1 << (slab_bytes - 1).bit_length()
+    size = max(smallest, _MAX_HOST_BLOCK_BYTES)
+    bins = []
+    while size >= smallest:
+        bins.append((size // smallest, size // slab_bytes))
+        size //= 2
+
+    def capacity(units: int) -> int:
+        # Combining two equal-sized blocks never reduces the number of contiguous tiles they hold.
+        tiles = 0
+        for block_units, per_block in bins:
+            number, units = divmod(units, block_units)
+            tiles += number * per_block
+        return tiles
+
+    high = min(count, budget // smallest)
+    if high <= 0:
+        return []
+    target = min(count, capacity(high))
+    low = (target * slab_bytes + smallest - 1) // smallest
+    while low < high:
+        mid = (low + high) // 2
+        if capacity(mid) >= target:
+            high = mid
+        else:
+            low = mid + 1
+
+    blocks = []
+    for block_units, per_block in bins:
+        number, low = divmod(low, block_units)
+        for _ in range(number):
+            tiles = min(target, per_block)
+            blocks.append((tiles, block_units * smallest))
+            target -= tiles
+    return blocks
+
+
 class PinnedTileOffloadPool:
     """Device-owned pool of reusable pinned host tile slabs and a 2-slot GPU staging ring.
 
-    Amortizes ``cudaHostAlloc`` (~275 ms/GiB on Hopper) to the first eligible step and enforces a hard host-memory cap.
+    Charges the rounded backing blocks against the host-memory cap and reuses their contiguous tile slices.
     """
 
     def __init__(self, device: torch.device) -> None:
@@ -111,13 +151,24 @@ class PinnedTileOffloadPool:
         pin = self.device.type == "cuda"
         with self._lock:
             bucket = self._free_slabs.setdefault(key, [])
-            while bucket and len(leased) < count:
-                leased.append(bucket.pop())
+            reused = min(count, len(bucket))
+            missing = count - reused
+            available = max(0, budget - self._total_pinned_bytes)
+            if not missing:
+                blocks = []
+            elif not slab_bytes:
+                blocks = [(missing, 0)]
+            elif pin:
+                blocks = _pinned_slab_blocks(missing, slab_bytes, available)
+            else:
+                blocks = [(1, slab_bytes)] * min(missing, available // slab_bytes)
             try:
-                while len(leased) < count and (self._total_pinned_bytes + slab_bytes) <= budget:
-                    slab = torch.empty((tile_rows, cols), dtype=dtype, pin_memory=pin)
-                    self._total_pinned_bytes += slab_bytes
-                    leased.append(slab)
+                for _ in range(reused):
+                    leased.append(bucket.pop())
+                for tiles, charge in blocks:
+                    backing = torch.empty((tiles, tile_rows, cols), dtype=dtype, pin_memory=pin)
+                    leased.extend(backing.unbind(0))
+                    self._total_pinned_bytes += charge
             except BaseException:
                 bucket.extend(leased)
                 raise
