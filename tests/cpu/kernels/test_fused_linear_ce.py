@@ -5,6 +5,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from halo.kernels import fused_linear_ce
 from halo.kernels.fused_linear_ce import fused_linear_cross_entropy
 
 pytestmark = pytest.mark.cpu
@@ -142,6 +143,28 @@ def test_fused_linear_ce_saturated_softcap_precomputed_active_and_grad_scale():
     torch.testing.assert_close(acc_f, acc_r, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(h_fus.grad, h_ref.grad, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(w_fus.grad, w_ref.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_multiple_tiles_and_repeated_first_derivatives(monkeypatch):
+    monkeypatch.setattr(fused_linear_ce, "_MAX_CHUNK_ROWS", 3)
+    torch.manual_seed(71)
+    hidden = torch.randn(2, 9, 16).transpose(0, 1).contiguous().transpose(0, 1).requires_grad_()
+    weight = torch.randn(31, 16, requires_grad=True)
+    bias = torch.randn(31, requires_grad=True)
+    labels = torch.randint(31, (2, 9))
+    labels[:, 2::3] = -100
+    args = {"bias": bias, "hidden_scale": 0.5, "logit_scale": 0.196, "softcap": 20.0}
+    reference, accuracy = _eager_reference(hidden, weight, labels, **args)
+    loss, measured_accuracy = fused_linear_cross_entropy(hidden, weight, labels, **args)
+    torch.testing.assert_close(loss, reference)
+    assert torch.equal(measured_accuracy, accuracy)
+    params = (hidden, weight, bias)
+    for scale in (0.25, -2.0, 0.0, 1.0):
+        keep = scale != 1.0
+        expected = torch.autograd.grad(reference * scale, params, retain_graph=keep)
+        actual = torch.autograd.grad(loss * scale, params, retain_graph=keep)
+        for x, y in zip(actual, expected, strict=True):
+            torch.testing.assert_close(x, y, atol=1e-6, rtol=1e-5)
 
 
 if __name__ == "__main__":

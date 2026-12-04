@@ -228,16 +228,15 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
             denom = float(num_items_in_batch) if num_items_in_batch is not None else float(n_active)
             inv_denom = torch.tensor(1.0 / denom, device=device, dtype=torch.float32)
 
-        shift_hidden = hidden_states[:, :-1, :].reshape(-1, hidden_dim)
-        x_active = shift_hidden.index_select(0, active_idx)
-        if hidden_scale is not None:
-            x_active = x_active * hidden_scale
-        y_active = shift_labels.index_select(0, active_idx)
+        # Shift within each example before mapping the supervised positions into the full hidden tensor.
+        shift_len = seq_len - 1
+        full_idx = active_idx + active_idx // shift_len
+        flat_hidden = hidden_states.reshape(-1, hidden_dim)
 
         chunk = _chunk_rows(n_active, vocab_size)
         loss_sum = torch.zeros((), device=device, dtype=torch.float32)
         correct_sum = torch.zeros((), device=device, dtype=torch.int64)
-        dx_active = torch.empty_like(x_active) if need_x_grad else None
+        grad_hidden = hidden_states.new_zeros(hidden_states.shape) if need_x_grad else None
         dw_eff = torch.zeros_like(w_eff, dtype=torch.float32) if need_w_grad else None
         db_eff = torch.zeros_like(b_eff, dtype=torch.float32) if need_b_grad else None
 
@@ -252,10 +251,13 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
 
         for start in range(0, n_active, chunk):
             end = min(start + chunk, n_active)
-            x_c = x_active[start:end]
+            positions = full_idx[start:end]
+            x_c = flat_hidden.index_select(0, positions)
+            if hidden_scale is not None:
+                x_c = x_c * hidden_scale
             if x_c.dtype != w_eff.dtype:
                 x_c = x_c.to(w_eff.dtype)
-            y_c = y_active[start:end].contiguous()
+            y_c = shift_labels.index_select(0, active_idx[start:end])
             m = end - start
             logits_c = torch.matmul(x_c, w_eff.t())
             if use_triton:
@@ -301,21 +303,16 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
                     dx_c = torch.matmul(dz_c, w_eff)
                     if hidden_scale is not None:
                         dx_c = dx_c * hidden_scale
-                    dx_active[start:end] = dx_c
+                    grad_hidden.view(-1, hidden_dim).index_copy_(0, positions, dx_c.to(hidden_states.dtype))
+                    del dx_c
                 if need_w_grad:
                     dw_eff += torch.matmul(dz_c.t(), x_c).float()
                 if need_b_grad:
                     db_eff += dz_c.float().sum(dim=0)
+            del logits_c, dz_c
 
         loss = loss_sum * inv_denom
         token_acc = (correct_sum.float() / float(n_active)) if return_acc else torch.zeros((), device=device)
-
-        grad_hidden = None
-        if need_x_grad:
-            grad_hidden = torch.zeros(hidden_states.shape, device=device, dtype=hidden_states.dtype)
-            shift_len = seq_len - 1
-            full_idx = (active_idx // shift_len) * seq_len + (active_idx % shift_len)
-            grad_hidden.view(-1, hidden_dim).index_copy_(0, full_idx, dx_active)
 
         grad_weight = None
         if need_w_grad:
@@ -368,9 +365,11 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
 
         grad_hidden, grad_weight, grad_bias = ctx.saved_tensors
         need_x, need_w, need_b = ctx.needs
-        gx = grad_hidden.mul_(grad_loss.to(grad_hidden.dtype)) if need_x else None
-        gw = grad_weight.mul_(grad_loss.to(grad_weight.dtype)) if need_w else None
-        gb = grad_bias.mul_(grad_loss.to(grad_bias.dtype)) if need_b else None
+        # Another first derivative of a retained graph must start from the original unit gradients.
+        scale = torch.mul if torch._C._autograd._get_current_graph_task_keep_graph() else torch.Tensor.mul_
+        gx = scale(grad_hidden, grad_loss.to(grad_hidden.dtype)) if need_x else None
+        gw = scale(grad_weight, grad_loss.to(grad_weight.dtype)) if need_w else None
+        gb = scale(grad_bias, grad_loss.to(grad_bias.dtype)) if need_b else None
         return gx, gw, gb, None, None, None, None, None, None, None, None, None
 
 
