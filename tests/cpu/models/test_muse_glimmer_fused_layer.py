@@ -11,7 +11,13 @@ from peft import LoraConfig, get_peft_model
 from trl import SFTConfig
 
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels.muse_glimmer import stateless_dropout
+from halo.kernels.muse_glimmer import (
+    fused_add_dropout_mm_,
+    fused_drop_mm_fwd,
+    fused_lora_b_add_,
+    fused_qkv_lora_b_add_,
+    stateless_dropout,
+)
 from halo.models.families.muse_glimmer import (
     TIER_ATTN_KEPT_DOWN_EXEMPT,
     TIER_DOWN_EXEMPT_CKPT,
@@ -530,6 +536,38 @@ def test_resolve_x_mid_retention_uses_only_spare_tier0_budget():
     tiers_32k = resolve_layer_tiers(52, layer_types, tokens=32768, available_bytes=62 * 1024**3, **kwargs)
     x_mid_32k = resolve_x_mid_retention(tiers_32k, tokens=32768, available_bytes=62 * 1024**3, **kwargs)
     assert not any(x_mid_32k)
+
+
+def test_fused_lora_epilogue_helpers_cpu_exactness():
+    torch.manual_seed(77)
+    rows, q_cols, k_cols, r = 19, 32, 16, 8
+    qkvg = torch.randn(rows, q_cols + 2 * k_cols + q_cols)
+    qkvg_ref = qkvg.clone()
+    hq, hk, hv = torch.randn(rows, r), torch.randn(rows, r), torch.randn(rows, r)
+    bq, bk, bv = torch.randn(q_cols, r), torch.randn(k_cols, r), torch.randn(k_cols, r)
+    fused_qkv_lora_b_add_(qkvg, hq, bq, 2.0, hk, bk, 1.5, hv, bv, 0.5, q_cols, k_cols)
+    qkvg_ref[:, :q_cols].addmm_(hq, bq.t(), alpha=2.0)
+    qkvg_ref[:, q_cols : q_cols + k_cols].addmm_(hk, bk.t(), alpha=1.5)
+    qkvg_ref[:, q_cols + k_cols : q_cols + 2 * k_cols].addmm_(hv, bv.t(), alpha=0.5)
+    torch.testing.assert_close(qkvg, qkvg_ref, atol=1e-5, rtol=1e-5)
+
+    y = torch.randn(rows, q_cols)
+    y_ref = y.clone()
+    fused_lora_b_add_(y, hq, bq, 2.0)
+    y_ref.addmm_(hq, bq.t(), alpha=2.0)
+    torch.testing.assert_close(y, y_ref, atol=1e-5, rtol=1e-5)
+
+    x = torch.randn(rows, q_cols)
+    a = torch.randn(r, q_cols)
+    h_out = fused_drop_mm_fwd(x.clone(), a, 0.25, 1234, base_row=7, inplace_x=True)
+    h_ref = torch.mm(stateless_dropout(x, 0.25, 1234, base_row=7), a.t())
+    torch.testing.assert_close(h_out, h_ref, atol=1e-5, rtol=1e-5)
+
+    dst = torch.randn(rows, q_cols)
+    dst_ref = dst.clone()
+    fused_add_dropout_mm_(dst, hq, a, 0.25, 1234, base_row=7)
+    dst_ref.add_(stateless_dropout(torch.mm(hq, a), 0.25, 1234, base_row=7))
+    torch.testing.assert_close(dst, dst_ref, atol=1e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":

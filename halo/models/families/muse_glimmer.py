@@ -28,19 +28,22 @@ from halo.kernels.muse_glimmer import (
     centered_rmsnorm_bwd_dx,
     centered_rmsnorm_fwd,
     centered_rmsnorm_recompute,
+    fused_add_dropout_mm_,
     fused_attn_sigmoid_gate_bwd,
     fused_attn_sigmoid_gate_fwd,
+    fused_drop_mm_fwd,
+    fused_lora_b_add_,
     fused_lora_b_swiglu_fwd,
     fused_post_norm_res_fwd,
     fused_post_norm_res_pre_norm_fwd,
     fused_post_norm_res_pre_norm_recompute,
+    fused_qkv_lora_b_add_,
     fused_qkv_qk_norm_scale_rope_bwd,
     fused_qkv_qk_norm_scale_rope_fwd,
     fused_sandwich_bwd,
     fused_swiglu_packed_bwd_with_out,
     stateless_dropout,
     stateless_dropout_,
-    stateless_dropout_add_,
     warm_muse_glimmer_kernels,
 )
 from halo.models.activation_offload import (
@@ -83,6 +86,23 @@ _MLP_TILE_TOKENS = 8192
 _flash_adapter_cache: dict[str, object] = {}
 _zero_scalar_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 _empty_zero_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_hopper_cublaslt_configured = False
+
+
+def _maybe_configure_hopper_cublaslt(device: torch.device) -> None:
+    """Prefer cuBLASLt on Hopper (sm_90) where interleaved A/B beats legacy cuBLAS across 1k-8k frozen MLP GEMMs."""
+    global _hopper_cublaslt_configured
+    if _hopper_cublaslt_configured or device.type != "cuda":
+        return
+    if not env_flag("HALO_MUSE_GLIMMER_CUBLASLT", True):
+        _hopper_cublaslt_configured = True
+        return
+    try:
+        if torch.cuda.get_device_capability(device)[0] == 9:
+            torch.backends.cuda.preferred_blas_library("cublaslt")
+    except (AttributeError, RuntimeError):
+        pass
+    _hopper_cublaslt_configured = True
 
 
 def _zero_1x1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -793,12 +813,8 @@ def _add_dropped_mm_(
     *,
     base_row: int = 0,
 ) -> None:
-    """In-place ``dst += stateless_dropout(dh @ a_mat, drop_p, seed)`` using wide cuBLAS + fused add-dropout."""
-    if drop_p <= 0.0:
-        dst.addmm_(dh, a_mat)
-        return
-    tmp = torch.mm(dh, a_mat)
-    stateless_dropout_add_(dst, tmp, drop_p, seed, base_row=base_row)
+    """In-place ``dst += stateless_dropout(dh @ a_mat, drop_p, seed)`` via zero-allocation fused Triton kernel."""
+    fused_add_dropout_mm_(dst, dh, a_mat, drop_p, seed, base_row=base_row)
 
 
 def _qkv_lora_forward(
@@ -828,9 +844,20 @@ def _qkv_lora_forward(
         h_q, h_k, h_v = fused_masked_lora_a_fwd(
             h1, (lc.a_q, lc.a_k, lc.a_v), drop_p=binding.drop_qkv, seeds=seeds_qkv
         )
-    qkvg[:, :q_cols].addmm_(h_q, lc.b_q.t(), alpha=binding.lora_q.scaling)
-    qkvg[:, q_cols : q_cols + k_cols].addmm_(h_k, lc.b_k.t(), alpha=binding.lora_k.scaling)
-    qkvg[:, q_cols + k_cols : q_cols + 2 * k_cols].addmm_(h_v, lc.b_v.t(), alpha=binding.lora_v.scaling)
+    fused_qkv_lora_b_add_(
+        qkvg,
+        h_q,
+        lc.b_q,
+        binding.lora_q.scaling,
+        h_k,
+        lc.b_k,
+        binding.lora_k.scaling,
+        h_v,
+        lc.b_v,
+        binding.lora_v.scaling,
+        q_cols,
+        k_cols,
+    )
     return qkvg, h_q, h_k, h_v
 
 
@@ -933,9 +960,8 @@ def _mlp_tiled_forward(
             del gu_t
         yd_t = y_down[t0:t1]
         torch.mm(sw_t, binding.w_down.t(), out=yd_t)
-        stateless_dropout_(sw_t, binding.drop_d, seed_d, base_row=t0)
-        hd_t = torch.mm(sw_t, lc.a_d.t())
-        yd_t.addmm_(hd_t, lc.b_d.t(), alpha=binding.lora_d.scaling)
+        hd_t = fused_drop_mm_fwd(sw_t, lc.a_d, binding.drop_d, seed_d, base_row=t0, inplace_x=True)
+        fused_lora_b_add_(yd_t, hd_t, lc.b_d, binding.lora_d.scaling)
         del sw_t, hd_t
     return y_down
 
@@ -1173,7 +1199,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         y_o = torch.mm(gated_attn, binding.w_o.t())
         stateless_dropout_(gated_attn, binding.drop_o, seed_o)
         h_o = torch.mm(gated_attn, lc.a_o.t())
-        y_o.addmm_(h_o, lc.b_o.t(), alpha=binding.lora_o.scaling)
+        fused_lora_b_add_(y_o, h_o, lc.b_o, binding.lora_o.scaling)
         del gated_attn
 
         x_mid, h2, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fwd(
@@ -1188,9 +1214,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
             del h2
             y_down = torch.mm(swiglu_out, binding.w_down.t())
-            stateless_dropout_(swiglu_out, binding.drop_d, seed_d)
-            h_d = torch.mm(swiglu_out, lc.a_d.t())
-            y_down.addmm_(h_d, lc.b_d.t(), alpha=binding.lora_d.scaling)
+            h_d = fused_drop_mm_fwd(swiglu_out, lc.a_d, binding.drop_d, seed_d, inplace_x=True)
+            fused_lora_b_add_(y_down, h_d, lc.b_d, binding.lora_d.scaling)
             del swiglu_out
         else:
             y_down = _mlp_tiled_forward(
@@ -1353,7 +1378,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             y_o = torch.mm(gated_attn, binding.w_o.t())
             stateless_dropout_(gated_attn, binding.drop_o, seed_o)
             h_o = torch.mm(gated_attn, lc.a_o.t())
-            y_o.addmm_(h_o, lc.b_o.t(), alpha=binding.lora_o.scaling)
+            fused_lora_b_add_(y_o, h_o, lc.b_o, binding.lora_o.scaling)
             del gated_attn
             x_mid, h2, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fwd(
                 x_2d, y_o, binding.w_post_attn, binding.eps_post_attn, binding.w_pre_ff, binding.eps_pre_ff,
@@ -1371,9 +1396,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             else:
                 gate_up, swiglu_re, h_g, h_u = _gu_lora_and_swiglu_forward(h2, binding, inter, seeds_gu=seeds_gu)
                 y_down = torch.mm(swiglu_re, binding.w_down.t())
-                stateless_dropout_(swiglu_re, binding.drop_d, seed_d)
-                h_d = torch.mm(swiglu_re, lc.a_d.t())
-                y_down.addmm_(h_d, lc.b_d.t(), alpha=binding.lora_d.scaling)
+                h_d = fused_drop_mm_fwd(swiglu_re, lc.a_d, binding.drop_d, seed_d, inplace_x=True)
+                fused_lora_b_add_(y_down, h_d, lc.b_d, binding.lora_d.scaling)
                 del swiglu_re
                 _, rstd_post_ff = centered_rmsnorm_fwd(y_down, binding.w_post_ff, binding.eps_post_ff)
 
@@ -1933,6 +1957,7 @@ def _build_text_model_forward(original):
                 return _fallback(f"layer {idx}: {reason}", embeds=hidden_states)
             bindings.append(binding)
         _sync_lora_caches(b.lora_cache for b in bindings)
+        _maybe_configure_hopper_cublaslt(hidden_states.device)
 
         # Detach dummy requires_grad installed by enable_input_require_grads() when embed_tokens is frozen so Layer 0
         # skips computing unused dx_in (never detaching caller-supplied trainable inputs_embeds or fallback paths).
@@ -2119,6 +2144,7 @@ def _warm_muse_glimmer(model: nn.Module) -> None:
     w_q = q_mod.weight
     if not w_q.is_cuda or w_q.dtype not in _SUPPORTED_DTYPES:
         return
+    _maybe_configure_hopper_cublaslt(w_q.device)
     head_dim = attn.head_dim
     lora_a = getattr(attn.q_proj, "lora_A", None)
     lora_rank = next(iter(lora_a.values())).weight.shape[0] if isinstance(lora_a, nn.ModuleDict) and lora_a else 64

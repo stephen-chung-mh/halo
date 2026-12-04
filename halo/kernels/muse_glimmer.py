@@ -1549,6 +1549,419 @@ def stateless_dropout_add_(
     return dst
 
 
+# ---------------------------------------------------------------------------
+# 5. Fused LoRA Epilogue & Dropout-GEMM Kernels (Exact-BF16)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit(do_not_specialize=["m_dim", "sq", "sk", "sv"])
+def _fused_qkv_lora_b_add_kernel(
+    qkvg_ptr,
+    hq_ptr,
+    bq_ptr,
+    hk_ptr,
+    bk_ptr,
+    hv_ptr,
+    bv_ptr,
+    m_dim,
+    q_cols: tl.constexpr,
+    k_cols: tl.constexpr,
+    r_dim: tl.constexpr,
+    stride_qkvg,
+    stride_hq,
+    stride_hk,
+    stride_hv,
+    stride_bq,
+    stride_bk,
+    stride_bv,
+    sq,
+    sk,
+    sv,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Single-launch fused Q/K/V LoRA-B accumulation into packed ``qkvg [T, Q+2K+G]``."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask_m = rm < m_dim
+    n_q_blks = q_cols // BLOCK_N
+    n_k_blks = k_cols // BLOCK_N
+    if pid_n < n_q_blks:
+        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        h_ptr, s_h, b_ptr, s_b, sc, out_col = hq_ptr, stride_hq, bq_ptr, stride_bq, sq, rn
+    elif pid_n < n_q_blks + n_k_blks:
+        rn = (pid_n - n_q_blks) * BLOCK_N + tl.arange(0, BLOCK_N)
+        h_ptr, s_h, b_ptr, s_b, sc, out_col = hk_ptr, stride_hk, bk_ptr, stride_bk, sk, q_cols + rn
+    else:
+        rn = (pid_n - n_q_blks - n_k_blks) * BLOCK_N + tl.arange(0, BLOCK_N)
+        h_ptr, s_h, b_ptr, s_b, sc, out_col = hv_ptr, stride_hv, bv_ptr, stride_bv, sv, q_cols + k_cols + rn
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, r_dim, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        mk = rk < r_dim
+        h = tl.load(h_ptr + rm[:, None] * s_h + rk[None, :], mask=mask_m[:, None] & mk[None, :], other=0.0)
+        b = tl.load(b_ptr + rn[:, None] * s_b + rk[None, :], mask=mk[None, :], other=0.0)
+        acc = tl.dot(h, tl.trans(b), acc)
+    ptrs = qkvg_ptr + rm[:, None] * stride_qkvg + out_col[None, :]
+    cur = tl.load(ptrs, mask=mask_m[:, None], other=0.0).to(tl.float32)
+    tl.store(ptrs, (cur + acc * sc).to(qkvg_ptr.dtype.element_ty), mask=mask_m[:, None])
+
+
+def fused_qkv_lora_b_add_(
+    qkvg: torch.Tensor,
+    h_q: torch.Tensor,
+    b_q: torch.Tensor,
+    s_q: float,
+    h_k: torch.Tensor,
+    b_k: torch.Tensor,
+    s_k: float,
+    h_v: torch.Tensor,
+    b_v: torch.Tensor,
+    s_v: float,
+    q_cols: int,
+    k_cols: int,
+) -> None:
+    """In-place add Q, K, and V LoRA-B projections into packed ``qkvg`` in one Triton launch when eligible."""
+    rows = qkvg.shape[0]
+    r_q, r_k, r_v = h_q.shape[1], h_k.shape[1], h_v.shape[1]
+    if (
+        qkvg.is_cuda
+        and qkvg.dtype in (torch.bfloat16, torch.float16)
+        and qkvg.stride(1) == 1
+        and h_q.stride(1) == 1
+        and h_k.stride(1) == 1
+        and h_v.stride(1) == 1
+        and b_q.stride(1) == 1
+        and b_k.stride(1) == 1
+        and b_v.stride(1) == 1
+        and q_cols > 0
+        and k_cols > 0
+        and q_cols % 128 == 0
+        and k_cols % 128 == 0
+        and r_q == r_k == r_v
+        and r_q >= 16
+        and rows >= 16
+    ):
+        block_k = min(64, triton.next_power_of_2(r_q))
+        grid = (triton.cdiv(rows, 64), (q_cols + 2 * k_cols) // 128)
+        _fused_qkv_lora_b_add_kernel[grid](
+            qkvg,
+            h_q,
+            b_q,
+            h_k,
+            b_k,
+            h_v,
+            b_v,
+            rows,
+            q_cols,
+            k_cols,
+            r_q,
+            qkvg.stride(0),
+            h_q.stride(0),
+            h_k.stride(0),
+            h_v.stride(0),
+            b_q.stride(0),
+            b_k.stride(0),
+            b_v.stride(0),
+            float(s_q),
+            float(s_k),
+            float(s_v),
+            BLOCK_M=64,
+            BLOCK_N=128,
+            BLOCK_K=block_k,
+            num_warps=8,
+            num_stages=2,
+        )
+        return
+    qkvg[:, :q_cols].addmm_(h_q, b_q.t(), alpha=s_q)
+    qkvg[:, q_cols : q_cols + k_cols].addmm_(h_k, b_k.t(), alpha=s_k)
+    qkvg[:, q_cols + k_cols : q_cols + 2 * k_cols].addmm_(h_v, b_v.t(), alpha=s_v)
+
+
+@triton.jit(do_not_specialize=["m_dim", "scale"])
+def _fused_lora_b_add_kernel(
+    y_ptr,
+    h_ptr,
+    b_ptr,
+    m_dim,
+    n_dim: tl.constexpr,
+    r_dim: tl.constexpr,
+    stride_ym,
+    stride_hm,
+    stride_bn,
+    scale,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Single-pass ``y += scale * (h @ b.T)`` fused epilogue for wide LoRA-B outputs at long sequences."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_m = rm < m_dim
+    mask_n = rn < n_dim
+    mask_mn = mask_m[:, None] & mask_n[None, :]
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, r_dim, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        mk = rk < r_dim
+        h = tl.load(h_ptr + rm[:, None] * stride_hm + rk[None, :], mask=mask_m[:, None] & mk[None, :], other=0.0)
+        b = tl.load(b_ptr + rn[:, None] * stride_bn + rk[None, :], mask=mask_n[:, None] & mk[None, :], other=0.0)
+        acc = tl.dot(h, tl.trans(b), acc)
+    ptrs = y_ptr + rm[:, None] * stride_ym + rn[None, :]
+    cur = tl.load(ptrs, mask=mask_mn, other=0.0).to(tl.float32)
+    tl.store(ptrs, (cur + acc * scale).to(y_ptr.dtype.element_ty), mask=mask_mn)
+
+
+def fused_lora_b_add_(
+    y: torch.Tensor,
+    h: torch.Tensor,
+    b_mat: torch.Tensor,
+    scaling: float,
+    *,
+    _force_triton: bool = False,
+) -> torch.Tensor:
+    """In-place ``y += scaling * (h @ b_mat.T)``, dispatching to Triton when ``rows >= 4096``."""
+    rows, n_dim = y.shape
+    r_dim = h.shape[1]
+    if (
+        y.is_cuda
+        and y.dtype in (torch.bfloat16, torch.float16)
+        and y.dtype == h.dtype == b_mat.dtype
+        and y.stride(1) == 1
+        and h.stride(1) == 1
+        and b_mat.stride(1) == 1
+        and r_dim >= 16
+        and (_force_triton or rows >= 4096)
+    ):
+        block_k = min(64, triton.next_power_of_2(r_dim))
+        grid = (triton.cdiv(rows, 64), triton.cdiv(n_dim, 128))
+        _fused_lora_b_add_kernel[grid](
+            y,
+            h,
+            b_mat,
+            rows,
+            n_dim,
+            r_dim,
+            y.stride(0),
+            h.stride(0),
+            b_mat.stride(0),
+            float(scaling),
+            BLOCK_M=64,
+            BLOCK_N=128,
+            BLOCK_K=block_k,
+            num_warps=8,
+            num_stages=2,
+        )
+        return y
+    y.addmm_(h, b_mat.t(), alpha=scaling)
+    return y
+
+
+@triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u32", "drop_scale", "drop_seed"])
+def _drop_mm_fwd_splitk_kernel(
+    x_ptr,
+    a_ptr,
+    out_f32_ptr,
+    m_dim,
+    n_dim: tl.constexpr,
+    k_dim: tl.constexpr,
+    stride_xm,
+    stride_an,
+    stride_om,
+    base_row,
+    thresh_u32,
+    drop_scale,
+    drop_seed,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """Single-read split-K fused ``stateless_dropout(x, p, seed) @ a.T`` using L2 fp32 atomic reduction."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_sk = tl.program_id(1).to(tl.int64)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = tl.arange(0, BLOCK_N)
+    mask_m = rm < m_dim
+    mask_n = rn < n_dim
+    k_per_split = tl.cdiv(k_dim, SPLIT_K)
+    k_start = pid_sk * k_per_split
+    k_end = tl.minimum(k_start + k_per_split, k_dim)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    dt = x_ptr.dtype.element_ty
+    for k0 in range(k_start, k_end, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        mk = rk < k_end
+        x = tl.load(x_ptr + rm[:, None] * stride_xm + rk[None, :], mask=mask_m[:, None] & mk[None, :], other=0.0)
+        lin = ((base_row + rm[:, None]) * k_dim + rk[None, :]).to(tl.uint32)
+        keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+        xd = tl.where(keep, x.to(tl.float32) * drop_scale, 0.0).to(dt)
+        a = tl.load(a_ptr + rn[:, None] * stride_an + rk[None, :], mask=mask_n[:, None] & mk[None, :], other=0.0)
+        acc = tl.dot(xd, tl.trans(a), acc)
+    tl.atomic_add(out_f32_ptr + rm[:, None] * stride_om + rn[None, :], acc, mask=mask_m[:, None] & mask_n[None, :])
+
+
+def fused_drop_mm_fwd(
+    x: torch.Tensor,
+    a_mat: torch.Tensor,
+    drop_p: float,
+    seed: int,
+    *,
+    base_row: int = 0,
+    inplace_x: bool = False,
+    _force_triton: bool = False,
+) -> torch.Tensor:
+    """Compute ``stateless_dropout(x, drop_p, seed) @ a_mat.T``, avoiding in-place writeback on wide ``K``."""
+    rows, k_dim = x.shape
+    r_dim = a_mat.shape[0]
+    if (
+        x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.dtype == a_mat.dtype
+        and 0.0 < drop_p < 1.0
+        and x.stride(1) == 1
+        and a_mat.stride(1) == 1
+        and 16 <= r_dim <= 64
+        and k_dim >= 8192
+        and (_force_triton or rows >= 2048)
+    ):
+        out_f32 = torch.zeros((rows, r_dim), device=x.device, dtype=torch.float32)
+        block_n = max(16, triton.next_power_of_2(r_dim))
+        split_k = 8
+        grid = (triton.cdiv(rows, 64), split_k)
+        _drop_mm_fwd_splitk_kernel[grid](
+            x,
+            a_mat,
+            out_f32,
+            rows,
+            r_dim,
+            k_dim,
+            x.stride(0),
+            a_mat.stride(0),
+            out_f32.stride(0),
+            int(base_row),
+            drop_threshold_u32(drop_p),
+            float(1.0 / (1.0 - drop_p)),
+            int(seed) & 0x7FFFFFFF,
+            BLOCK_M=64,
+            BLOCK_N=block_n,
+            BLOCK_K=64,
+            SPLIT_K=split_k,
+            num_warps=4,
+            num_stages=3,
+        )
+        return out_f32.to(x.dtype)
+    if drop_p > 0.0:
+        x_d = (
+            stateless_dropout_(x, drop_p, seed, base_row=base_row)
+            if inplace_x
+            else stateless_dropout(x, drop_p, seed, base_row=base_row)
+        )
+    else:
+        x_d = x
+    return torch.mm(x_d, a_mat.t())
+
+
+@triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u32", "drop_scale", "drop_seed"])
+def _fused_add_dropout_mm_kernel(
+    dst_ptr,
+    dh_ptr,
+    a_ptr,
+    m_dim,
+    n_dim: tl.constexpr,
+    k_dim: tl.constexpr,
+    stride_dm,
+    stride_dhm,
+    stride_ak,
+    base_row,
+    thresh_u32,
+    drop_scale,
+    drop_seed,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Single-pass ``dst += stateless_dropout(dh @ a, p, seed)`` with zero temporary ``[M, N]`` allocation."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_m = rm < m_dim
+    mask_n = rn < n_dim
+    mask_mn = mask_m[:, None] & mask_n[None, :]
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, k_dim, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        mk = rk < k_dim
+        dh = tl.load(dh_ptr + rm[:, None] * stride_dhm + rk[None, :], mask=mask_m[:, None] & mk[None, :], other=0.0)
+        a = tl.load(a_ptr + rk[:, None] * stride_ak + rn[None, :], mask=mk[:, None] & mask_n[None, :], other=0.0)
+        acc = tl.dot(dh, a, acc)
+    dst_ptrs = dst_ptr + rm[:, None] * stride_dm + rn[None, :]
+    dst_val = tl.load(dst_ptrs, mask=mask_mn, other=0.0).to(tl.float32)
+    lin = ((base_row + rm[:, None]) * n_dim + rn[None, :]).to(tl.uint32)
+    keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+    out = dst_val + tl.where(keep, acc * drop_scale, 0.0)
+    tl.store(dst_ptrs, out.to(dst_ptr.dtype.element_ty), mask=mask_mn)
+
+
+def fused_add_dropout_mm_(
+    dst: torch.Tensor,
+    dh: torch.Tensor,
+    a_mat: torch.Tensor,
+    drop_p: float,
+    seed: int,
+    *,
+    base_row: int = 0,
+) -> torch.Tensor:
+    """In-place ``dst += stateless_dropout(dh @ a_mat, drop_p, seed)`` with zero intermediate buffer."""
+    if drop_p <= 0.0:
+        dst.addmm_(dh, a_mat)
+        return dst
+    rows, n_dim = dst.shape
+    k_dim = dh.shape[1]
+    if (
+        dst.is_cuda
+        and dst.dtype in (torch.bfloat16, torch.float16)
+        and dst.dtype == dh.dtype == a_mat.dtype
+        and dst.stride(1) == 1
+        and dh.stride(1) == 1
+        and a_mat.stride(1) == 1
+        and rows >= 16
+        and k_dim >= 16
+    ):
+        block_k = min(64, triton.next_power_of_2(k_dim))
+        grid = (triton.cdiv(rows, 32), triton.cdiv(n_dim, 128))
+        _fused_add_dropout_mm_kernel[grid](
+            dst,
+            dh,
+            a_mat,
+            rows,
+            n_dim,
+            k_dim,
+            dst.stride(0),
+            dh.stride(0),
+            a_mat.stride(0),
+            int(base_row),
+            drop_threshold_u32(drop_p),
+            float(1.0 / (1.0 - drop_p)),
+            int(seed) & 0x7FFFFFFF,
+            BLOCK_M=32,
+            BLOCK_N=128,
+            BLOCK_K=block_k,
+            num_warps=4,
+            num_stages=2,
+        )
+        return dst
+    tmp = torch.mm(dh, a_mat)
+    stateless_dropout_add_(dst, tmp, drop_p, seed, base_row=base_row)
+    return dst
+
+
 def warm_muse_glimmer_kernels(
     device: torch.device,
     dtype: torch.dtype,
@@ -1619,6 +2032,39 @@ def warm_muse_glimmer_kernels(
         h_gu = torch.zeros((16, 2 * lora_rank), device=device, dtype=dtype)
         b_gu = torch.zeros((inter, lora_rank), device=device, dtype=dtype)
         fused_lora_b_swiglu_fwd(gu, h_gu[:, :lora_rank], b_gu, 1.0, h_gu[:, lora_rank:], b_gu, 1.0)
+        qkvg_16 = torch.zeros((16, q_cols + 2 * k_cols + q_cols), device=device, dtype=dtype)
+        h_r16 = torch.zeros((16, lora_rank), device=device, dtype=dtype)
+        b_q16 = torch.zeros((q_cols, lora_rank), device=device, dtype=dtype)
+        b_k16 = torch.zeros((k_cols, lora_rank), device=device, dtype=dtype)
+        fused_qkv_lora_b_add_(qkvg_16, h_r16, b_q16, 1.0, h_r16, b_k16, 1.0, h_r16, b_k16, 1.0, q_cols, k_cols)
+        y_h16 = torch.zeros((16, hidden_size), device=device, dtype=dtype)
+        b_h16 = torch.zeros((hidden_size, lora_rank), device=device, dtype=dtype)
+        fused_lora_b_add_(y_h16, h_r16, b_h16, 1.0, _force_triton=True)
+        a_i16 = torch.zeros((lora_rank, inter), device=device, dtype=dtype)
+        sw_16 = torch.zeros((16, inter), device=device, dtype=dtype)
+        fused_drop_mm_fwd(sw_16, a_i16, 0.05, 1, _force_triton=True)
+        fused_add_dropout_mm_(
+            y_h16,
+            torch.zeros((16, 3 * lora_rank), device=device, dtype=dtype),
+            torch.zeros((3 * lora_rank, hidden_size), device=device, dtype=dtype),
+            0.05,
+            1,
+        )
+        fused_add_dropout_mm_(
+            y_h16,
+            h_gu,
+            torch.zeros((2 * lora_rank, hidden_size), device=device, dtype=dtype),
+            0.05,
+            1,
+        )
+        fused_add_dropout_mm_(
+            torch.zeros((16, q_cols), device=device, dtype=dtype),
+            h_r16,
+            torch.zeros((lora_rank, q_cols), device=device, dtype=dtype),
+            0.05,
+            1,
+        )
+        fused_add_dropout_mm_(sw_16, h_r16, a_i16, 0.05, 1)
     else:
         _glu_forward(gu[:1, :inter], gu[:1, inter:], GluCombine.silu())
     fused_swiglu_packed_bwd_with_out(gu[:1], dy, write_swiglu_inplace=True)
