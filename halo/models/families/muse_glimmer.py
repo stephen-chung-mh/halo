@@ -68,6 +68,7 @@ _FORWARD_ATTR = "_halo_muse_glimmer_fused"
 _COMPOSITE_FORWARD_ATTR = "_halo_muse_glimmer_vision_offload"
 _PACKED_WEIGHTS_ATTR = "_halo_packed_base_weights"
 _LORA_CACHE_ATTR = "_halo_lora_compute_cache"
+_BINDING_CACHE_ATTR = "_halo_layer_binding_cache"
 _VISION_OFFLOAD_ATTR = "_halo_vision_offloaded_device"
 _VISION_HOOK_ATTR = "_halo_vision_restore_hook"
 _MIN_HEADROOM_BYTES = 12 * 1024**3
@@ -77,6 +78,7 @@ _GLU_SILU = GluCombine.silu()
 
 _flash_adapter_cache: dict[str, object] = {}
 _zero_scalar_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_empty_zero_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 
 
 def _zero_1x1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -86,6 +88,15 @@ def _zero_1x1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         z = torch.zeros((1, 1), device=device, dtype=dtype)
         _zero_scalar_cache[key] = z
     return z
+
+
+def _empty_0(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, dtype)
+    e = _empty_zero_cache.get(key)
+    if e is None:
+        e = torch.empty(0, device=device, dtype=dtype)
+        _empty_zero_cache[key] = e
+    return e
 
 
 class _DirectFlashAttn3:
@@ -416,6 +427,31 @@ def _pack_frozen_group(linears: tuple[nn.Linear, ...]) -> torch.Tensor:
 
 
 def _bind_layer_or_reason(layer: nn.Module, x_dtype: torch.dtype) -> tuple[_LayerBinding | None, str | None]:
+    cached = getattr(layer, _BINDING_CACHE_ATTR, None)
+    if cached is not None:
+        c_dtype, c_mods, c_projs, c_adapter, c_ptrs, c_binding = cached
+        if (
+            c_dtype is x_dtype
+            and not any(
+                m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
+                for m in c_mods
+            )
+            and all(
+                not p.merged
+                and not p.disable_adapters
+                and len(p.active_adapters) == 1
+                and p.active_adapters[0] == c_adapter
+                for p in c_projs
+            )
+            and c_binding.w_qkvg.untyped_storage().data_ptr() == c_ptrs[0]
+            and c_binding.w_gu.untyped_storage().data_ptr() == c_ptrs[1]
+            and c_binding.lora_q.a.data_ptr() == c_ptrs[2]
+            and c_binding.lora_d.b.data_ptr() == c_ptrs[3]
+            and not c_binding.w_in.requires_grad
+            and c_binding.lora_q.a.requires_grad
+        ):
+            return c_binding, None
+
     if _has_hooks(layer):
         return None, "layer has hooks"
     attn, mlp = layer.self_attn, layer.mlp
@@ -473,43 +509,50 @@ def _bind_layer_or_reason(layer: nn.Module, x_dtype: torch.dtype) -> tuple[_Laye
     head_dim = attn.head_dim
     n_q_heads = q_base.out_features // head_dim
     n_kv_heads = k_base.out_features // head_dim
-    return (
-        _LayerBinding(
-            w_qkvg=w_qkvg,
-            w_o=o_base.weight,
-            w_gu=w_gu,
-            w_down=d_base.weight,
-            w_in=layer.input_layernorm.weight,
-            w_post_attn=layer.post_attention_layernorm.weight,
-            w_pre_ff=layer.pre_feedforward_layernorm.weight,
-            w_post_ff=layer.post_feedforward_layernorm.weight,
-            eps_in=float(layer.input_layernorm.eps),
-            eps_post_attn=float(layer.post_attention_layernorm.eps),
-            eps_pre_ff=float(layer.pre_feedforward_layernorm.eps),
-            eps_post_ff=float(layer.post_feedforward_layernorm.eps),
-            qk_eps=float(attn.qk_norm.eps),
-            qk_scale=float(attn.qk_scale_factor),
-            attn_scaling=float(attn.scaling),
-            sliding_window=attn.sliding_window,
-            n_q_heads=n_q_heads,
-            n_kv_heads=n_kv_heads,
-            head_dim=head_dim,
-            inter_dim=g_base.out_features,
-            lora_q=lq,
-            lora_k=lk,
-            lora_v=lv,
-            lora_o=lo,
-            lora_g=lg,
-            lora_u=lu,
-            lora_d=ld,
-            drop_qkv=lq.dropout_p,
-            drop_o=lo.dropout_p,
-            drop_gu=lg.dropout_p,
-            drop_d=ld.dropout_p,
-            lora_cache=_resolve_lora_cache(layer, (lq, lk, lv, lo, lg, lu, ld), x_dtype),
-        ),
-        None,
+    binding = _LayerBinding(
+        w_qkvg=w_qkvg,
+        w_o=o_base.weight,
+        w_gu=w_gu,
+        w_down=d_base.weight,
+        w_in=layer.input_layernorm.weight,
+        w_post_attn=layer.post_attention_layernorm.weight,
+        w_pre_ff=layer.pre_feedforward_layernorm.weight,
+        w_post_ff=layer.post_feedforward_layernorm.weight,
+        eps_in=float(layer.input_layernorm.eps),
+        eps_post_attn=float(layer.post_attention_layernorm.eps),
+        eps_pre_ff=float(layer.pre_feedforward_layernorm.eps),
+        eps_post_ff=float(layer.post_feedforward_layernorm.eps),
+        qk_eps=float(attn.qk_norm.eps),
+        qk_scale=float(attn.qk_scale_factor),
+        attn_scaling=float(attn.scaling),
+        sliding_window=attn.sliding_window,
+        n_q_heads=n_q_heads,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        inter_dim=g_base.out_features,
+        lora_q=lq,
+        lora_k=lk,
+        lora_v=lv,
+        lora_o=lo,
+        lora_g=lg,
+        lora_u=lu,
+        lora_d=ld,
+        drop_qkv=lq.dropout_p,
+        drop_o=lo.dropout_p,
+        drop_gu=lg.dropout_p,
+        drop_d=ld.dropout_p,
+        lora_cache=_resolve_lora_cache(layer, (lq, lk, lv, lo, lg, lu, ld), x_dtype),
     )
+    watched_mods = (layer, attn, mlp, *norms, attn_gate, *projs)
+    adapter_name = attn.q_proj.active_adapters[0]
+    ptrs = (
+        w_qkvg.untyped_storage().data_ptr(),
+        w_gu.untyped_storage().data_ptr(),
+        lq.a.data_ptr(),
+        ld.b.data_ptr(),
+    )
+    setattr(layer, _BINDING_CACHE_ATTR, (x_dtype, watched_mods, projs, adapter_name, ptrs, binding))
+    return binding, None
 
 
 def _bind_layer(layer: nn.Module, x_dtype: torch.dtype) -> _LayerBinding | None:
@@ -950,7 +993,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         ctx._attn_graph = attn_graph
         ctx.has_rope = cos is not None and sin is not None
 
-        empty = torch.empty(0, device=x.device, dtype=dt)
+        empty = _empty_0(x.device, dt)
         cos_s = cos if ctx.has_rope else empty
         sin_s = sin if ctx.has_rope else empty
 

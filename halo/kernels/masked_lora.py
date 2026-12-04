@@ -612,7 +612,7 @@ def fused_rmsnorm_masked_lora_da(
         block_n = 64
         n_blocks = triton.cdiv(width, block_n)
         r_blocks = triton.cdiv(max_r, _BLOCK_R)
-        if rows <= 512:
+        if rows <= 1024:
             split_t = 1
         elif rows <= 2048:
             split_t = 2
@@ -739,15 +739,15 @@ def warm_masked_lora_kernels(
     if device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
         return
     drop_modes = (0.05,) if has_dropout is True else ((0.0,) if has_dropout is False else (0.0, 0.05))
-    x_h = torch.zeros((640, hidden_size), device=device, dtype=dtype)
+    x_h = torch.zeros((1152, hidden_size), device=device, dtype=dtype)
     x_q = torch.zeros((64, q_dim), device=device, dtype=dtype)
     w_h = torch.zeros(hidden_size, device=device, dtype=norm_weight_dtype)
-    rstd_h = torch.ones(640, device=device, dtype=torch.float32)
+    rstd_h = torch.ones(1152, device=device, dtype=torch.float32)
 
     a_h = torch.zeros((lora_rank, hidden_size), device=device, dtype=dtype)
     a_q = torch.zeros((lora_rank, q_dim), device=device, dtype=dtype)
     dh_s = torch.zeros((64, lora_rank), device=device, dtype=dtype)
-    dh_l = torch.zeros((640, lora_rank), device=device, dtype=dtype)
+    dh_l = torch.zeros((1152, lora_rank), device=device, dtype=dtype)
 
     for drop_p in drop_modes:
         seeds3 = (1, 2, 3) if drop_p > 0.0 else ()
@@ -758,12 +758,13 @@ def warm_masked_lora_kernels(
             fused_masked_lora_dx_add_(x_q, (dh_s,), (a_q,), (2.0,), drop_p=drop_p, seeds=seeds1)
         fused_masked_lora_dx_add_(x_h[:64], (dh_s, dh_s), (a_h, a_h), (2.0, 2.0), drop_p=drop_p, seeds=seeds2)
         fused_masked_lora_dx_add_(x_h[:64], (dh_s, dh_s, dh_s), (a_h, a_h, a_h), (2.0, 2.0, 2.0), drop_p=drop_p, seeds=seeds3)
-        fused_rmsnorm_masked_lora_da(
-            x_h, (dh_l, dh_l), (2.0, 2.0), norm_weight=w_h, rstd=rstd_h, drop_p=drop_p, seeds=seeds2
-        )
-        fused_rmsnorm_masked_lora_da(
-            x_h, (dh_l, dh_l), (2.0, 2.0), norm_weight=None, rstd=None, drop_p=drop_p, seeds=seeds2
-        )
-        fused_rmsnorm_masked_lora_da(
-            x_h, (dh_l, dh_l, dh_l), (2.0, 2.0, 2.0), norm_weight=w_h, rstd=rstd_h, drop_p=drop_p, seeds=seeds3
-        )
+        for x_cur, dh_cur, rstd_cur in ((x_h[:64], dh_s, rstd_h[:64]), (x_h, dh_l, rstd_h)):
+            fused_rmsnorm_masked_lora_da(
+                x_cur, (dh_cur, dh_cur), (2.0, 2.0), norm_weight=w_h, rstd=rstd_cur, drop_p=drop_p, seeds=seeds2
+            )
+            fused_rmsnorm_masked_lora_da(
+                x_cur, (dh_cur, dh_cur), (2.0, 2.0), norm_weight=None, rstd=None, drop_p=drop_p, seeds=seeds2
+            )
+            fused_rmsnorm_masked_lora_da(
+                x_cur, (dh_cur, dh_cur, dh_cur), (2.0, 2.0, 2.0), norm_weight=w_h, rstd=rstd_cur, drop_p=drop_p, seeds=seeds3
+            )
