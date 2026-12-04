@@ -245,6 +245,7 @@ class TileOffloadSession:
         host_tail_only: bool = False,
         replay_before_streamed: bool = False,
         pair_forward_tiles: bool = False,
+        three_tile_layers: frozenset[int] = frozenset(),
     ) -> None:
         self.pool = pool
         self.device = pool.device
@@ -260,7 +261,9 @@ class TileOffloadSession:
         else:
             start = max(0, self.n_tiles - 1) if host_tail_only else 0
             self._host_tiles = range(start, self.n_tiles)
-        self._skip_first_host_tile: set[int] = set()
+        self._layer_host_tiles: dict[int, range | tuple[int, ...]] = {}
+        self._gpu_stage: tuple[torch.Tensor, ...] = ()
+        self._next_writer_slot: int | None = None
         all_host = len(self._host_tiles) == self.n_tiles
         self._resident_count = min(2, self.n_tiles) if keep_terminal_tiles and all_host else 0
         self._resident_layer: int | None = None
@@ -278,14 +281,20 @@ class TileOffloadSession:
             return
         self._owns_stage = True
         try:
-            self._prepare(offloaded_layers, max_host_bytes, replay_before_streamed and self.n_tiles == 2 and not host_tail_only)
+            self._prepare(
+                offloaded_layers, max_host_bytes, replay_before_streamed and self.n_tiles == 2 and not host_tail_only,
+                three_tile_layers if self._pair_forward_tiles else frozenset(),
+            )
         except BaseException:
             self.release_all()
             raise
         if not self.active_layers:
             self._return_stage()
 
-    def _prepare(self, offloaded_layers: list[int], max_host_bytes: int | None, replay_before_streamed: bool) -> None:
+    def _prepare(
+        self, offloaded_layers: list[int], max_host_bytes: int | None, replay_before_streamed: bool,
+        three_tile_layers: frozenset[int],
+    ) -> None:
         pool = self.pool
         tile_rows, cols, dtype = self.tile_rows, self.cols, self.dtype
         per_layer = len(self._host_tiles)
@@ -299,12 +308,21 @@ class TileOffloadSession:
                 required -= (layer - 1 in seen) + (layer + 1 in seen)
                 seen.add(layer)
             costs.append(required)
-        slabs = pool.lease_host_slabs(costs[-1], tile_rows, cols, dtype, max_host_bytes=max_host_bytes)
+        extra_layers = [layer for layer in offloaded_layers if layer in three_tile_layers]
+        slabs = pool.lease_host_slabs(costs[-1] + len(extra_layers), tile_rows, cols, dtype, max_host_bytes=max_host_bytes)
+        skip_first: set[int] = set()
         if self._pair_forward_tiles:
-            # Back each layer's last tile before assigning second slabs in the caller's priority order.
             admitted_layers = min(len(offloaded_layers), len(slabs))
-            upgraded = len(slabs) - admitted_layers
-            self._skip_first_host_tile = set(offloaded_layers[upgraded:admitted_layers])
+            extra = len(slabs) - costs[-1]
+            if extra > 0:
+                # Rotate only when every layer has two slabs and at least one can use a third.
+                self._next_writer_slot = 0
+                self._layer_host_tiles = dict.fromkeys(offloaded_layers, (0, 2))
+                for rank, layer in enumerate(extra_layers):
+                    self._layer_host_tiles[layer] = (0, 1, 3) if rank < extra else (0, 1)
+            else:
+                upgraded = len(slabs) - admitted_layers
+                skip_first = set(offloaded_layers[upgraded:admitted_layers])
         else:
             admitted_layers = bisect_right(costs, len(slabs)) - 1
             remainder = slabs[costs[admitted_layers]:]
@@ -312,12 +330,13 @@ class TileOffloadSession:
                 pool.return_host_slabs(tile_rows, cols, dtype, remainder)
         admitted = sorted(offloaded_layers[:admitted_layers])
         if replay_before_streamed:
-            self._skip_first_host_tile = {a for a, b in zip(admitted, admitted[1:], strict=False) if b == a + 1}
+            skip_first = {a for a, b in zip(admitted, admitted[1:], strict=False) if b == a + 1}
         if self._resident_count and admitted:
             self._resident_layer = admitted[-1]
         start = 0
         for li in admitted:
-            count = per_layer - (li in self._skip_first_host_tile)
+            tiles = self._layer_host_tiles.setdefault(li, self._host_tiles[1:] if li in skip_first else self._host_tiles)
+            count = len(tiles)
             if li == self._resident_layer:
                 count -= self._resident_count
             self._layer_slabs[li] = slabs[start : start + count]
@@ -328,7 +347,12 @@ class TileOffloadSession:
             if pool.copy_stream is not None:
                 self._compute_stream = torch.cuda.current_stream(self.device)
                 self._compute_stream.wait_stream(pool.copy_stream)
-            self._gpu_stage, self._gpu_consumed = pool.ensure_gpu_stage(tile_rows, cols, dtype)
+            stage, self._gpu_consumed = pool.ensure_gpu_stage(tile_rows, cols, dtype)
+            self._gpu_stage = stage
+            if self._next_writer_slot is not None:
+                self._gpu_stage = (*stage, torch.empty_like(stage[0]))
+                if len(pool._gpu_d2h_slot) == 2:
+                    pool._gpu_d2h_slot.append(None)
             if self._compute_stream is not None:
                 for slot in self._gpu_stage:
                     slot.record_stream(self._compute_stream)
@@ -338,9 +362,8 @@ class TileOffloadSession:
         return layer_idx in self._layer_slabs
 
     def replays_tile(self, tile_idx: int, layer_idx: int | None = None) -> bool:
-        return tile_idx not in self._host_tiles or (
-            tile_idx == self._host_tiles.start and layer_idx in self._skip_first_host_tile
-        )
+        tiles = self._host_tiles if layer_idx is None else self._layer_host_tiles.get(layer_idx, self._host_tiles)
+        return tile_idx not in tiles
 
     def forward_tiles(self, layer_idx: int) -> Iterable[int]:
         """Produce the first backward tiles last so they can remain in the two stage slots."""
@@ -354,9 +377,11 @@ class TileOffloadSession:
             tile_idx -= self._resident_count
             if tile_idx < 0:
                 raise RuntimeError("The resident activation tile has not been produced")
-        return self._layer_slabs[layer_idx][self._host_tiles.index(tile_idx) - (layer_idx in self._skip_first_host_tile)]
+        return self._layer_slabs[layer_idx][self._layer_host_tiles[layer_idx].index(tile_idx)]
 
     def _forward_slot(self, tile_idx: int) -> int:
+        if self._next_writer_slot is not None:
+            return self._next_writer_slot
         return tile_idx // 2 if self._pair_forward_tiles else tile_idx & 1
 
     def acquire_fwd_slot(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
@@ -385,6 +410,8 @@ class TileOffloadSession:
             return
         host_dst = self._host_slab(layer_idx, tile_idx)[:rows]
         gpu_src = self._gpu_stage[slot][:rows]
+        if self._next_writer_slot is not None:
+            self._next_writer_slot = (slot + 1) % 3
         if self.device.type != "cuda":
             host_dst.copy_(gpu_src)
             return
@@ -448,6 +475,10 @@ class TileOffloadSession:
 
     def start_backward_prefetch(self) -> None:
         """Called at decoder exit so the first offloaded tiles stream H2D behind the LM head + CE."""
+        if self._next_writer_slot is not None:
+            # record_stream above keeps the extra storage safe until its final outgoing copy completes.
+            self._gpu_stage = self._gpu_stage[:2]
+            self._next_writer_slot = None
         if not self._layer_slabs:
             return
         if self._resident_layer is not None and any(
@@ -518,6 +549,11 @@ class TileOffloadSession:
 
     def _return_stage(self) -> None:
         if self._owns_stage:
+            if len(self.pool._gpu_d2h_slot) > 2:
+                # A forward-only pass can return the lease before backward prefetch starts.
+                del self.pool._gpu_d2h_slot[2:]
+                self._gpu_stage = self._gpu_stage[:2]
+                self._next_writer_slot = None
             if self._compute_stream is not None:
                 # Cover both the last compute reader and any copies queued by an abandoned forward.
                 self.pool.copy_stream.wait_stream(self._compute_stream)

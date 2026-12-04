@@ -1649,20 +1649,18 @@ def _build_text_model_forward(original):
             vocab_size=int(getattr(self.config, "vocab_size", 202048)),
             element_size=hidden_states.element_size(),
         )
-        tiers = resolve_layer_tiers(
-            len(layers),
-            self.config.layer_types[: len(layers)],
-            tokens=tokens,
-            hidden_size=hidden,
-            q_dim=q_dim,
-            kv_dim=kv_dim,
-            inter_dim=b0.inter_dim,
-            n_q_heads=b0.n_q_heads,
-            element_size=hidden_states.element_size(),
-            available_bytes=avail_bytes,
-            lora_rank=max(b0.lora_q.a.shape[0], b0.lora_g.a.shape[0]),
-            override=_remat_tier_override(),
-        )
+        layer_types = self.config.layer_types[: len(layers)]
+        override = _remat_tier_override()
+
+        def plan_for_bytes(available: int) -> list[int]:
+            return resolve_layer_tiers(
+                len(layers), layer_types, tokens=tokens, hidden_size=hidden, q_dim=q_dim, kv_dim=kv_dim,
+                inter_dim=b0.inter_dim, n_q_heads=b0.n_q_heads, element_size=hidden_states.element_size(),
+                available_bytes=max(0, available), lora_rank=max(b0.lora_q.a.shape[0], b0.lora_g.a.shape[0]),
+                override=override,
+            )
+
+        tiers = plan_for_bytes(avail_bytes)
         offload_session: TileOffloadSession | None = None
         if (
             activation_offload_enabled()
@@ -1672,23 +1670,12 @@ def _build_text_model_forward(original):
         ):
             pool = get_offload_pool(hidden_states.device)
             offload_tiers = tiers
+            slot_bytes = _MLP_TILE_TOKENS * (2 * b0.inter_dim) * hidden_states.element_size()
+            remaining = avail_bytes
             # A reusable stage is already included in the allocator's live byte count.
             if not pool.has_gpu_stage(_MLP_TILE_TOKENS, 2 * b0.inter_dim, hidden_states.dtype):
-                stage_bytes = 2 * _MLP_TILE_TOKENS * (2 * b0.inter_dim) * hidden_states.element_size()
-                offload_tiers = resolve_layer_tiers(
-                    len(layers),
-                    self.config.layer_types[: len(layers)],
-                    tokens=tokens,
-                    hidden_size=hidden,
-                    q_dim=q_dim,
-                    kv_dim=kv_dim,
-                    inter_dim=b0.inter_dim,
-                    n_q_heads=b0.n_q_heads,
-                    element_size=hidden_states.element_size(),
-                    available_bytes=max(0, avail_bytes - stage_bytes),
-                    lora_rank=max(b0.lora_q.a.shape[0], b0.lora_g.a.shape[0]),
-                    override=_remat_tier_override(),
-                )
+                remaining -= 2 * slot_bytes
+                offload_tiers = plan_for_bytes(remaining)
             # Prioritize Tier-1 layers (already keep attention+down), then Tier-2, then Tier-3.
             offload_candidates = [
                 i for t_target in (TIER_ATTN_KEPT_DOWN_EXEMPT, TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT)
@@ -1699,6 +1686,14 @@ def _build_text_model_forward(original):
                 # On datacenter Blackwell the projections outrun the host link during long tiled MLPs.
                 # With four full tiles, successive pairs of writers leave time for each outgoing copy.
                 blackwell = torch.cuda.get_device_capability(hidden_states.device)[0] == 10
+                paired = blackwell and tokens == 4 * _MLP_TILE_TOKENS
+                three_tile_layers: frozenset[int] = frozenset()
+                if paired and override is None:
+                    # The third forward slot must fit alongside all retained activations.
+                    after_slot = remaining - slot_bytes
+                    minimum = len(layers) * tokens * hidden * hidden_states.element_size()
+                    if after_slot >= minimum and plan_for_bytes(after_slot) == offload_tiers:
+                        three_tile_layers = frozenset(i for i in offload_candidates if layer_types[i] == "full_attention")
                 offload_session = TileOffloadSession(
                     pool,
                     offload_candidates,
@@ -1709,7 +1704,8 @@ def _build_text_model_forward(original):
                     keep_terminal_tiles=True,
                     host_tail_only=blackwell and tokens > 3 * _MLP_TILE_TOKENS,
                     replay_before_streamed=blackwell and tokens == 2 * _MLP_TILE_TOKENS,
-                    pair_forward_tiles=blackwell and tokens == 4 * _MLP_TILE_TOKENS,
+                    pair_forward_tiles=paired,
+                    three_tile_layers=three_tile_layers,
                 )
                 if offload_session.active_layers:
                     tiers = offload_tiers

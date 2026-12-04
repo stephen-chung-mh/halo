@@ -334,6 +334,72 @@ def test_adjacent_layers_can_complete_a_chain_at_the_host_limit() -> None:
     assert not pool._stage_in_use
 
 
+@pytest.mark.parametrize("slabs", [5, 8, 9, 10, 12])
+def test_optional_forward_slot_uses_only_surplus_host_slabs(slabs: int) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    priority = [3, 0, 2, 1]
+    session = TileOffloadSession(
+        pool, priority, tokens=15, tile_rows=4, cols=4, dtype=torch.float32,
+        max_host_bytes=64 * slabs, pair_forward_tiles=True, three_tile_layers=frozenset({0, 3}),
+    )
+    assert pool.total_pinned_bytes == 64 * min(10, slabs)
+    assert session.active_layers == set(priority)
+    addresses = [s.data_ptr() for s in session._gpu_stage]
+    assert len(set(addresses)) == (3 if slabs > 8 else 2)
+    sent = 0
+    for layer in sorted(priority):
+        if slabs > 8:
+            backed = {0, 1} if layer in (0, 3) else {0, 2}
+            if layer == 3 or (layer == 0 and slabs >= 10):
+                backed.add(3)
+        else:
+            backed = {1, 3} if priority.index(layer) < slabs - 4 else {3}
+        for tile in session.forward_tiles(layer):
+            assert session.replays_tile(tile, layer) == (tile not in backed)
+            rows = min(4, 15 - tile * 4)
+            out = session.acquire_fwd_slot(layer, tile, rows)
+            assert out.data_ptr() == addresses[sent % 3 if slabs > 8 else tile // 2]
+            out.fill_(10 * layer + tile)
+            session.commit_fwd_tile(layer, tile, rows)
+            sent += tile in backed
+    session.start_backward_prefetch()
+    assert len(session._gpu_stage) == 2
+    for layer in (2, 0, 3, 1):
+        for tile in range(4):
+            rows = min(4, 15 - tile * 4)
+            if session.replays_tile(tile, layer):
+                view = session.acquire_replay_slot(layer, tile, rows)
+                view.fill_(-1)
+            else:
+                view = session.acquire_bwd_tile(layer, tile, rows)
+                assert torch.all(view == 10 * layer + tile)
+            assert view.data_ptr() == addresses[tile % 2]
+            session.release_bwd_tile(layer, tile)
+        session.release_layer(layer)
+    assert len(pool._gpu_d2h_slot) == 2 and not pool._stage_in_use
+
+
+def test_third_writer_allocation_failure_and_abandoned_forward(monkeypatch) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    args = {
+        "tokens": 16, "tile_rows": 4, "cols": 4, "dtype": torch.float32, "pair_forward_tiles": True,
+        "three_tile_layers": frozenset({0}), "max_host_bytes": 192,
+    }
+
+    def fail(*args):
+        raise RuntimeError("no third writer")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(torch, "empty_like", fail)
+        with pytest.raises(RuntimeError, match="no third writer"):
+            TileOffloadSession(pool, [0], **args)
+    for _ in range(2):
+        session = TileOffloadSession(pool, [0], **args)
+        assert len(session._gpu_stage) == 3 and pool.total_pinned_bytes == 192
+        session.release_all()
+        assert len(session._gpu_stage) == 2 and not pool._stage_in_use
+
+
 def test_setup_failure_releases_stage_and_host_slabs(monkeypatch) -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     spec = {"tokens": 7, "tile_rows": 4, "cols": 3, "dtype": torch.float32, "max_host_bytes": 96}
