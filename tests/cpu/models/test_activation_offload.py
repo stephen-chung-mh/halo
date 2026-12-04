@@ -203,6 +203,43 @@ def test_gpu_stage_residency_follows_admission_and_storage_geometry() -> None:
     assert not pool.has_gpu_stage(8, 4, torch.bfloat16)
 
 
+@pytest.mark.parametrize("tokens", [15, 17])
+def test_tail_backing_keeps_one_slab_per_layer_across_partial_traversals(tokens: int) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    session = TileOffloadSession(
+        pool,
+        [0, 1, 2],
+        tokens=tokens,
+        tile_rows=4,
+        cols=8,
+        dtype=torch.float32,
+        host_tail_only=True,
+        keep_terminal_tiles=True,
+        max_host_bytes=3 * 4 * 8 * 4,
+    )
+    assert session.active_layers == {0, 1, 2}
+    assert pool.total_pinned_bytes == 3 * 4 * 8 * 4
+    for layer in range(3):
+        for tile in session.forward_tiles(layer):
+            rows = min(4, tokens - 4 * tile)
+            session.acquire_fwd_slot(layer, tile, rows).fill_(10 * layer + tile)
+            session.commit_fwd_tile(layer, tile, rows)
+    session.start_backward_prefetch()
+    for layer in (2, 0, 1):
+        for tile in range(session.n_tiles):
+            rows = min(4, tokens - 4 * tile)
+            assert session.replays_tile(tile) == (tile < session.n_tiles - 1)
+            if session.replays_tile(tile):
+                slot = session.acquire_replay_slot(layer, tile, rows)
+                slot.fill_(10 * layer + tile)
+            else:
+                slot = session.acquire_bwd_tile(layer, tile, rows)
+                assert torch.all(slot == 10 * layer + tile)
+            session.release_bwd_tile(layer, tile)
+        session.release_layer(layer)
+    assert not pool._stage_in_use
+
+
 def test_pending_forward_exclusively_owns_prefetched_tiles() -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     spec = {"tokens": 7, "tile_rows": 4, "cols": 3, "dtype": torch.float32, "max_host_bytes": 1024}

@@ -680,9 +680,10 @@ def _gu_lora_forward(
     *,
     seeds_gu: tuple[int, int] = (0, 0),
     base_row: int = 0,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     lc = binding.lora_cache
-    gate_up = torch.mm(h2, binding.w_gu.t())
+    gate_up = torch.mm(h2, binding.w_gu.t(), out=out)
     h_g, h_u = fused_masked_lora_a_fwd(
         h2, (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=base_row
     )
@@ -703,8 +704,8 @@ def _mlp_tiled_forward(
     layer_idx: int = -1,
 ) -> torch.Tensor:
     """Compute ``y_down [T, H]`` in token tiles so transient ``[tile, 2*I]`` gate/up buffers stay bounded at 16k-65k.
-    When ``offload_session`` covers ``layer_idx``, stages each tile into the pooled double-buffered GPU ring and queues
-    an async D2H copy to pinned host memory so backward skips ``gate_up`` recomputation."""
+    An offload session stages each tile in the shared GPU ring. Host-backed tiles transfer to pinned memory
+    and the backward pass reconstructs any remaining tiles from the input and its original dropout seeds."""
     tokens = h2.shape[0]
     lc = binding.lora_cache
     y_down = torch.empty_like(h2)
@@ -716,12 +717,9 @@ def _mlp_tiled_forward(
         rows = t1 - t0
         if offload:
             gu_t = offload_session.acquire_fwd_slot(layer_idx, ti, rows)
-            torch.mm(h2[t0:t1], binding.w_gu.t(), out=gu_t)
-            hg_t, hu_t = fused_masked_lora_a_fwd(
-                h2[t0:t1], (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
+            gu_t, hg_t, hu_t = _gu_lora_forward(
+                h2[t0:t1], binding, inter, seeds_gu=seeds_gu, base_row=t0, out=gu_t
             )
-            gu_t[:, :inter].addmm_(hg_t, lc.b_g.t(), alpha=binding.lora_g.scaling)
-            gu_t[:, inter:].addmm_(hu_t, lc.b_u.t(), alpha=binding.lora_u.scaling)
             del hg_t, hu_t
             offload_session.commit_fwd_tile(layer_idx, ti, rows)
         else:
@@ -779,11 +777,13 @@ def _mlp_tiled_backward(
         rows = t1 - t0
         h2_t = h2[t0:t1]
         dyd_t = d_y_down[t0:t1]
-        if offload:
+        restore = offload and not offload_session.replays_tile(ti)
+        if restore:
             gu_t = offload_session.acquire_bwd_tile(layer_idx, ti, rows)
             hg_t = hu_t = None
         else:
-            gu_t, hg_t, hu_t = _gu_lora_forward(h2_t, binding, inter, seeds_gu=seeds_gu, base_row=t0)
+            dest = offload_session.acquire_replay_slot(layer_idx, ti, rows) if offload else None
+            gu_t, hg_t, hu_t = _gu_lora_forward(h2_t, binding, inter, seeds_gu=seeds_gu, base_row=t0, out=dest)
         d_sw_t = torch.mm(dyd_t, binding.w_down)
         d_hd_t = torch.mm(dyd_t, lc.b_d)
         fused_masked_lora_dx_add_(
@@ -809,7 +809,7 @@ def _mlp_tiled_backward(
         fused_masked_lora_dx_add_(
             dh2_t, (d_hg_t, d_hu_t), (lc.a_g, lc.a_u), s_gu, drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
         )
-        if offload:
+        if restore:
             hg_t, hu_t = fused_masked_lora_a_fwd(
                 h2_t, (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
             )
@@ -1696,6 +1696,11 @@ def _build_text_model_forward(original):
                 if t == t_target
             ]
             if offload_candidates:
+                # On datacenter Blackwell the projections outrun the host link during long tiled MLPs.
+                # The final tile can transfer while computation proceeds into the next decoder layer.
+                host_tail_only = (
+                    tokens > 3 * _MLP_TILE_TOKENS and torch.cuda.get_device_capability(hidden_states.device)[0] == 10
+                )
                 offload_session = TileOffloadSession(
                     pool,
                     offload_candidates,
@@ -1704,6 +1709,7 @@ def _build_text_model_forward(original):
                     cols=2 * b0.inter_dim,
                     dtype=hidden_states.dtype,
                     keep_terminal_tiles=True,
+                    host_tail_only=host_tail_only,
                 )
                 if offload_session.active_layers:
                     tiers = offload_tiers
