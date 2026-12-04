@@ -267,6 +267,31 @@ def test_pending_forward_exclusively_owns_prefetched_tiles() -> None:
     assert pool.total_pinned_bytes == 0
 
 
+def test_adjacent_layers_can_complete_a_chain_at_the_host_limit() -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    session = TileOffloadSession(
+        pool, [4, 2, 3, 0], tokens=7, tile_rows=4, cols=8, dtype=torch.float32,
+        keep_terminal_tiles=True, replay_before_streamed=True, max_host_bytes=256,
+    )
+    assert session.active_layers == {2, 3, 4}
+    assert pool.total_pinned_bytes == 256
+    for layer in sorted(session.active_layers):
+        for tile in session.forward_tiles(layer):
+            rows = min(4, 7 - 4 * tile)
+            session.acquire_fwd_slot(layer, tile, rows).fill_(10 * layer + tile)
+            session.commit_fwd_tile(layer, tile, rows)
+    session.start_backward_prefetch()
+    for layer in (2, 3):
+        assert session.replays_tile(0, layer) and not session.replays_tile(1, layer)
+        session.acquire_replay_slot(layer, 0, 4).fill_(10 * layer)
+        assert not session.has_layer(4)
+        session.release_bwd_tile(layer, 0)
+        assert torch.all(session.acquire_bwd_tile(layer, 1, 3) == 10 * layer + 1)
+        session.release_bwd_tile(layer, 1)
+        session.release_layer(layer)
+    assert not pool._stage_in_use
+
+
 def test_setup_failure_releases_stage_and_host_slabs(monkeypatch) -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     spec = {"tokens": 7, "tile_rows": 4, "cols": 3, "dtype": torch.float32, "max_host_bytes": 96}
