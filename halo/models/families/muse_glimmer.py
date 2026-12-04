@@ -1685,38 +1685,43 @@ def _build_text_model_forward(original):
             and tokens > _MLP_TILE_TOKENS
             and any(t >= TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers)
         ):
-            stage_bytes = 2 * _MLP_TILE_TOKENS * (2 * b0.inter_dim) * hidden_states.element_size()
-            avail_after_stage = max(0, avail_bytes - stage_bytes)
-            tiers = resolve_layer_tiers(
-                len(layers),
-                self.config.layer_types[: len(layers)],
-                tokens=tokens,
-                hidden_size=hidden,
-                q_dim=q_dim,
-                kv_dim=kv_dim,
-                inter_dim=b0.inter_dim,
-                n_q_heads=b0.n_q_heads,
-                element_size=hidden_states.element_size(),
-                available_bytes=avail_after_stage,
-                lora_rank=max(b0.lora_q.a.shape[0], b0.lora_g.a.shape[0]),
-                override=_remat_tier_override(),
-            )
+            pool = get_offload_pool(hidden_states.device)
+            offload_tiers = tiers
+            # A reusable stage is already included in the allocator's live byte count.
+            if not pool.has_gpu_stage(_MLP_TILE_TOKENS, 2 * b0.inter_dim, hidden_states.dtype):
+                stage_bytes = 2 * _MLP_TILE_TOKENS * (2 * b0.inter_dim) * hidden_states.element_size()
+                offload_tiers = resolve_layer_tiers(
+                    len(layers),
+                    self.config.layer_types[: len(layers)],
+                    tokens=tokens,
+                    hidden_size=hidden,
+                    q_dim=q_dim,
+                    kv_dim=kv_dim,
+                    inter_dim=b0.inter_dim,
+                    n_q_heads=b0.n_q_heads,
+                    element_size=hidden_states.element_size(),
+                    available_bytes=max(0, avail_bytes - stage_bytes),
+                    lora_rank=max(b0.lora_q.a.shape[0], b0.lora_g.a.shape[0]),
+                    override=_remat_tier_override(),
+                )
             # Prioritize Tier-1 layers (already keep attention+down), then Tier-2, then Tier-3.
             offload_candidates = [
                 i for t_target in (TIER_ATTN_KEPT_DOWN_EXEMPT, TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT)
-                for i, t in enumerate(tiers)
+                for i, t in enumerate(offload_tiers)
                 if t == t_target
             ]
             if offload_candidates:
                 offload_session = TileOffloadSession(
-                    get_offload_pool(hidden_states.device),
+                    pool,
                     offload_candidates,
                     tokens=tokens,
                     tile_rows=_MLP_TILE_TOKENS,
                     cols=2 * b0.inter_dim,
                     dtype=hidden_states.dtype,
                 )
-                if not offload_session.active_layers:
+                if offload_session.active_layers:
+                    tiers = offload_tiers
+                else:
                     offload_session = None
 
         n_offload = len(offload_session.active_layers) if offload_session is not None else 0

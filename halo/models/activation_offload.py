@@ -72,16 +72,18 @@ class PinnedTileOffloadPool:
     def total_pinned_bytes(self) -> int:
         return self._total_pinned_bytes
 
+    def has_gpu_stage(self, tile_rows: int, cols: int, dtype: torch.dtype) -> bool:
+        return self._gpu_stage is not None and self._gpu_stage_key == (tile_rows, cols, dtype)
+
     def ensure_gpu_stage(
         self, tile_rows: int, cols: int, dtype: torch.dtype
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.cuda.Event, torch.cuda.Event]]:
-        key = (tile_rows, cols, dtype)
-        if self._gpu_stage is None or self._gpu_stage_key != key:
+        if not self.has_gpu_stage(tile_rows, cols, dtype):
             self._gpu_stage = (
                 torch.empty((tile_rows, cols), device=self.device, dtype=dtype),
                 torch.empty((tile_rows, cols), device=self.device, dtype=dtype),
             )
-            self._gpu_stage_key = key
+            self._gpu_stage_key = (tile_rows, cols, dtype)
             if self.device.type == "cuda":
                 e0 = torch.cuda.Event()
                 e1 = torch.cuda.Event()

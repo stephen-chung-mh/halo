@@ -79,3 +79,20 @@ def test_tile_offload_session_respects_host_budget() -> None:
     assert session.active_layers == frozenset({0, 1})
     assert pool.total_pinned_bytes == 512
     session.release_all()
+
+
+def test_gpu_stage_residency_follows_admission_and_storage_geometry() -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    args = {"tokens": 16, "tile_rows": 8, "cols": 4, "dtype": torch.bfloat16}
+    denied = TileOffloadSession(pool, [0], max_host_bytes=64, **args)
+    assert not denied.active_layers
+    assert not pool.has_gpu_stage(8, 4, torch.bfloat16)
+
+    admitted = TileOffloadSession(pool, [0], max_host_bytes=128, **args)
+    assert admitted.active_layers == {0}
+    admitted.release_all()
+    assert pool.has_gpu_stage(8, 4, torch.bfloat16)
+    assert not pool.has_gpu_stage(4, 8, torch.bfloat16)
+    assert not pool.has_gpu_stage(8, 4, torch.float16)
+    pool.clear()
+    assert not pool.has_gpu_stage(8, 4, torch.bfloat16)
