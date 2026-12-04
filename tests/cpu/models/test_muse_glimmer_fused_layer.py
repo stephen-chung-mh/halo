@@ -21,6 +21,7 @@ from halo.models.families.muse_glimmer import (
     _offloadable_vision_submodules,
     apply_muse_glimmer_patches,
     resolve_layer_tiers,
+    resolve_x_mid_retention,
     run_fused_decoder_layer,
 )
 from halo.models.segment_markers import single_row_varlen_kwargs
@@ -409,6 +410,126 @@ def test_unpadded_contiguous_batch_accepts_single_doc_varlen_and_rejects_packed(
     # Batch > 1 with varlen must be rejected.
     ok_b2, _ = _is_unpadded_contiguous_batch(None, None, varlen, batch=2, seq_len=16)
     assert not ok_b2
+
+
+@pytest.mark.parametrize("tier", [TIER_FULL_SAVE, TIER_ATTN_KEPT_DOWN_EXEMPT, TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT])
+@pytest.mark.parametrize("save_x_mid", [False, True])
+def test_shared_input_4seed_lora_matches_eager_and_tiled_across_tiers(tier, save_x_mid):
+    if save_x_mid and tier != TIER_FULL_SAVE:
+        pytest.skip("save_x_mid only applies to Tier 0")
+    p = 0.25
+    seeds = (111, 111, 111, 222, 333, 333, 444)
+    ref_model = _build_peft_tiny_model(lora_dropout=p)
+    fused_model = copy.deepcopy(ref_model)
+    ref_lm = ref_model.base_model.model.model.language_model
+    fused_lm = fused_model.base_model.model.model.language_model
+
+    torch.manual_seed(91)
+    x_ref = torch.randn(2, 16, ref_lm.config.hidden_size, requires_grad=True)
+    x_fus = x_ref.detach().clone().requires_grad_(True)
+    pos_ids = torch.arange(16).unsqueeze(0)
+    pos_emb = ref_lm.rotary_emb(x_ref, pos_ids)
+
+    out_r = _eager_layer_with_stateless_dropout(
+        ref_lm.layers[0], x_ref, pos_emb, _reference_attn_callable, p, seeds
+    )
+    out_f = run_fused_decoder_layer(
+        fused_lm.layers[0],
+        x_fus,
+        pos_emb,
+        _reference_attn_callable,
+        tier,
+        mlp_tile=8,
+        dropout_seeds=seeds,
+        save_x_mid=save_x_mid,
+    )
+    assert out_f is not None
+    torch.testing.assert_close(out_f, out_r, atol=5e-5, rtol=5e-5)
+
+    go = torch.randn_like(out_r)
+    out_r.backward(go)
+    out_f.backward(go)
+    torch.testing.assert_close(x_fus.grad, x_ref.grad, atol=5e-5, rtol=5e-5)
+    for (nr, pr), (nf, pf) in zip(
+        ref_lm.layers[0].named_parameters(), fused_lm.layers[0].named_parameters(), strict=True
+    ):
+        assert nr == nf
+        if pr.requires_grad:
+            assert pf.grad is not None, f"missing grad on {nf}"
+            torch.testing.assert_close(pf.grad, pr.grad, atol=6e-4, rtol=5e-4, msg=lambda m: f"{nf}: {m}")
+            cos = torch.nn.functional.cosine_similarity(pf.grad.flatten(), pr.grad.flatten(), dim=0).item()
+            assert cos >= 0.999999, f"{nf}: grad cosine {cos} < 0.999999"
+
+
+def test_shared_4seed_two_step_adamw_refreshes_concatenated_a_cache_and_retain_graph_x_mid():
+    p = 0.25
+    seeds = (19, 19, 19, 37, 53, 53, 71)
+    ref_model = _build_peft_tiny_model(lora_dropout=p)
+    fus_model = copy.deepcopy(ref_model)
+    ref_layer = ref_model.base_model.model.model.language_model.layers[0]
+    fus_layer = fus_model.base_model.model.model.language_model.layers[0]
+    opt_ref = torch.optim.AdamW([p_ for p_ in ref_layer.parameters() if p_.requires_grad], lr=1e-2)
+    opt_fus = torch.optim.AdamW([p_ for p_ in fus_layer.parameters() if p_.requires_grad], lr=1e-2)
+    pos_ids = torch.arange(16).unsqueeze(0)
+    hidden = ref_model.config.text_config.hidden_size
+
+    for step in range(2):
+        torch.manual_seed(120 + step)
+        xr = torch.randn(2, 16, hidden, requires_grad=True)
+        xf = xr.detach().clone().requires_grad_(True)
+        pos_emb = ref_model.base_model.model.model.language_model.rotary_emb(xr, pos_ids)
+        opt_ref.zero_grad()
+        opt_fus.zero_grad()
+        out_r = _eager_layer_with_stateless_dropout(ref_layer, xr, pos_emb, _reference_attn_callable, p, seeds)
+        out_f = run_fused_decoder_layer(
+            fus_layer, xf, pos_emb, _reference_attn_callable, TIER_FULL_SAVE, dropout_seeds=seeds, save_x_mid=True
+        )
+        torch.testing.assert_close(out_f, out_r, atol=5e-5, rtol=5e-5)
+        go = torch.randn_like(out_r)
+        out_r.backward(go)
+        out_f.backward(go)
+        opt_ref.step()
+        opt_fus.step()
+
+    for (nr, pr), (nf, pf) in zip(ref_layer.named_parameters(), fus_layer.named_parameters(), strict=True):
+        if pr.requires_grad:
+            torch.testing.assert_close(pf, pr, atol=3e-4, rtol=3e-4, msg=lambda m: f"{nf}: {m}")
+
+    # Verify saved x_mid stays immutable under retain_graph=True with two distinct cotangents.
+    x_rg = torch.randn(1, 15, hidden, requires_grad=True)
+    inputs = (x_rg, *(p_ for p_ in fus_layer.parameters() if p_.requires_grad))
+    cotangents = [torch.randn_like(x_rg) for _ in range(2)]
+    out_rg = run_fused_decoder_layer(
+        fus_layer, x_rg, None, _reference_attn_callable, TIER_FULL_SAVE, dropout_seeds=seeds, save_x_mid=True
+    )
+    g0 = torch.autograd.grad(out_rg, inputs, cotangents[0], retain_graph=True)
+    g1 = torch.autograd.grad(out_rg, inputs, cotangents[1])
+    for cot, obs in zip(cotangents, (g0, g1), strict=True):
+        fresh = run_fused_decoder_layer(
+            fus_layer, x_rg, None, _reference_attn_callable, TIER_FULL_SAVE, dropout_seeds=seeds, save_x_mid=True
+        )
+        for act, exp in zip(obs, torch.autograd.grad(fresh, inputs, cot), strict=True):
+            torch.testing.assert_close(act, exp, atol=0, rtol=0)
+
+
+def test_resolve_x_mid_retention_uses_only_spare_tier0_budget():
+    layer_types = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"] * 13
+    kwargs = {
+        "hidden_size": 6656,
+        "q_dim": 4096,
+        "kv_dim": 256,
+        "inter_dim": 19968,
+        "n_q_heads": 32,
+        "element_size": 2,
+    }
+    tiers_4k = resolve_layer_tiers(52, layer_types, tokens=4096, available_bytes=62 * 1024**3, **kwargs)
+    x_mid_4k = resolve_x_mid_retention(tiers_4k, tokens=4096, available_bytes=62 * 1024**3, **kwargs)
+    assert all(x_mid_4k)
+
+    # Tight budget fitting only Tier 1/2/3 must retain zero x_mid buffers.
+    tiers_32k = resolve_layer_tiers(52, layer_types, tokens=32768, available_bytes=62 * 1024**3, **kwargs)
+    x_mid_32k = resolve_x_mid_retention(tiers_32k, tokens=32768, available_bytes=62 * 1024**3, **kwargs)
+    assert not any(x_mid_32k)
 
 
 if __name__ == "__main__":

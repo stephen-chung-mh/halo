@@ -676,6 +676,176 @@ def _qkv_qk_norm_scale_rope_bwd_kernel(
         tl.store(dqkvg_ptr + out_base + HALF_D + idx, v2, mask=h_mask)
 
 
+@triton.jit
+def _qkv_qk_norm_scale_rope_fwd_1tok_kernel(
+    qkvg_ptr,
+    cos_ptr,
+    sin_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    v_out_ptr,
+    q_rstd_ptr,
+    k_rstd_ptr,
+    stride_qkvg,
+    cos_stride_b,
+    cos_stride_s,
+    seq_len,
+    qk_eps,
+    qk_scale,
+    HAS_ROPE: tl.constexpr,
+    N_Q_HEADS: tl.constexpr,
+    N_KV_HEADS: tl.constexpr,
+    HALF_D: tl.constexpr,
+):
+    """One-block-per-token fused Q/K RMSNorm + scale + RoPE + V copy, loading ``cos``/``sin`` once per token."""
+    tok = tl.program_id(0).to(tl.int64)
+    d = 2 * HALF_D
+    idx = tl.arange(0, HALF_D)[None, :]
+    if HAS_ROPE:
+        b = tok // seq_len
+        s = tok % seq_len
+        c_off = b * cos_stride_b + s * cos_stride_s + idx
+        c = tl.load(cos_ptr + c_off).to(tl.float32)
+        sn = tl.load(sin_ptr + c_off).to(tl.float32)
+
+    q_heads = tl.arange(0, N_Q_HEADS)
+    q_base = tok * stride_qkvg + q_heads[:, None] * d
+    qx1 = tl.load(qkvg_ptr + q_base + idx).to(tl.float32)
+    qx2 = tl.load(qkvg_ptr + q_base + HALF_D + idx).to(tl.float32)
+    q_rstd = tl.rsqrt((tl.sum(qx1 * qx1, axis=1) + tl.sum(qx2 * qx2, axis=1)) / d + qk_eps)
+    tl.store(q_rstd_ptr + tok * N_Q_HEADS + q_heads, q_rstd)
+    qs = (q_rstd * qk_scale)[:, None]
+    qu1 = qx1 * qs
+    qu2 = qx2 * qs
+    if HAS_ROPE:
+        qy1 = qu1 * c - qu2 * sn
+        qy2 = qu2 * c + qu1 * sn
+    else:
+        qy1, qy2 = qu1, qu2
+    q_out_base = (tok * N_Q_HEADS + q_heads[:, None]) * d
+    tl.store(q_out_ptr + q_out_base + idx, qy1.to(q_out_ptr.dtype.element_ty))
+    tl.store(q_out_ptr + q_out_base + HALF_D + idx, qy2.to(q_out_ptr.dtype.element_ty))
+
+    kv_heads = tl.arange(0, N_KV_HEADS)
+    q_cols = N_Q_HEADS * d
+    k_cols = N_KV_HEADS * d
+    k_base = tok * stride_qkvg + q_cols + kv_heads[:, None] * d
+    kx1 = tl.load(qkvg_ptr + k_base + idx).to(tl.float32)
+    kx2 = tl.load(qkvg_ptr + k_base + HALF_D + idx).to(tl.float32)
+    k_rstd = tl.rsqrt((tl.sum(kx1 * kx1, axis=1) + tl.sum(kx2 * kx2, axis=1)) / d + qk_eps)
+    tl.store(k_rstd_ptr + tok * N_KV_HEADS + kv_heads, k_rstd)
+    ku1 = kx1 * k_rstd[:, None]
+    ku2 = kx2 * k_rstd[:, None]
+    if HAS_ROPE:
+        ky1 = ku1 * c - ku2 * sn
+        ky2 = ku2 * c + ku1 * sn
+    else:
+        ky1, ky2 = ku1, ku2
+    kv_out_base = (tok * N_KV_HEADS + kv_heads[:, None]) * d
+    tl.store(k_out_ptr + kv_out_base + idx, ky1.to(k_out_ptr.dtype.element_ty))
+    tl.store(k_out_ptr + kv_out_base + HALF_D + idx, ky2.to(k_out_ptr.dtype.element_ty))
+
+    v_base = tok * stride_qkvg + q_cols + k_cols + kv_heads[:, None] * d
+    tl.store(v_out_ptr + kv_out_base + idx, tl.load(qkvg_ptr + v_base + idx))
+    tl.store(v_out_ptr + kv_out_base + HALF_D + idx, tl.load(qkvg_ptr + v_base + HALF_D + idx))
+
+
+@triton.jit
+def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
+    dq_rot_ptr,
+    dk_rot_ptr,
+    dv_out_ptr,
+    q_rot_ptr,
+    k_rot_ptr,
+    q_rstd_ptr,
+    k_rstd_ptr,
+    cos_ptr,
+    sin_ptr,
+    dqkvg_ptr,
+    stride_dqkvg,
+    cos_stride_b,
+    cos_stride_s,
+    seq_len,
+    qk_scale,
+    inv_qk_scale,
+    HAS_ROPE: tl.constexpr,
+    N_Q_HEADS: tl.constexpr,
+    N_KV_HEADS: tl.constexpr,
+    HALF_D: tl.constexpr,
+):
+    """One-block-per-token fused inverse-RoPE + Q/K RMSNorm backward + dV scatter directly into ``dqkvg``."""
+    tok = tl.program_id(0).to(tl.int64)
+    d = 2 * HALF_D
+    idx = tl.arange(0, HALF_D)[None, :]
+    if HAS_ROPE:
+        b = tok // seq_len
+        s = tok % seq_len
+        c_off = b * cos_stride_b + s * cos_stride_s + idx
+        c = tl.load(cos_ptr + c_off).to(tl.float32)
+        sn = tl.load(sin_ptr + c_off).to(tl.float32)
+        inv_r2 = 1.0 / (c * c + sn * sn)
+
+    q_heads = tl.arange(0, N_Q_HEADS)
+    q_in_base = (tok * N_Q_HEADS + q_heads[:, None]) * d
+    dy1 = tl.load(dq_rot_ptr + q_in_base + idx).to(tl.float32)
+    dy2 = tl.load(dq_rot_ptr + q_in_base + HALF_D + idx).to(tl.float32)
+    y1 = tl.load(q_rot_ptr + q_in_base + idx).to(tl.float32)
+    y2 = tl.load(q_rot_ptr + q_in_base + HALF_D + idx).to(tl.float32)
+    rstd = tl.load(q_rstd_ptr + tok * N_Q_HEADS + q_heads)[:, None]
+    if HAS_ROPE:
+        dv1 = dy1 * c + dy2 * sn
+        dv2 = dy2 * c - dy1 * sn
+        v1 = (y1 * c + y2 * sn) * inv_r2
+        v2 = (y2 * c - y1 * sn) * inv_r2
+    else:
+        dv1, dv2, v1, v2 = dy1, dy2, y1, y2
+    du1 = dv1 * qk_scale
+    du2 = dv2 * qk_scale
+    u1 = v1 * inv_qk_scale
+    u2 = v2 * inv_qk_scale
+    dot = ((tl.sum(du1 * u1, axis=1) + tl.sum(du2 * u2, axis=1)) / d)[:, None]
+    q_out_base = tok * stride_dqkvg + q_heads[:, None] * d
+    tl.store(dqkvg_ptr + q_out_base + idx, (rstd * (du1 - u1 * dot)).to(dqkvg_ptr.dtype.element_ty))
+    tl.store(dqkvg_ptr + q_out_base + HALF_D + idx, (rstd * (du2 - u2 * dot)).to(dqkvg_ptr.dtype.element_ty))
+
+    kv_heads = tl.arange(0, N_KV_HEADS)
+    q_cols = N_Q_HEADS * d
+    k_cols = N_KV_HEADS * d
+    kv_in_base = (tok * N_KV_HEADS + kv_heads[:, None]) * d
+    kdy1 = tl.load(dk_rot_ptr + kv_in_base + idx).to(tl.float32)
+    kdy2 = tl.load(dk_rot_ptr + kv_in_base + HALF_D + idx).to(tl.float32)
+    ky1 = tl.load(k_rot_ptr + kv_in_base + idx).to(tl.float32)
+    ky2 = tl.load(k_rot_ptr + kv_in_base + HALF_D + idx).to(tl.float32)
+    krstd = tl.load(k_rstd_ptr + tok * N_KV_HEADS + kv_heads)[:, None]
+    if HAS_ROPE:
+        kdu1 = kdy1 * c + kdy2 * sn
+        kdu2 = kdy2 * c - kdy1 * sn
+        ku1 = (ky1 * c + ky2 * sn) * inv_r2
+        ku2 = (ky2 * c - ky1 * sn) * inv_r2
+    else:
+        kdu1, kdu2, ku1, ku2 = kdy1, kdy2, ky1, ky2
+    kdot = ((tl.sum(kdu1 * ku1, axis=1) + tl.sum(kdu2 * ku2, axis=1)) / d)[:, None]
+    k_out_base = tok * stride_dqkvg + q_cols + kv_heads[:, None] * d
+    tl.store(dqkvg_ptr + k_out_base + idx, (krstd * (kdu1 - ku1 * kdot)).to(dqkvg_ptr.dtype.element_ty))
+    tl.store(dqkvg_ptr + k_out_base + HALF_D + idx, (krstd * (kdu2 - ku2 * kdot)).to(dqkvg_ptr.dtype.element_ty))
+
+    v_out_base = tok * stride_dqkvg + q_cols + k_cols + kv_heads[:, None] * d
+    tl.store(dqkvg_ptr + v_out_base + idx, tl.load(dv_out_ptr + kv_in_base + idx))
+    tl.store(dqkvg_ptr + v_out_base + HALF_D + idx, tl.load(dv_out_ptr + kv_in_base + HALF_D + idx))
+
+
+def _can_use_1tok_qk_rope(n_q_heads: int, n_kv_heads: int, head_dim: int) -> bool:
+    return (
+        head_dim >= 4
+        and head_dim <= 256
+        and (head_dim & (head_dim - 1)) == 0
+        and 1 <= n_q_heads <= 32
+        and (n_q_heads & (n_q_heads - 1)) == 0
+        and 1 <= n_kv_heads <= 32
+        and (n_kv_heads & (n_kv_heads - 1)) == 0
+    )
+
+
 def fused_qkv_qk_norm_scale_rope_fwd(
     qkvg: torch.Tensor,
     cos: torch.Tensor | None,
@@ -704,6 +874,29 @@ def fused_qkv_qk_norm_scale_rope_fwd(
         sin_arg = sin.contiguous() if has_rope else qkvg
         cos_sb = 0 if (not has_rope or cos_arg.shape[0] == 1) else cos_arg.stride(0)
         cos_ss = cos_arg.stride(1) if has_rope else 0
+        if _can_use_1tok_qk_rope(n_q_heads, n_kv_heads, head_dim):
+            _qkv_qk_norm_scale_rope_fwd_1tok_kernel[(tokens,)](
+                qkvg,
+                cos_arg,
+                sin_arg,
+                q_out,
+                k_out,
+                v_out,
+                q_rstd,
+                k_rstd,
+                qkvg.stride(0),
+                cos_sb,
+                cos_ss,
+                seq_len,
+                qk_eps,
+                qk_scale,
+                HAS_ROPE=has_rope,
+                N_Q_HEADS=n_q_heads,
+                N_KV_HEADS=n_kv_heads,
+                HALF_D=head_dim // 2,
+                num_warps=8,
+            )
+            return q_out, k_out, v_out, q_rstd, k_rstd
         q_blocks = triton.cdiv(n_q_heads, _QK_BLOCK_H)
         kv_blocks = triton.cdiv(n_kv_heads, _QK_BLOCK_H)
         grid = (tokens, q_blocks + 2 * kv_blocks)
@@ -781,6 +974,31 @@ def fused_qkv_qk_norm_scale_rope_bwd(
         sin_arg = sin.contiguous() if has_rope else dqkvg
         cos_sb = 0 if (not has_rope or cos_arg.shape[0] == 1) else cos_arg.stride(0)
         cos_ss = cos_arg.stride(1) if has_rope else 0
+        if _can_use_1tok_qk_rope(n_q_heads, n_kv_heads, head_dim):
+            _qkv_qk_norm_scale_rope_bwd_1tok_kernel[(tokens,)](
+                dq_rot.contiguous(),
+                dk_rot.contiguous(),
+                dv_out.contiguous(),
+                q_rot.contiguous(),
+                k_rot.contiguous(),
+                q_rstd,
+                k_rstd,
+                cos_arg,
+                sin_arg,
+                dqkvg,
+                dqkvg.stride(0),
+                cos_sb,
+                cos_ss,
+                seq_len,
+                qk_scale,
+                1.0 / qk_scale,
+                HAS_ROPE=has_rope,
+                N_Q_HEADS=n_q_heads,
+                N_KV_HEADS=n_kv_heads,
+                HALF_D=head_dim // 2,
+                num_warps=8,
+            )
+            return
         q_blocks = triton.cdiv(n_q_heads, _QK_BLOCK_H)
         kv_blocks = triton.cdiv(n_kv_heads, _QK_BLOCK_H)
         grid = (tokens, q_blocks + 2 * kv_blocks)
@@ -996,6 +1214,128 @@ def fused_attn_sigmoid_gate_bwd(
         if has_drop:
             stateless_dropout_(d_gated, drop_p, drop_seed, base_row=base_row)
     return d_attn
+
+
+@triton.jit(do_not_specialize=["m_dim", "s_g", "s_u"])
+def _fused_lora_b_swiglu_fwd_kernel(
+    gu_ptr,
+    sw_ptr,
+    hg_ptr,
+    bg_ptr,
+    hu_ptr,
+    bu_ptr,
+    m_dim,
+    inter_dim: tl.constexpr,
+    rank_dim: tl.constexpr,
+    stride_gum,
+    stride_swm,
+    stride_hgm,
+    stride_hum,
+    stride_bgn,
+    stride_bun,
+    s_g,
+    s_u,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Single-pass fused ``gate_up += (s_g * h_g @ b_g.T, s_u * h_u @ b_u.T)`` + ``swiglu = silu(g) * u``.
+
+    Eliminates two strided ``beta=1`` read-modify-write passes over ``[T, 2*I]`` and a separate SwiGLU read pass,
+    matching the bf16-rounded ``addmm_ -> silu(g)*u`` semantics in registers."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_m = rm < m_dim
+    mask_n = rn < inter_dim
+    mask_mn = mask_m[:, None] & mask_n[None, :]
+
+    acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, rank_dim, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        mask_k = rk < rank_dim
+        hg = tl.load(hg_ptr + rm[:, None] * stride_hgm + rk[None, :], mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+        bg = tl.load(bg_ptr + rn[:, None] * stride_bgn + rk[None, :], mask=mask_n[:, None] & mask_k[None, :], other=0.0)
+        acc_g = tl.dot(hg, tl.trans(bg), acc_g)
+        hu = tl.load(hu_ptr + rm[:, None] * stride_hum + rk[None, :], mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+        bu = tl.load(bu_ptr + rn[:, None] * stride_bun + rk[None, :], mask=mask_n[:, None] & mask_k[None, :], other=0.0)
+        acc_u = tl.dot(hu, tl.trans(bu), acc_u)
+
+    g_ptrs = gu_ptr + rm[:, None] * stride_gum + rn[None, :]
+    u_ptrs = g_ptrs + inter_dim
+    out_dt = gu_ptr.dtype.element_ty
+    g_bf = (tl.load(g_ptrs, mask=mask_mn, other=0.0).to(tl.float32) + acc_g * s_g).to(out_dt)
+    u_bf = (tl.load(u_ptrs, mask=mask_mn, other=0.0).to(tl.float32) + acc_u * s_u).to(out_dt)
+    tl.store(g_ptrs, g_bf, mask=mask_mn)
+    tl.store(u_ptrs, u_bf, mask=mask_mn)
+    gf = g_bf.to(tl.float32)
+    uf = u_bf.to(tl.float32)
+    sw = (gf * tl.sigmoid(gf)) * uf
+    tl.store(sw_ptr + rm[:, None] * stride_swm + rn[None, :], sw.to(out_dt), mask=mask_mn)
+
+
+def fused_lora_b_swiglu_fwd(
+    gate_up: torch.Tensor,
+    h_g: torch.Tensor,
+    b_g: torch.Tensor,
+    s_g: float,
+    h_u: torch.Tensor,
+    b_u: torch.Tensor,
+    s_u: float,
+) -> torch.Tensor:
+    """Update ``gate_up [T, 2*I]`` in-place with gate/up LoRA-B projections and return ``silu(gate) * up [T, I]``."""
+    rows = gate_up.shape[0]
+    inter = gate_up.shape[1] // 2
+    r_g = h_g.shape[1]
+    r_u = h_u.shape[1]
+    if (
+        gate_up.is_cuda
+        and gate_up.dtype in (torch.bfloat16, torch.float16)
+        and gate_up.stride(1) == 1
+        and h_g.stride(1) == 1
+        and h_u.stride(1) == 1
+        and b_g.stride(1) == 1
+        and b_u.stride(1) == 1
+        and r_g == r_u
+        and r_g >= 16
+        and rows >= 16
+    ):
+        sw_out = torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype)
+        block_k = min(64, triton.next_power_of_2(r_g))
+        grid = (triton.cdiv(rows, 64), triton.cdiv(inter, 128))
+        _fused_lora_b_swiglu_fwd_kernel[grid](
+            gate_up,
+            sw_out,
+            h_g,
+            b_g,
+            h_u,
+            b_u,
+            rows,
+            inter,
+            r_g,
+            gate_up.stride(0),
+            sw_out.stride(0),
+            h_g.stride(0),
+            h_u.stride(0),
+            b_g.stride(0),
+            b_u.stride(0),
+            float(s_g),
+            float(s_u),
+            BLOCK_M=64,
+            BLOCK_N=128,
+            BLOCK_K=block_k,
+            num_warps=8,
+            num_stages=2,
+        )
+        return sw_out
+
+    gate_up[:, :inter].addmm_(h_g, b_g.t(), alpha=s_g)
+    gate_up[:, inter:].addmm_(h_u, b_u.t(), alpha=s_u)
+    if gate_up.is_cuda:
+        return _glu_forward(gate_up[:, :inter], gate_up[:, inter:], GluCombine.silu())
+    return GluCombine.silu()._eager(gate_up[:, :inter], gate_up[:, inter:])
 
 
 @triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
@@ -1218,6 +1558,8 @@ def warm_muse_glimmer_kernels(
     n_kv_heads: int,
     head_dim: int,
     inter: int,
+    *,
+    lora_rank: int = 64,
 ) -> None:
     """Compile every Triton kernel in this module once on a 1-token dummy batch at model load."""
     if device.type != "cuda":
@@ -1271,11 +1613,16 @@ def warm_muse_glimmer_kernels(
         gated, attn_2d, gate_save, qkvg_1[:, q_cols + 2 * k_cols :], recompute_gated_inplace=False
     )
 
-    gu = torch.zeros((1, 2 * inter), device=device, dtype=dtype)
+    gu = torch.zeros((16, 2 * inter), device=device, dtype=dtype)
     dy = torch.zeros((1, inter), device=device, dtype=dtype)
-    _glu_forward(gu[:, :inter], gu[:, inter:], GluCombine.silu())
-    fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True)
-    fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
-    fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=False)
+    if lora_rank >= 16 and dtype in (torch.bfloat16, torch.float16):
+        h_gu = torch.zeros((16, 2 * lora_rank), device=device, dtype=dtype)
+        b_gu = torch.zeros((inter, lora_rank), device=device, dtype=dtype)
+        fused_lora_b_swiglu_fwd(gu, h_gu[:, :lora_rank], b_gu, 1.0, h_gu[:, lora_rank:], b_gu, 1.0)
+    else:
+        _glu_forward(gu[:1, :inter], gu[:1, inter:], GluCombine.silu())
+    fused_swiglu_packed_bwd_with_out(gu[:1], dy, write_swiglu_inplace=True)
+    fused_swiglu_packed_bwd_with_out(gu[:1], dy, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
+    fused_swiglu_packed_bwd_with_out(gu[:1], dy, write_swiglu_inplace=False)
     stateless_dropout_(x, 0.05, 1)
     stateless_dropout_add_(x, y, 0.05, 1)
