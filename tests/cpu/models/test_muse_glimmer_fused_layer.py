@@ -355,6 +355,25 @@ def test_lora_dropout_tiled_mlp_matches_untiled_across_all_tiers():
             torch.testing.assert_close(grads_t[name], g_ref, atol=5e-5, rtol=5e-5, msg=lambda m: f"tier {tier} {name}: {m}")
 
 
+def test_bf16_gate_and_up_adapter_gradients_across_an_uneven_token_tile():
+    model = _build_peft_tiny_model(lora_dropout=0.05).bfloat16()
+    layer = model.base_model.model.model.language_model.layers[3]
+    hidden_size = model.config.text_config.hidden_size
+    x = torch.randn(1, 31, hidden_size, dtype=torch.bfloat16)
+    cotangent = torch.randn_like(x)
+    seeds = (17, 29, 43, 61, 79, 97, 113)
+    gradients = []
+    for tier in (TIER_FULL_SAVE, TIER_ATTN_KEPT_DOWN_EXEMPT):
+        layer.zero_grad(set_to_none=True)
+        out = run_fused_decoder_layer(layer, x, None, _reference_attn_callable, tier, mlp_tile=8, dropout_seeds=seeds)
+        assert out is not None
+        out.backward(cotangent)
+        gradients.append([proj.lora_B.default.weight.grad.clone() for proj in (layer.mlp.gate_proj, layer.mlp.up_proj)])
+
+    for tiled, full in zip(gradients[1], gradients[0], strict=True):
+        torch.testing.assert_close(tiled, full, atol=0, rtol=0)
+
+
 def test_unpadded_contiguous_batch_accepts_single_doc_varlen_and_rejects_packed():
     batch_dict = {"input_ids": torch.ones(1, 16, dtype=torch.long), "attention_mask": torch.ones(1, 16, dtype=torch.long)}
     varlen = single_row_varlen_kwargs(batch_dict)

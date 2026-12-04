@@ -17,6 +17,7 @@ from torch.autograd.function import once_differentiable
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from halo.env import env_flag, env_str
+from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.fused_glu import GluCombine, _glu_forward
 from halo.kernels.masked_lora import (
     fused_masked_lora_a_fwd,
@@ -795,8 +796,8 @@ def _mlp_tiled_backward(
         else:
             del gu_t
         hd_t = torch.mm(sw_t, lc.a_d.t())
-        d_b_d.add_(torch.mm(dyd_t.t(), hd_t).float())
-        d_a_d.add_(torch.mm(d_hd_t.t(), sw_t).float())
+        mm_fp32(dyd_t.t(), hd_t, out=d_b_d)
+        mm_fp32(d_hd_t.t(), sw_t, out=d_a_d)
         del d_hd_t, sw_t, hd_t
 
         dh2_t = d_h2[t0:t1]
@@ -810,8 +811,8 @@ def _mlp_tiled_backward(
             hg_t, hu_t = fused_masked_lora_a_fwd(
                 h2_t, (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
             )
-        d_b_g.add_(torch.mm(d_gu_t[:, :inter].t(), hg_t).float())
-        d_b_u.add_(torch.mm(d_gu_t[:, inter:].t(), hu_t).float())
+        mm_fp32(d_gu_t[:, :inter].t(), hg_t, out=d_b_g)
+        mm_fp32(d_gu_t[:, inter:].t(), hu_t, out=d_b_u)
         dag_t, dau_t = fused_rmsnorm_masked_lora_da(
             h2_t,
             (d_hg_t, d_hu_t),
