@@ -255,12 +255,12 @@ class TileOffloadSession:
         self.n_tiles = math.ceil(tokens / tile_rows)
         self._pair_forward_tiles = pair_forward_tiles and self.n_tiles == 4
         if self._pair_forward_tiles:
-            # Store tiles 1 and 3. A pair of writers shares each outgoing staging address.
+            # Tiles 1 and 3 can use host backing. Each pair of writers shares an outgoing staging address.
             self._host_tiles = range(1, 4, 2)
         else:
             start = max(0, self.n_tiles - 1) if host_tail_only else 0
             self._host_tiles = range(start, self.n_tiles)
-        self._adjacent_replay_layers: set[int] = set()
+        self._skip_first_host_tile: set[int] = set()
         all_host = len(self._host_tiles) == self.n_tiles
         self._resident_count = min(2, self.n_tiles) if keep_terminal_tiles and all_host else 0
         self._resident_layer: int | None = None
@@ -300,19 +300,24 @@ class TileOffloadSession:
                 seen.add(layer)
             costs.append(required)
         slabs = pool.lease_host_slabs(costs[-1], tile_rows, cols, dtype, max_host_bytes=max_host_bytes)
-        admitted_layers = bisect_right(costs, len(slabs)) - 1
-        used_slabs = costs[admitted_layers]
-        remainder = slabs[used_slabs:]
-        if remainder:
-            pool.return_host_slabs(tile_rows, cols, dtype, remainder)
+        if self._pair_forward_tiles:
+            # Back each layer's last tile before assigning second slabs in the caller's priority order.
+            admitted_layers = min(len(offloaded_layers), len(slabs))
+            upgraded = len(slabs) - admitted_layers
+            self._skip_first_host_tile = set(offloaded_layers[upgraded:admitted_layers])
+        else:
+            admitted_layers = bisect_right(costs, len(slabs)) - 1
+            remainder = slabs[costs[admitted_layers]:]
+            if remainder:
+                pool.return_host_slabs(tile_rows, cols, dtype, remainder)
         admitted = sorted(offloaded_layers[:admitted_layers])
         if replay_before_streamed:
-            self._adjacent_replay_layers = {a for a, b in zip(admitted, admitted[1:], strict=False) if b == a + 1}
+            self._skip_first_host_tile = {a for a, b in zip(admitted, admitted[1:], strict=False) if b == a + 1}
         if self._resident_count and admitted:
             self._resident_layer = admitted[-1]
         start = 0
         for li in admitted:
-            count = per_layer - (li in self._adjacent_replay_layers)
+            count = per_layer - (li in self._skip_first_host_tile)
             if li == self._resident_layer:
                 count -= self._resident_count
             self._layer_slabs[li] = slabs[start : start + count]
@@ -333,7 +338,9 @@ class TileOffloadSession:
         return layer_idx in self._layer_slabs
 
     def replays_tile(self, tile_idx: int, layer_idx: int | None = None) -> bool:
-        return tile_idx not in self._host_tiles or (tile_idx == 0 and layer_idx in self._adjacent_replay_layers)
+        return tile_idx not in self._host_tiles or (
+            tile_idx == self._host_tiles.start and layer_idx in self._skip_first_host_tile
+        )
 
     def forward_tiles(self, layer_idx: int) -> Iterable[int]:
         """Produce the first backward tiles last so they can remain in the two stage slots."""
@@ -347,7 +354,7 @@ class TileOffloadSession:
             tile_idx -= self._resident_count
             if tile_idx < 0:
                 raise RuntimeError("The resident activation tile has not been produced")
-        return self._layer_slabs[layer_idx][self._host_tiles.index(tile_idx) - (layer_idx in self._adjacent_replay_layers)]
+        return self._layer_slabs[layer_idx][self._host_tiles.index(tile_idx) - (layer_idx in self._skip_first_host_tile)]
 
     def _forward_slot(self, tile_idx: int) -> int:
         return tile_idx // 2 if self._pair_forward_tiles else tile_idx & 1
