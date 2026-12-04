@@ -370,6 +370,14 @@ class TileOffloadSession:
         if layer_idx == self._resident_layer:
             kept = range(self._resident_count)
             return chain(range(self._resident_count, self.n_tiles), reversed(kept) if self.n_tiles % 2 else kept)
+        if (
+            self.n_tiles == 2
+            and len(self.active_layers) == 2
+            and self._resident_layer == layer_idx + 1
+            and self.replays_tile(0, layer_idx)
+        ):
+            # Start the only host copy before computing the tile that backward will replay.
+            return (1, 0)
         return range(self.n_tiles)
 
     def _host_slab(self, layer_idx: int, tile_idx: int) -> torch.Tensor:

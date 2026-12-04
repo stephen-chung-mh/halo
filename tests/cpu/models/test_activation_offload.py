@@ -309,6 +309,34 @@ def test_paired_writers_restore_to_backward_slots(tokens: int, slabs: int) -> No
     assert not pool._stage_in_use
 
 
+@pytest.mark.parametrize("tokens", [7, 8])
+def test_host_backed_tile_precedes_replayed_tile_before_the_resident_layer(tokens: int) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    session = TileOffloadSession(
+        pool, [3, 2], tokens=tokens, tile_rows=4, cols=8, dtype=torch.float32,
+        keep_terminal_tiles=True, replay_before_streamed=True, max_host_bytes=128,
+    )
+    for layer, expected in ((2, (1, 0)), (3, (0, 1))):
+        assert tuple(session.forward_tiles(layer)) == expected
+        for tile in expected:
+            rows = min(4, tokens - 4 * tile)
+            session.acquire_fwd_slot(layer, tile, rows).fill_(10 * layer + tile)
+            session.commit_fwd_tile(layer, tile, rows)
+    session.start_backward_prefetch()
+    for layer in (3, 2):
+        for tile in (0, 1):
+            rows = min(4, tokens - 4 * tile)
+            if session.replays_tile(tile, layer):
+                assert (layer, tile) == (2, 0)
+                session.acquire_replay_slot(layer, tile, rows).fill_(-1)
+            else:
+                assert torch.all(session.acquire_bwd_tile(layer, tile, rows) == 10 * layer + tile)
+            session.release_bwd_tile(layer, tile)
+        session.release_layer(layer)
+    assert pool.total_pinned_bytes == 128
+    assert not pool._stage_in_use
+
+
 def test_adjacent_layers_can_complete_a_chain_at_the_host_limit() -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     session = TileOffloadSession(
