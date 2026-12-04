@@ -90,7 +90,7 @@ _hopper_cublaslt_configured = False
 
 
 def _maybe_configure_hopper_cublaslt(device: torch.device) -> None:
-    """Prefer cuBLASLt on Hopper (sm_90) where interleaved A/B beats legacy cuBLAS across 1k-8k frozen MLP GEMMs."""
+    """Prefer cuBLASLt on Hopper/Blackwell (sm_90+) where interleaved A/B beats legacy cuBLAS on frozen MLP GEMMs."""
     global _hopper_cublaslt_configured
     if _hopper_cublaslt_configured or device.type != "cuda":
         return
@@ -98,7 +98,7 @@ def _maybe_configure_hopper_cublaslt(device: torch.device) -> None:
         _hopper_cublaslt_configured = True
         return
     try:
-        if torch.cuda.get_device_capability(device)[0] == 9:
+        if torch.cuda.get_device_capability(device)[0] >= 9:
             torch.backends.cuda.preferred_blas_library("cublaslt")
     except (AttributeError, RuntimeError):
         pass

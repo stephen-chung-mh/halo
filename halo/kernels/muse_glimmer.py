@@ -15,6 +15,20 @@ _MAX_SINGLE_PASS_HIDDEN = 8192
 _ELEM_BLOCK = 2048
 _DROP_BLOCK = 4096
 _QK_BLOCK_H = 4
+_BLACKWELL_DEVICE_CACHE: dict[int, bool] = {}
+
+
+def _is_blackwell(device: torch.device) -> bool:
+    """Return True on Blackwell+ (sm_100+) GPUs where tcgen05 cuBLAS outruns Triton tl.dot LoRA epilogues."""
+    if device.type != "cuda":
+        return False
+    idx = 0 if device.index is None else int(device.index)
+    cached = _BLACKWELL_DEVICE_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    is_bw = torch.cuda.get_device_capability(device)[0] >= 10
+    _BLACKWELL_DEVICE_CACHE[idx] = is_bw
+    return is_bw
 
 
 def _single_pass_block(hidden: int) -> int:
@@ -834,7 +848,22 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
     tl.store(dqkvg_ptr + v_out_base + HALF_D + idx, tl.load(dv_out_ptr + kv_in_base + HALF_D + idx))
 
 
-def _can_use_1tok_qk_rope(n_q_heads: int, n_kv_heads: int, head_dim: int) -> bool:
+def _can_use_1tok_qk_rope(
+    n_q_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+    *,
+    device: torch.device | None = None,
+    tokens: int = 0,
+    force_1tok: bool = False,
+) -> bool:
+    if (
+        not force_1tok
+        and device is not None
+        and _is_blackwell(device)
+        and tokens < 2048
+    ):
+        return False
     return (
         head_dim >= 4
         and head_dim <= 256
@@ -858,6 +887,7 @@ def fused_qkv_qk_norm_scale_rope_fwd(
     head_dim: int,
     qk_eps: float,
     qk_scale: float,
+    _force_1tok: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(q_rot, k_rot, v, q_rstd, k_rstd)`` in native ``[B, S, H, D]`` layout directly from packed ``[T, Q+K+V+G]``."""
     tokens = batch * seq_len
@@ -874,7 +904,9 @@ def fused_qkv_qk_norm_scale_rope_fwd(
         sin_arg = sin.contiguous() if has_rope else qkvg
         cos_sb = 0 if (not has_rope or cos_arg.shape[0] == 1) else cos_arg.stride(0)
         cos_ss = cos_arg.stride(1) if has_rope else 0
-        if _can_use_1tok_qk_rope(n_q_heads, n_kv_heads, head_dim):
+        if _can_use_1tok_qk_rope(
+            n_q_heads, n_kv_heads, head_dim, device=device, tokens=tokens, force_1tok=_force_1tok
+        ):
             _qkv_qk_norm_scale_rope_fwd_1tok_kernel[(tokens,)](
                 qkvg,
                 cos_arg,
@@ -963,6 +995,7 @@ def fused_qkv_qk_norm_scale_rope_bwd(
     dqkvg: torch.Tensor,
     *,
     qk_scale: float,
+    _force_1tok: bool = False,
 ) -> None:
     """Write ``(dQ_raw, dK_raw, dV)`` directly into the leading slices of ``dqkvg [T, Q+K+V+G]``."""
     batch, seq_len, n_q_heads, head_dim = dq_rot.shape
@@ -974,7 +1007,9 @@ def fused_qkv_qk_norm_scale_rope_bwd(
         sin_arg = sin.contiguous() if has_rope else dqkvg
         cos_sb = 0 if (not has_rope or cos_arg.shape[0] == 1) else cos_arg.stride(0)
         cos_ss = cos_arg.stride(1) if has_rope else 0
-        if _can_use_1tok_qk_rope(n_q_heads, n_kv_heads, head_dim):
+        if _can_use_1tok_qk_rope(
+            n_q_heads, n_kv_heads, head_dim, device=dqkvg.device, tokens=tokens, force_1tok=_force_1tok
+        ):
             _qkv_qk_norm_scale_rope_bwd_1tok_kernel[(tokens,)](
                 dq_rot.contiguous(),
                 dk_rot.contiguous(),
@@ -1292,6 +1327,7 @@ def fused_lora_b_swiglu_fwd(
     r_u = h_u.shape[1]
     if (
         gate_up.is_cuda
+        and not _is_blackwell(gate_up.device)
         and gate_up.dtype in (torch.bfloat16, torch.float16)
         and gate_up.stride(1) == 1
         and h_g.stride(1) == 1
@@ -1629,6 +1665,7 @@ def fused_qkv_lora_b_add_(
     r_q, r_k, r_v = h_q.shape[1], h_k.shape[1], h_v.shape[1]
     if (
         qkvg.is_cuda
+        and (not _is_blackwell(qkvg.device) or rows <= 1024)
         and qkvg.dtype in (torch.bfloat16, torch.float16)
         and qkvg.stride(1) == 1
         and h_q.stride(1) == 1
@@ -1730,6 +1767,7 @@ def fused_lora_b_add_(
     r_dim = h.shape[1]
     if (
         y.is_cuda
+        and not _is_blackwell(y.device)
         and y.dtype in (torch.bfloat16, torch.float16)
         and y.dtype == h.dtype == b_mat.dtype
         and y.stride(1) == 1
@@ -1821,6 +1859,7 @@ def fused_drop_mm_fwd(
     r_dim = a_mat.shape[0]
     if (
         x.is_cuda
+        and not _is_blackwell(x.device)
         and x.dtype in (torch.bfloat16, torch.float16)
         and x.dtype == a_mat.dtype
         and 0.0 < drop_p < 1.0
@@ -1926,6 +1965,7 @@ def fused_add_dropout_mm_(
     k_dim = dh.shape[1]
     if (
         dst.is_cuda
+        and not _is_blackwell(dst.device)
         and dst.dtype in (torch.bfloat16, torch.float16)
         and dst.dtype == dh.dtype == a_mat.dtype
         and dst.stride(1) == 1
@@ -1998,6 +2038,7 @@ def warm_muse_glimmer_kernels(
     sin_b1 = torch.zeros((1, 2, head_dim), device=device, dtype=dtype)
     cos_b2 = torch.ones((2, 2, head_dim), device=device, dtype=dtype)
     sin_b2 = torch.zeros((2, 2, head_dim), device=device, dtype=dtype)
+    is_blackwell = _is_blackwell(device)
     for c_arg, s_arg in ((cos_b1, sin_b1), (cos_b2, sin_b2), (None, None)):
         qr, kr, vr, q_rs, k_rs = fused_qkv_qk_norm_scale_rope_fwd(
             qkvg,
@@ -2013,6 +2054,24 @@ def warm_muse_glimmer_kernels(
         )
         dqkvg = torch.empty_like(qkvg)
         fused_qkv_qk_norm_scale_rope_bwd(qr, kr, vr, qr, kr, q_rs, k_rs, c_arg, s_arg, dqkvg, qk_scale=3.87)
+        if is_blackwell:
+            # Also warm the 1-token kernel used at tokens >= 2048 on Blackwell.
+            qr, kr, vr, q_rs, k_rs = fused_qkv_qk_norm_scale_rope_fwd(
+                qkvg,
+                c_arg,
+                s_arg,
+                batch=2,
+                seq_len=2,
+                n_q_heads=n_q_heads,
+                n_kv_heads=n_kv_heads,
+                head_dim=head_dim,
+                qk_eps=1e-6,
+                qk_scale=3.87,
+                _force_1tok=True,
+            )
+            fused_qkv_qk_norm_scale_rope_bwd(
+                qr, kr, vr, qr, kr, q_rs, k_rs, c_arg, s_arg, dqkvg, qk_scale=3.87, _force_1tok=True
+            )
 
     attn_2d = torch.zeros((1, q_cols), device=device, dtype=dtype)
     qkvg_1 = qkvg[:1]
