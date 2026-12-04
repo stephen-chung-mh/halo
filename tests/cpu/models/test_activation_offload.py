@@ -268,15 +268,19 @@ def test_pending_forward_exclusively_owns_prefetched_tiles() -> None:
 
 
 @pytest.mark.parametrize("tokens", [14, 16])
-def test_paired_writers_restore_to_backward_slots(tokens: int) -> None:
+@pytest.mark.parametrize("slabs", range(7))
+def test_paired_writers_restore_to_backward_slots(tokens: int, slabs: int) -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
+    priority = [2, 0, 1]
     session = TileOffloadSession(
-        pool, [2, 0, 1], tokens=tokens, tile_rows=4, cols=4, dtype=torch.float32,
-        pair_forward_tiles=True, keep_terminal_tiles=True, max_host_bytes=256,
+        pool, priority, tokens=tokens, tile_rows=4, cols=4, dtype=torch.float32,
+        pair_forward_tiles=True, keep_terminal_tiles=True, max_host_bytes=64 * slabs,
     )
-    assert session.active_layers == {0, 2}
-    assert pool.total_pinned_bytes == 256
-    for layer in (0, 2):
+    admitted = sorted(priority[:slabs])
+    upgraded = priority[:max(0, slabs - len(priority))]
+    assert session.active_layers == set(admitted)
+    assert pool.total_pinned_bytes == 64 * slabs
+    for layer in admitted:
         writers = []
         for tile in session.forward_tiles(layer):
             rows = min(4, tokens - 4 * tile)
@@ -287,13 +291,15 @@ def test_paired_writers_restore_to_backward_slots(tokens: int) -> None:
         assert writers[0] == writers[1] and writers[2] == writers[3] and writers[0] != writers[2]
 
     session.start_backward_prefetch()
-    # Consume the lower layer first, displacing the prefetch for layer 2.
-    for layer in (0, 2):
+    # Consume in forward layer order, displacing the prefetch for the top layer.
+    for layer in admitted:
         for tile in range(4):
             rows = min(4, tokens - 4 * tile)
-            assert session.replays_tile(tile, layer) == (tile % 2 == 0)
+            assert session.replays_tile(tile, layer) == (tile % 2 == 0 or (tile == 1 and layer not in upgraded))
             if session.replays_tile(tile, layer):
-                assert session.acquire_replay_slot(layer, tile, rows).data_ptr() == writers[0]
+                stage = session.acquire_replay_slot(layer, tile, rows)
+                assert stage.data_ptr() == writers[0 if tile % 2 == 0 else 3]
+                stage.fill_(-1)
             else:
                 restored = session.acquire_bwd_tile(layer, tile, rows)
                 assert restored.data_ptr() == writers[3]
