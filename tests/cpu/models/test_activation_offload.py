@@ -96,3 +96,69 @@ def test_gpu_stage_residency_follows_admission_and_storage_geometry() -> None:
     assert not pool.has_gpu_stage(8, 4, torch.float16)
     pool.clear()
     assert not pool.has_gpu_stage(8, 4, torch.bfloat16)
+
+
+def test_pending_forward_exclusively_owns_prefetched_tiles() -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    spec = {"tokens": 7, "tile_rows": 4, "cols": 3, "dtype": torch.float32, "max_host_bytes": 1024}
+    first = TileOffloadSession(pool, [0], **spec)
+    for i, rows in enumerate((4, 3)):
+        first.acquire_fwd_slot(0, i, rows).fill_(i + 1)
+        first.commit_fwd_tile(0, i, rows)
+    first.start_backward_prefetch()
+    second = TileOffloadSession(pool, [0], **spec)
+    assert not second.active_layers
+    assert pool.total_pinned_bytes == 96
+    second.release_all()
+    for i, rows in enumerate((4, 3)):
+        assert torch.all(first.acquire_bwd_tile(0, i, rows) == i + 1)
+        first.release_bwd_tile(0, i)
+    first.release_layer(0)
+    assert not first.has_layer(0)
+    third = TileOffloadSession(pool, [0], **spec)
+    assert third.has_layer(0)
+    assert pool.total_pinned_bytes == 96
+    pool.clear()
+    assert pool.has_gpu_stage(4, 3, torch.float32)
+    del third
+    assert not pool.has_gpu_stage(4, 3, torch.float32)
+    assert pool.total_pinned_bytes == 0
+
+
+def test_setup_failure_releases_stage_and_host_slabs(monkeypatch) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    spec = {"tokens": 7, "tile_rows": 4, "cols": 3, "dtype": torch.float32, "max_host_bytes": 96}
+
+    def fail_stage(*args):
+        raise RuntimeError("allocation failed")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(pool, "ensure_gpu_stage", fail_stage)
+        with pytest.raises(RuntimeError, match="allocation failed"):
+            TileOffloadSession(pool, [0], **spec)
+    again = TileOffloadSession(pool, [0], **spec)
+    assert again.has_layer(0)
+    assert pool.total_pinned_bytes == 96
+
+
+def test_partial_host_allocation_is_reusable_after_failure(monkeypatch) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    spec = {"tokens": 7, "tile_rows": 4, "cols": 3, "dtype": torch.float32, "max_host_bytes": 96}
+    empty = torch.empty
+    allocation_count = 0
+
+    def fail_second_slab(*args, **kwargs):
+        nonlocal allocation_count
+        if "pin_memory" in kwargs:
+            allocation_count += 1
+            if allocation_count == 2:
+                raise RuntimeError("host allocation failed")
+        return empty(*args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(torch, "empty", fail_second_slab)
+        with pytest.raises(RuntimeError, match="host allocation failed"):
+            TileOffloadSession(pool, [0], **spec)
+    assert pool.total_pinned_bytes == 48
+    assert TileOffloadSession(pool, [0], **spec).active_layers == {0}
+    assert pool.total_pinned_bytes == 96

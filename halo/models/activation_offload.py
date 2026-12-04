@@ -61,6 +61,8 @@ class PinnedTileOffloadPool:
         self.device = device
         self.copy_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
         self._lock = threading.Lock()
+        self._stage_in_use = False
+        self._clear_pending = False
         self._free_slabs: dict[tuple[int, int, torch.dtype], list[torch.Tensor]] = {}
         self._total_pinned_bytes: int = 0
         self._gpu_stage_key: tuple[int, int, torch.dtype] | None = None
@@ -111,10 +113,14 @@ class PinnedTileOffloadPool:
             bucket = self._free_slabs.setdefault(key, [])
             while bucket and len(leased) < count:
                 leased.append(bucket.pop())
-            while len(leased) < count and (self._total_pinned_bytes + slab_bytes) <= budget:
-                slab = torch.empty((tile_rows, cols), dtype=dtype, pin_memory=pin)
-                self._total_pinned_bytes += slab_bytes
-                leased.append(slab)
+            try:
+                while len(leased) < count and (self._total_pinned_bytes + slab_bytes) <= budget:
+                    slab = torch.empty((tile_rows, cols), dtype=dtype, pin_memory=pin)
+                    self._total_pinned_bytes += slab_bytes
+                    leased.append(slab)
+            except BaseException:
+                bucket.extend(leased)
+                raise
         return leased
 
     def return_host_slabs(self, tile_rows: int, cols: int, dtype: torch.dtype, slabs: list[torch.Tensor]) -> None:
@@ -124,14 +130,34 @@ class PinnedTileOffloadPool:
         with self._lock:
             self._free_slabs.setdefault(key, []).extend(slabs)
 
+    def try_lease_stage(self) -> bool:
+        with self._lock:
+            if self._stage_in_use:
+                return False
+            self._stage_in_use = True
+            return True
+
+    def return_stage(self) -> None:
+        with self._lock:
+            self._stage_in_use = False
+            if self._clear_pending:
+                self._clear_idle()
+
+    def _clear_idle(self) -> None:
+        self._free_slabs.clear()
+        self._total_pinned_bytes = 0
+        self._gpu_stage = None
+        self._gpu_stage_key = None
+        self._gpu_consumed = None
+        self._gpu_d2h_slot = [None, None]
+        self._clear_pending = False
+
     def clear(self) -> None:
         with self._lock:
-            self._free_slabs.clear()
-            self._total_pinned_bytes = 0
-            self._gpu_stage = None
-            self._gpu_stage_key = None
-            self._gpu_consumed = None
-            self._gpu_d2h_slot = [None, None]
+            if self._stage_in_use:
+                self._clear_pending = True
+            else:
+                self._clear_idle()
 
 
 def get_offload_pool(device: torch.device) -> PinnedTileOffloadPool:
@@ -145,7 +171,7 @@ def get_offload_pool(device: torch.device) -> PinnedTileOffloadPool:
 
 
 class TileOffloadSession:
-    """Per-forward double-buffered D2H/H2D tile streaming controller with explicit 4-event handshakes."""
+    """Lease the shared staging slots for one forward and its backward. Overlapping forwards use recomputation."""
 
     def __init__(
         self,
@@ -171,10 +197,23 @@ class TileOffloadSession:
         self._prefetched: set[tuple[int, int]] = set()
         self._bwd_order: list[int] = []
 
-        if not offloaded_layers or self.n_tiles <= 0:
-            self.active_layers: frozenset[int] = frozenset()
+        self.active_layers: frozenset[int] = frozenset()
+        self._owns_stage = False
+        self._compute_stream: torch.cuda.Stream | None = None
+        if not offloaded_layers or self.n_tiles <= 0 or not pool.try_lease_stage():
             return
+        self._owns_stage = True
+        try:
+            self._prepare(offloaded_layers, max_host_bytes)
+        except BaseException:
+            self.release_all()
+            raise
+        if not self.active_layers:
+            self._return_stage()
 
+    def _prepare(self, offloaded_layers: list[int], max_host_bytes: int | None) -> None:
+        pool = self.pool
+        tile_rows, cols, dtype = self.tile_rows, self.cols, self.dtype
         requested_slabs = len(offloaded_layers) * self.n_tiles
         slabs = pool.lease_host_slabs(requested_slabs, tile_rows, cols, dtype, max_host_bytes=max_host_bytes)
         admitted_layers = len(slabs) // self.n_tiles
@@ -189,10 +228,17 @@ class TileOffloadSession:
         self._bwd_order = list(reversed(admitted))
         self.active_layers = frozenset(admitted)
         if self.active_layers:
+            if pool.copy_stream is not None:
+                self._compute_stream = torch.cuda.current_stream(self.device)
+                self._compute_stream.wait_stream(pool.copy_stream)
             self._gpu_stage, self._gpu_consumed = pool.ensure_gpu_stage(tile_rows, cols, dtype)
+            if self._compute_stream is not None:
+                for slot in self._gpu_stage:
+                    slot.record_stream(self._compute_stream)
+                    slot.record_stream(pool.copy_stream)
 
     def has_layer(self, layer_idx: int) -> bool:
-        return layer_idx in self.active_layers
+        return layer_idx in self._layer_slabs
 
     def acquire_fwd_slot(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
         """Wait for any prior D2H reading ``gpu_stage[slot]`` and return the slice view for writing."""
@@ -306,16 +352,22 @@ class TileOffloadSession:
                 self._d2h_events.pop((layer_idx, ti), None)
             self.pool.return_host_slabs(self.tile_rows, self.cols, self.dtype, slabs)
 
+        if not self._layer_slabs:
+            self._return_stage()
+
+    def _return_stage(self) -> None:
+        if self._owns_stage:
+            if self._compute_stream is not None:
+                # Cover both the last compute reader and any copies queued by an abandoned forward.
+                self.pool.copy_stream.wait_stream(self._compute_stream)
+            self.pool.return_stage()
+            self._owns_stage = False
+
     def release_all(self) -> None:
-        for li in list(self._layer_slabs.keys()):
+        for li in list(self._layer_slabs):
             self.release_layer(li)
+        self._return_stage()
 
     def __del__(self) -> None:
-        if getattr(self, "_layer_slabs", None):
-            try:
-                for li in list(self._layer_slabs.keys()):
-                    slabs = self._layer_slabs.pop(li, None)
-                    if slabs:
-                        self.pool.return_host_slabs(self.tile_rows, self.cols, self.dtype, slabs)
-            except Exception:
-                pass
+        if getattr(self, "_owns_stage", False):
+            self.release_all()
