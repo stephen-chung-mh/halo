@@ -1,0 +1,319 @@
+"""Pooled, bandwidth- and memory-budgeted double-buffered async PCIe tile offload for decoder activation streaming."""
+
+from __future__ import annotations
+
+import logging
+import math
+import threading
+
+import torch
+
+from halo.env import env_flag, env_str
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_MAX_HOST_GIB = 130.0
+_HOST_AVAIL_FRACTION = 0.50
+_POOL_LOCK = threading.Lock()
+_DEVICE_POOLS: dict[int, PinnedTileOffloadPool] = {}
+
+
+def activation_offload_enabled() -> bool:
+    """Toggle pooled async PCIe activation tile streaming via ``HALO_MUSE_GLIMMER_ACTIVATION_OFFLOAD``."""
+    return env_flag("HALO_MUSE_GLIMMER_ACTIVATION_OFFLOAD", True)
+
+
+def _max_host_offload_bytes() -> int:
+    raw = (env_str("HALO_OFFLOAD_MAX_HOST_GIB", "") or "").strip()
+    cap_gib = _DEFAULT_MAX_HOST_GIB
+    if raw:
+        try:
+            cap_gib = max(0.0, float(raw))
+        except ValueError:
+            cap_gib = _DEFAULT_MAX_HOST_GIB
+    cap_bytes = int(cap_gib * (1024**3))
+    avail = _available_host_ram_bytes()
+    if avail is not None:
+        cap_bytes = min(cap_bytes, int(avail * _HOST_AVAIL_FRACTION))
+    return max(0, cap_bytes)
+
+
+def _available_host_ram_bytes() -> int | None:
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+    except OSError:
+        return None
+    return None
+
+
+class PinnedTileOffloadPool:
+    """Device-owned pool of reusable pinned host tile slabs and a 2-slot GPU staging ring.
+
+    Amortizes ``cudaHostAlloc`` (~275 ms/GiB on Hopper) to the first eligible step and enforces a hard host-memory cap.
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.copy_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        self._lock = threading.Lock()
+        self._free_slabs: dict[tuple[int, int, torch.dtype], list[torch.Tensor]] = {}
+        self._total_pinned_bytes: int = 0
+        self._gpu_stage_key: tuple[int, int, torch.dtype] | None = None
+        self._gpu_stage: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._gpu_consumed: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+        self._gpu_d2h_slot: list[torch.cuda.Event | None] = [None, None]
+
+    @property
+    def total_pinned_bytes(self) -> int:
+        return self._total_pinned_bytes
+
+    def ensure_gpu_stage(
+        self, tile_rows: int, cols: int, dtype: torch.dtype
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.cuda.Event, torch.cuda.Event]]:
+        key = (tile_rows, cols, dtype)
+        if self._gpu_stage is None or self._gpu_stage_key != key:
+            self._gpu_stage = (
+                torch.empty((tile_rows, cols), device=self.device, dtype=dtype),
+                torch.empty((tile_rows, cols), device=self.device, dtype=dtype),
+            )
+            self._gpu_stage_key = key
+            if self.device.type == "cuda":
+                e0 = torch.cuda.Event()
+                e1 = torch.cuda.Event()
+                cur = torch.cuda.current_stream(self.device)
+                e0.record(cur)
+                e1.record(cur)
+                self._gpu_consumed = (e0, e1)
+            else:
+                self._gpu_consumed = None  # type: ignore[assignment]
+            self._gpu_d2h_slot = [None, None]
+        return self._gpu_stage, self._gpu_consumed  # type: ignore[return-value]
+
+    def lease_host_slabs(
+        self, count: int, tile_rows: int, cols: int, dtype: torch.dtype, *, max_host_bytes: int | None = None
+    ) -> list[torch.Tensor]:
+        """Lease up to ``count`` pinned host slabs of shape ``(tile_rows, cols)``, growing within ``max_host_bytes``."""
+        if count <= 0:
+            return []
+        key = (tile_rows, cols, dtype)
+        slab_bytes = tile_rows * cols * torch.empty((), dtype=dtype).element_size()
+        budget = _max_host_offload_bytes() if max_host_bytes is None else max_host_bytes
+        leased: list[torch.Tensor] = []
+        pin = self.device.type == "cuda"
+        with self._lock:
+            bucket = self._free_slabs.setdefault(key, [])
+            while bucket and len(leased) < count:
+                leased.append(bucket.pop())
+            while len(leased) < count and (self._total_pinned_bytes + slab_bytes) <= budget:
+                slab = torch.empty((tile_rows, cols), dtype=dtype, pin_memory=pin)
+                self._total_pinned_bytes += slab_bytes
+                leased.append(slab)
+        return leased
+
+    def return_host_slabs(self, tile_rows: int, cols: int, dtype: torch.dtype, slabs: list[torch.Tensor]) -> None:
+        if not slabs:
+            return
+        key = (tile_rows, cols, dtype)
+        with self._lock:
+            self._free_slabs.setdefault(key, []).extend(slabs)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._free_slabs.clear()
+            self._total_pinned_bytes = 0
+            self._gpu_stage = None
+            self._gpu_stage_key = None
+            self._gpu_consumed = None
+            self._gpu_d2h_slot = [None, None]
+
+
+def get_offload_pool(device: torch.device) -> PinnedTileOffloadPool:
+    dev_idx = -1 if device.type != "cuda" else (device.index if device.index is not None else torch.cuda.current_device())
+    with _POOL_LOCK:
+        pool = _DEVICE_POOLS.get(dev_idx)
+        if pool is None:
+            pool = PinnedTileOffloadPool(device)
+            _DEVICE_POOLS[dev_idx] = pool
+        return pool
+
+
+class TileOffloadSession:
+    """Per-forward double-buffered D2H/H2D tile streaming controller with explicit 4-event handshakes."""
+
+    def __init__(
+        self,
+        pool: PinnedTileOffloadPool,
+        offloaded_layers: list[int],
+        *,
+        tokens: int,
+        tile_rows: int,
+        cols: int,
+        dtype: torch.dtype,
+        max_host_bytes: int | None = None,
+    ) -> None:
+        self.pool = pool
+        self.device = pool.device
+        self.tokens = tokens
+        self.tile_rows = tile_rows
+        self.cols = cols
+        self.dtype = dtype
+        self.n_tiles = math.ceil(tokens / tile_rows)
+        self._layer_slabs: dict[int, list[torch.Tensor]] = {}
+        self._d2h_events: dict[tuple[int, int], torch.cuda.Event] = {}
+        self._h2d_events: dict[tuple[int, int], torch.cuda.Event] = {}
+        self._prefetched: set[tuple[int, int]] = set()
+        self._bwd_order: list[int] = []
+
+        if not offloaded_layers or self.n_tiles <= 0:
+            self.active_layers: frozenset[int] = frozenset()
+            return
+
+        requested_slabs = len(offloaded_layers) * self.n_tiles
+        slabs = pool.lease_host_slabs(requested_slabs, tile_rows, cols, dtype, max_host_bytes=max_host_bytes)
+        admitted_layers = len(slabs) // self.n_tiles
+        # Return any partial remainder slabs so every admitted layer has all its tiles.
+        remainder = slabs[admitted_layers * self.n_tiles :]
+        if remainder:
+            pool.return_host_slabs(tile_rows, cols, dtype, remainder)
+        admitted = sorted(offloaded_layers[:admitted_layers])
+        for idx, li in enumerate(admitted):
+            start = idx * self.n_tiles
+            self._layer_slabs[li] = slabs[start : start + self.n_tiles]
+        self._bwd_order = list(reversed(admitted))
+        self.active_layers = frozenset(admitted)
+        if self.active_layers:
+            self._gpu_stage, self._gpu_consumed = pool.ensure_gpu_stage(tile_rows, cols, dtype)
+
+    def has_layer(self, layer_idx: int) -> bool:
+        return layer_idx in self.active_layers
+
+    def acquire_fwd_slot(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
+        """Wait for any prior D2H reading ``gpu_stage[slot]`` and return the slice view for writing."""
+        slot = tile_idx & 1
+        if self.device.type == "cuda":
+            prev_d2h = self.pool._gpu_d2h_slot[slot]
+            if prev_d2h is not None:
+                torch.cuda.current_stream(self.device).wait_event(prev_d2h)
+        return self._gpu_stage[slot][:rows]
+
+    def commit_fwd_tile(self, layer_idx: int, tile_idx: int, rows: int) -> None:
+        """Queue async D2H copy of ``gpu_stage[slot][:rows]`` to its leased pinned host slab."""
+        slot = tile_idx & 1
+        host_dst = self._layer_slabs[layer_idx][tile_idx][:rows]
+        gpu_src = self._gpu_stage[slot][:rows]
+        if self.device.type != "cuda":
+            host_dst.copy_(gpu_src)
+            return
+        main_stream = torch.cuda.current_stream(self.device)
+        copy_stream = self.pool.copy_stream
+        produced = torch.cuda.Event()
+        produced.record(main_stream)
+        d2h_done = torch.cuda.Event()
+        with torch.cuda.stream(copy_stream):
+            copy_stream.wait_event(produced)
+            host_dst.copy_(gpu_src, non_blocking=True)
+            d2h_done.record(copy_stream)
+        self._d2h_events[(layer_idx, tile_idx)] = d2h_done
+        self.pool._gpu_d2h_slot[slot] = d2h_done
+
+    def _tile_rows_for(self, tile_idx: int) -> int:
+        t0 = tile_idx * self.tile_rows
+        return min(self.tile_rows, self.tokens - t0)
+
+    def _enqueue_h2d(self, layer_idx: int, tile_idx: int) -> None:
+        key = (layer_idx, tile_idx)
+        if key in self._prefetched or layer_idx not in self._layer_slabs:
+            return
+        self._prefetched.add(key)
+        slot = tile_idx & 1
+        rows = self._tile_rows_for(tile_idx)
+        host_src = self._layer_slabs[layer_idx][tile_idx][:rows]
+        gpu_dst = self._gpu_stage[slot][:rows]
+        if self.device.type != "cuda":
+            gpu_dst.copy_(host_src)
+            return
+        copy_stream = self.pool.copy_stream
+        d2h_done = self._d2h_events.get(key)
+        consumed = self._gpu_consumed[slot]
+        h2d_ready = torch.cuda.Event()
+        with torch.cuda.stream(copy_stream):
+            if d2h_done is not None:
+                copy_stream.wait_event(d2h_done)
+            if consumed is not None:
+                copy_stream.wait_event(consumed)
+            gpu_dst.copy_(host_src, non_blocking=True)
+            h2d_ready.record(copy_stream)
+        self._h2d_events[key] = h2d_ready
+
+    def start_backward_prefetch(self) -> None:
+        """Called at decoder exit so the first offloaded tiles stream H2D behind the LM head + CE."""
+        if not self._bwd_order:
+            return
+        if self.device.type == "cuda":
+            main_stream = torch.cuda.current_stream(self.device)
+            # Ensure both staging slots are free from any final forward compute before H2D overwrites them.
+            self._gpu_consumed[0].record(main_stream)
+            self._gpu_consumed[1].record(main_stream)
+        first_layer = self._bwd_order[0]
+        self._enqueue_h2d(first_layer, 0)
+        if self.n_tiles > 1:
+            self._enqueue_h2d(first_layer, 1)
+
+    def acquire_bwd_tile(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
+        """Wait for H2D readiness of ``(layer_idx, tile_idx)`` and return the GPU staging slice."""
+        key = (layer_idx, tile_idx)
+        if key not in self._prefetched:
+            self._enqueue_h2d(layer_idx, tile_idx)
+        if self.device.type == "cuda":
+            ready = self._h2d_events.get(key)
+            if ready is not None:
+                torch.cuda.current_stream(self.device).wait_event(ready)
+        return self._gpu_stage[tile_idx & 1][:rows]
+
+    def release_bwd_tile(self, layer_idx: int, tile_idx: int) -> None:
+        """Record consumption of ``gpu_stage[slot]`` and prefetch the next tile in backward order."""
+        slot = tile_idx & 1
+        if self.device.type == "cuda":
+            self._gpu_consumed[slot].record(torch.cuda.current_stream(self.device))
+        # Prefetch next tile for this slot: either tile_idx + 2 in same layer, or tile (slot) in next backward layer.
+        if tile_idx + 2 < self.n_tiles:
+            self._enqueue_h2d(layer_idx, tile_idx + 2)
+        else:
+            try:
+                pos = self._bwd_order.index(layer_idx)
+            except ValueError:
+                return
+            if pos + 1 < len(self._bwd_order):
+                next_layer = self._bwd_order[pos + 1]
+                next_tile = slot
+                if next_tile < self.n_tiles:
+                    self._enqueue_h2d(next_layer, next_tile)
+
+    def release_layer(self, layer_idx: int) -> None:
+        """Return a layer's pinned host slabs to the pool once its backward has consumed all tiles.
+        Safe without host sync because all D2H/H2D transfers execute sequentially on ``self.pool.copy_stream``."""
+        slabs = self._layer_slabs.pop(layer_idx, None)
+        if slabs:
+            for ti in range(self.n_tiles):
+                self._h2d_events.pop((layer_idx, ti), None)
+                self._d2h_events.pop((layer_idx, ti), None)
+            self.pool.return_host_slabs(self.tile_rows, self.cols, self.dtype, slabs)
+
+    def release_all(self) -> None:
+        for li in list(self._layer_slabs.keys()):
+            self.release_layer(li)
+
+    def __del__(self) -> None:
+        if getattr(self, "_layer_slabs", None):
+            try:
+                for li in list(self._layer_slabs.keys()):
+                    slabs = self._layer_slabs.pop(li, None)
+                    if slabs:
+                        self.pool.return_host_slabs(self.tile_rows, self.cols, self.dtype, slabs)
+            except Exception:
+                pass

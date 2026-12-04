@@ -17,6 +17,7 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
+from halo.env import env_flag, env_str
 from halo.kernels.fused_linear_ce import (
     fused_linear_cross_entropy,
     fused_sft_head_enabled,
@@ -127,6 +128,61 @@ def _record_loss_metrics(
         metrics.sum(MTP_SCORED_POSITIONS, acceptance.positions)
 
 
+_AUTO_MICROBATCH_DEFAULT_MAX_TOKENS = 8192
+_AUTO_MICROBATCH_FORBIDDEN_KEYS = frozenset(
+    {
+        TREE_ATTENTION_KEY,
+        "pixel_values",
+        "pixel_values_videos",
+        "image_grid_thw",
+        "video_grid_thw",
+        "mm_encoder_outputs",
+        "cu_seq_lens_q",
+        "cu_seq_lens_k",
+        "cu_seqlens_q",
+        "cu_seqlens_k",
+    }
+)
+
+
+def _auto_microbatch_max_tokens() -> int | None:
+    if not env_flag("HALO_SFT_AUTO_MICROBATCH", True):
+        return None
+    raw = (env_str("HALO_SFT_AUTO_MICROBATCH_MAX_TOKENS", "") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            return val if val > 0 else None
+        except ValueError:
+            pass
+    return _AUTO_MICROBATCH_DEFAULT_MAX_TOKENS
+
+
+def _resolve_auto_microbatch_size(inputs: dict, max_tokens: int) -> int | None:
+    """Return ``micro_bs < B`` when a standard 2D batch ``[B, S]`` exceeds ``max_tokens`` and every tensor input slices
+    cleanly along dim 0, else ``None``."""
+    input_ids = inputs.get("input_ids")
+    labels = inputs.get("labels")
+    if not isinstance(input_ids, torch.Tensor) or not isinstance(labels, torch.Tensor):
+        return None
+    if input_ids.ndim != 2 or labels.ndim != 2 or input_ids.shape != labels.shape:
+        return None
+    batch, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+    if batch <= 1 or batch * seq_len <= max_tokens:
+        return None
+    if any(k in inputs and inputs[k] is not None for k in _AUTO_MICROBATCH_FORBIDDEN_KEYS):
+        return None
+    for v in inputs.values():
+        if isinstance(v, torch.Tensor) and (v.ndim < 1 or int(v.shape[0]) != batch):
+            return None
+    micro_bs = max(1, max_tokens // seq_len)
+    return micro_bs if micro_bs < batch else None
+
+
+def _slice_batch_inputs(inputs: dict, start: int, end: int) -> dict:
+    return {k: (v[start:end] if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
+
+
 class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     SUPPORTS_CP = True
     SUPPORTS_HYBRID_CP = True
@@ -195,36 +251,48 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         )
 
     def _resolve_fused_sft_projected(self, model) -> ProjectedModel | None:
+        if model is None:
+            return None
         config = self.parallelism_config
+        args = getattr(self, "args", None)
         if (
             not fused_sft_head_enabled()
-            or self.args.use_liger_kernel
+            or args is None
+            or getattr(args, "use_liger_kernel", False)
             or self.LOSS_READS_LOGITS
-            or self.aux_loss_enabled
-            or self.label_smoother is not None
-            or self.compute_loss_func is not None
-            or getattr(self.args, "loss_type", "nll") != "nll"
-            or config.is_cp_mode
-            or config.is_tp_mode
-            or config.is_pp_mode
+            or getattr(self, "aux_loss_enabled", False)
+            or getattr(self, "label_smoother", None) is not None
+            or getattr(self, "compute_loss_func", None) is not None
+            or getattr(args, "loss_type", "nll") != "nll"
+            or getattr(config, "is_cp_mode", False)
+            or getattr(config, "is_tp_mode", False)
+            or getattr(config, "is_pp_mode", False)
         ):
             return None
         base = base_transformers_model(model)
         if base._forward_hooks:
             return None
+        cache = getattr(self, "_fused_sft_projected_cache", None)
+        if cache is None:
+            cache = {}
+            self._fused_sft_projected_cache = cache
+        transforms = getattr(self, "_fused_head_transforms", None)
+        if transforms is None:
+            transforms = {}
+            self._fused_head_transforms = transforms
         key = id(base)
-        if key in self._fused_sft_projected_cache:
-            return self._fused_sft_projected_cache[key]
+        if key in cache:
+            return cache[key]
         try:
             reject_backbone_without_image_inputs(model)
             backbone = hidden_state_backbone(model)
-            if key not in self._fused_head_transforms:
-                self._fused_head_transforms[key] = resolve_head_transform(base)
-            head = resolve_output_embedding(model, self._fused_head_transforms[key])
+            if key not in transforms:
+                transforms[key] = resolve_head_transform(base)
+            head = resolve_output_embedding(model, transforms[key])
             projected = None if (backbone is None or head.tuner is not None) else ProjectedModel(backbone, head)
         except (TypeError, ValueError):
             projected = None
-        self._fused_sft_projected_cache[key] = projected
+        cache[key] = projected
         return projected
 
     def _fused_sft_head_forward(
@@ -294,7 +362,11 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         ) is not None:
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
             backbone_inputs = {k: v for k, v in inputs.items() if k != "labels"}
-            effective_num_items = num_items_in_batch if self.model_accepts_loss_kwargs else None
+            effective_num_items = (
+                num_items_in_batch
+                if (self.model_accepts_loss_kwargs or getattr(self, "_auto_microbatch_active", False))
+                else None
+            )
             fused_fn = functools.partial(
                 self._fused_sft_head_forward,
                 projected=projected,
@@ -322,6 +394,76 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
         )
         return (loss, outputs) if return_outputs else loss
+
+    def _can_auto_microbatch(self, model, inputs: dict) -> tuple[int, int] | None:
+        if model is None:
+            return None
+        max_tokens = _auto_microbatch_max_tokens()
+        if max_tokens is None:
+            return None
+        config = self.parallelism_config
+        args = getattr(self, "args", None)
+        if (
+            args is None
+            or getattr(self, "_pp_runner", None) is not None
+            or self.accelerator.num_processes > 1
+            or getattr(args, "n_gpu", 1) > 1
+            or getattr(config, "is_cp_mode", False)
+            or getattr(config, "is_tp_mode", False)
+            or getattr(config, "is_pp_mode", False)
+            or getattr(config, "has_ep_group", False)
+            or getattr(self, "aux_loss_enabled", False)
+            or getattr(self, "label_smoother", None) is not None
+            or getattr(self, "compute_loss_func", None) is not None
+            or getattr(args, "loss_type", "nll") != "nll"
+        ):
+            return None
+        if not (self.model_accepts_loss_kwargs or self._resolve_fused_sft_projected(model) is not None):
+            return None
+        micro_bs = _resolve_auto_microbatch_size(inputs, max_tokens)
+        if micro_bs is None:
+            return None
+        return micro_bs, int(inputs["input_ids"].shape[0])
+
+    def _run_training_step(self, model, inputs, num_items_in_batch=None):
+        plan = self._can_auto_microbatch(model, inputs)
+        if plan is None:
+            return super()._run_training_step(model, inputs, num_items_in_batch)
+        micro_bs, batch = plan
+        model.train()
+        inputs = self._prepare_inputs(inputs)
+        full_labels = inputs["labels"]
+        full_active = (full_labels[:, 1:] != LABEL_IGNORE_INDEX).sum().clamp_min(1)
+        if num_items_in_batch is not None and self.model_accepts_loss_kwargs:
+            effective_num_items = num_items_in_batch
+            scale_by_grad_accum = False
+        else:
+            effective_num_items = full_active
+            scale_by_grad_accum = self.current_gradient_accumulation_steps > 1
+        use_fused = self._resolve_fused_sft_projected(model) is not None
+
+        total_loss: torch.Tensor | None = None
+        self._auto_microbatch_active = True
+        try:
+            for start in range(0, batch, micro_bs):
+                micro_inputs = _slice_batch_inputs(inputs, start, min(start + micro_bs, batch))
+                with self.compute_loss_context_manager():
+                    if use_fused or self.model_accepts_loss_kwargs:
+                        micro_loss = self.compute_loss(model, micro_inputs, num_items_in_batch=effective_num_items)
+                    else:
+                        micro_loss = self.compute_loss(model, micro_inputs, num_items_in_batch=None)
+                        micro_active = (micro_inputs["labels"][:, 1:] != LABEL_IGNORE_INDEX).sum()
+                        micro_loss = micro_loss * (micro_active.to(micro_loss.dtype) / full_active.to(micro_loss.dtype))
+                if scale_by_grad_accum:
+                    micro_loss = micro_loss / self.current_gradient_accumulation_steps
+                self.accelerator.backward(micro_loss)
+                detached = micro_loss.detach()
+                total_loss = detached if total_loss is None else total_loss + detached
+        finally:
+            self._auto_microbatch_active = False
+
+        assert total_loss is not None
+        return total_loss
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under

@@ -38,6 +38,11 @@ from halo.kernels.muse_glimmer import (
     fused_swiglu_packed_bwd_with_out,
     warm_muse_glimmer_kernels,
 )
+from halo.models.activation_offload import (
+    TileOffloadSession,
+    activation_offload_enabled,
+    get_offload_pool,
+)
 from halo.models.attention.selection import flash_attention_deterministic, flash_kernel, is_flash_attn_implementation
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches
@@ -650,27 +655,45 @@ def _mlp_tiled_forward(
     *,
     seeds_gu: tuple[int, int] = (0, 0),
     seed_d: int = 0,
+    offload_session: TileOffloadSession | None = None,
+    layer_idx: int = -1,
 ) -> torch.Tensor:
-    """Compute ``y_down [T, H]`` in token tiles so transient ``[tile, 2*I]`` gate/up buffers stay bounded at 16k-65k."""
+    """Compute ``y_down [T, H]`` in token tiles so transient ``[tile, 2*I]`` gate/up buffers stay bounded at 16k-65k.
+    When ``offload_session`` covers ``layer_idx``, stages each tile into the pooled double-buffered GPU ring and queues
+    an async D2H copy to pinned host memory so backward skips ``gate_up`` recomputation."""
     tokens = h2.shape[0]
     lc = binding.lora_cache
     y_down = torch.empty_like(h2)
-    for t0 in range(0, tokens, tile):
+    offload = offload_session is not None and offload_session.has_layer(layer_idx)
+    for ti, t0 in enumerate(range(0, tokens, tile)):
         t1 = min(t0 + tile, tokens)
-        gu_t, _, _ = _gu_lora_forward(h2[t0:t1], binding, inter, seeds_gu=seeds_gu, base_row=t0)
+        rows = t1 - t0
+        if offload:
+            gu_t = offload_session.acquire_fwd_slot(layer_idx, ti, rows)
+            torch.mm(h2[t0:t1], binding.w_gu.t(), out=gu_t)
+            hg_t, hu_t = fused_masked_lora_a_fwd(
+                h2[t0:t1], (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
+            )
+            gu_t[:, :inter].addmm_(hg_t, lc.b_g.t(), alpha=binding.lora_g.scaling)
+            gu_t[:, inter:].addmm_(hu_t, lc.b_u.t(), alpha=binding.lora_u.scaling)
+            del hg_t, hu_t
+            offload_session.commit_fwd_tile(layer_idx, ti, rows)
+        else:
+            gu_t, _, _ = _gu_lora_forward(h2[t0:t1], binding, inter, seeds_gu=seeds_gu, base_row=t0)
         sw_t = (
             _glu_forward(gu_t[:, :inter], gu_t[:, inter:], _GLU_SILU)
             if gu_t.is_cuda
             else _GLU_SILU._eager(gu_t[:, :inter], gu_t[:, inter:])
         )
-        del gu_t
-        yd_t = torch.mm(sw_t, binding.w_down.t())
+        if not offload:
+            del gu_t
+        yd_t = y_down[t0:t1]
+        torch.mm(sw_t, binding.w_down.t(), out=yd_t)
         (hd_t,) = fused_masked_lora_a_fwd(
             sw_t, (lc.a_d,), drop_p=binding.drop_d, seeds=(seed_d,), base_row=t0, inplace_last=True
         )
         yd_t.addmm_(hd_t, lc.b_d.t(), alpha=binding.lora_d.scaling)
-        y_down[t0:t1] = yd_t
-        del sw_t, yd_t, hd_t
+        del sw_t, hd_t
     return y_down
 
 
@@ -689,9 +712,11 @@ def _mlp_tiled_backward(
     *,
     seeds_gu: tuple[int, int] = (0, 0),
     seed_d: int = 0,
+    offload_session: TileOffloadSession | None = None,
+    layer_idx: int = -1,
 ):
-    """Stream MLP backward + gate/up replay in token tiles, accumulating LoRA gradients in fp32 with exact
-    tile-invariant Philox dropout masks via global ``base_row`` offsets."""
+    """Stream MLP backward + gate/up replay (or async-prefetched PCIe tiles) in token tiles, accumulating LoRA
+    gradients in fp32 with exact tile-invariant Philox dropout masks via global ``base_row`` offsets."""
     tokens = h2.shape[0]
     lc = binding.lora_cache
     d_h2 = torch.empty_like(h2)
@@ -702,11 +727,17 @@ def _mlp_tiled_backward(
     d_b_g = torch.zeros_like(binding.lora_g.b, dtype=torch.float32)
     d_b_u = torch.zeros_like(binding.lora_u.b, dtype=torch.float32)
     s_gu = (binding.lora_g.scaling, binding.lora_u.scaling)
-    for t0 in range(0, tokens, tile):
+    offload = offload_session is not None and offload_session.has_layer(layer_idx)
+    for ti, t0 in enumerate(range(0, tokens, tile)):
         t1 = min(t0 + tile, tokens)
+        rows = t1 - t0
         h2_t = h2[t0:t1]
         dyd_t = d_y_down[t0:t1]
-        gu_t, hg_t, hu_t = _gu_lora_forward(h2_t, binding, inter, seeds_gu=seeds_gu, base_row=t0)
+        if offload:
+            gu_t = offload_session.acquire_bwd_tile(layer_idx, ti, rows)
+            hg_t = hu_t = None
+        else:
+            gu_t, hg_t, hu_t = _gu_lora_forward(h2_t, binding, inter, seeds_gu=seeds_gu, base_row=t0)
         d_sw_t = torch.mm(dyd_t, binding.w_down)
         d_hd_t = torch.mm(dyd_t, lc.b_d)
         fused_masked_lora_dx_add_(
@@ -716,19 +747,26 @@ def _mlp_tiled_backward(
             gu_t, d_sw_t, write_swiglu_inplace=True, drop_p=binding.drop_d, drop_seed=seed_d, base_row=t0
         )
         sw_t = d_sw_t
-        del gu_t
+        if offload:
+            offload_session.release_bwd_tile(layer_idx, ti)
+        else:
+            del gu_t
         hd_t = torch.mm(sw_t, lc.a_d.t())
         d_b_d.add_(torch.mm(dyd_t.t(), hd_t).float())
         d_a_d.add_(torch.mm(d_hd_t.t(), sw_t).float())
         del d_hd_t, sw_t, hd_t
 
-        dh2_t = torch.mm(d_gu_t, binding.w_gu)
+        dh2_t = d_h2[t0:t1]
+        torch.mm(d_gu_t, binding.w_gu, out=dh2_t)
         d_hg_t = torch.mm(d_gu_t[:, :inter], lc.b_g)
         d_hu_t = torch.mm(d_gu_t[:, inter:], lc.b_u)
         fused_masked_lora_dx_add_(
             dh2_t, (d_hg_t, d_hu_t), (lc.a_g, lc.a_u), s_gu, drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
         )
-        d_h2[t0:t1] = dh2_t
+        if offload:
+            hg_t, hu_t = fused_masked_lora_a_fwd(
+                h2_t, (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
+            )
         d_b_g.add_(torch.mm(d_gu_t[:, :inter].t(), hg_t).float())
         d_b_u.add_(torch.mm(d_gu_t[:, inter:].t(), hu_t).float())
         dag_t, dau_t = fused_rmsnorm_masked_lora_da(
@@ -742,7 +780,10 @@ def _mlp_tiled_backward(
         )
         d_a_g.add_(dag_t)
         d_a_u.add_(dau_t)
-        del d_gu_t, d_hg_t, d_hu_t, dh2_t, hg_t, hu_t, dag_t, dau_t
+        del d_gu_t, d_hg_t, d_hu_t, hg_t, hu_t, dag_t, dau_t
+
+    if offload:
+        offload_session.release_layer(layer_idx)
 
     if binding.lora_g.scaling != 1.0:
         d_b_g.mul_(binding.lora_g.scaling)
@@ -788,6 +829,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         tier: int,
         mlp_tile: int,
         dropout_seeds: tuple[int, int, int, int, int, int, int],
+        offload_session: TileOffloadSession | None = None,
+        layer_idx: int = -1,
     ) -> torch.Tensor:
         batch, seq_len, hidden = x.shape
         tokens = batch * seq_len
@@ -878,7 +921,16 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             y_down.addmm_(h_d, lc.b_d.t(), alpha=binding.lora_d.scaling)
             del swiglu_out
         else:
-            y_down = _mlp_tiled_forward(h2, binding, inter, mlp_tile, seeds_gu=seeds_gu, seed_d=seed_d)
+            y_down = _mlp_tiled_forward(
+                h2,
+                binding,
+                inter,
+                mlp_tile,
+                seeds_gu=seeds_gu,
+                seed_d=seed_d,
+                offload_session=offload_session,
+                layer_idx=layer_idx,
+            )
             del h2
             gate_up = h_g = h_u = h_d = None
 
@@ -891,6 +943,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         ctx.tier = tier
         ctx.mlp_tile = mlp_tile
         ctx.dropout_seeds = dropout_seeds
+        ctx.offload_session = offload_session
+        ctx.layer_idx = layer_idx
         ctx.shape = (batch, seq_len, hidden)
         ctx.window_size = window_size
         ctx._attn_graph = attn_graph
@@ -1078,6 +1132,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 h2, d_y_down, binding, inter, mlp_tile,
                 a_g.dtype, b_g.dtype, a_u.dtype, b_u.dtype, a_d.dtype, b_d.dtype,
                 seeds_gu=seeds_gu, seed_d=seed_d,
+                offload_session=ctx.offload_session, layer_idx=ctx.layer_idx,
             )
             del d_y_down, h2
         else:
@@ -1219,7 +1274,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         return (
             dx_in,
             d_a_q, d_b_q, d_a_k, d_b_k, d_a_v, d_b_v, d_a_o, d_b_o, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d,
-            None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None,
         )
 
 
@@ -1280,15 +1335,25 @@ def _is_unpadded_contiguous_batch(
         return False, "dict attention_mask"
     # When single-doc varlen markers already prove [0, seq_len] unpadded contiguity, avoid GPU->CPU .all() syncs.
     single_doc_proved = cu_q is not None and max_q is not None and int(max_q) == seq_len
+    check_mask = False
+    check_pos = False
     if attention_mask is not None:
         if attention_mask.ndim != 2 or tuple(attention_mask.shape) != (batch, seq_len):
             return False, "padded or non-2d attention_mask"
-        if not single_doc_proved and not bool(attention_mask.all()):
-            return False, "padded or non-2d attention_mask"
+        check_mask = not single_doc_proved
     if position_ids is not None:
         if position_ids.ndim != 2 or position_ids.shape[1] != seq_len:
             return False, "non-2d or mismatched position_ids"
-        if not single_doc_proved and seq_len > 1 and not bool((position_ids[:, 1:] == position_ids[:, :-1] + 1).all()):
+        check_pos = not single_doc_proved and seq_len > 1
+    if check_mask and check_pos:
+        ok = bool((attention_mask.all() & (position_ids[:, 1:] == position_ids[:, :-1] + 1).all()).item())
+        if not ok:
+            return False, "padded attention_mask or non-contiguous position_ids"
+    elif check_mask:
+        if not bool(attention_mask.all().item()):
+            return False, "padded or non-2d attention_mask"
+    elif check_pos:
+        if not bool((position_ids[:, 1:] == position_ids[:, :-1] + 1).all().item()):
             return False, "non-contiguous position_ids"
     return True, None
 
@@ -1472,6 +1537,8 @@ def run_fused_decoder_layer(
         tier,
         mlp_tile,
         dropout_seeds,
+        None,
+        -1,
     )
 
 
@@ -1568,17 +1635,60 @@ def _build_text_model_forward(original):
             lora_rank=max(b0.lora_q.a.shape[0], b0.lora_g.a.shape[0]),
             override=_remat_tier_override(),
         )
-        shape_key = (batch, seq_len, tuple(tiers))
+        offload_session: TileOffloadSession | None = None
+        if (
+            activation_offload_enabled()
+            and hidden_states.is_cuda
+            and tokens > _MLP_TILE_TOKENS
+            and any(t >= TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers)
+        ):
+            stage_bytes = 2 * _MLP_TILE_TOKENS * (2 * b0.inter_dim) * hidden_states.element_size()
+            avail_after_stage = max(0, avail_bytes - stage_bytes)
+            tiers = resolve_layer_tiers(
+                len(layers),
+                self.config.layer_types[: len(layers)],
+                tokens=tokens,
+                hidden_size=hidden,
+                q_dim=q_dim,
+                kv_dim=kv_dim,
+                inter_dim=b0.inter_dim,
+                n_q_heads=b0.n_q_heads,
+                element_size=hidden_states.element_size(),
+                available_bytes=avail_after_stage,
+                lora_rank=max(b0.lora_q.a.shape[0], b0.lora_g.a.shape[0]),
+                override=_remat_tier_override(),
+            )
+            # Prioritize Tier-1 layers (already keep attention+down), then Tier-2, then Tier-3.
+            offload_candidates = [
+                i for t_target in (TIER_ATTN_KEPT_DOWN_EXEMPT, TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT)
+                for i, t in enumerate(tiers)
+                if t == t_target
+            ]
+            if offload_candidates:
+                offload_session = TileOffloadSession(
+                    get_offload_pool(hidden_states.device),
+                    offload_candidates,
+                    tokens=tokens,
+                    tile_rows=_MLP_TILE_TOKENS,
+                    cols=2 * b0.inter_dim,
+                    dtype=hidden_states.dtype,
+                )
+                if not offload_session.active_layers:
+                    offload_session = None
+
+        n_offload = len(offload_session.active_layers) if offload_session is not None else 0
+        shape_key = (batch, seq_len, tuple(tiers), n_offload)
         if getattr(self, "_halo_logged_plan", None) != shape_key:
             self._halo_logged_plan = shape_key
             counts = {t: tiers.count(t) for t in sorted(set(tiers))}
             logger.info(
-                "Muse Glimmer fused path active: shape=%dx%d, avail=%.2f GiB, lora_drop=%.3f, tiers=%s",
+                "Muse Glimmer fused path active: shape=%dx%d, avail=%.2f GiB, lora_drop=%.3f, tiers=%s, offload_gu=%d",
                 batch,
                 seq_len,
                 avail_bytes / 1024**3,
                 b0.drop_qkv,
                 counts,
+                n_offload,
             )
 
         any_drop = any(
@@ -1604,7 +1714,12 @@ def _build_text_model_forward(original):
                 tiers[i],
                 _MLP_TILE_TOKENS,
                 seeds[i],
+                offload_session,
+                i,
             )
+
+        if offload_session is not None:
+            offload_session.start_backward_prefetch()
 
         hidden_states = self.norm(hidden_states)
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
