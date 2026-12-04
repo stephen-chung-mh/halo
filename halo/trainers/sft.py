@@ -217,7 +217,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
-        self._fused_sft_projected_cache: dict[int, ProjectedModel | None] = {}
+        self._fused_sft_projected_cache: dict[
+            int, tuple[torch.nn.Module, object, torch.nn.Module, torch.nn.Module, ProjectedModel | None]
+        ] = {}
         self._fused_head_transforms: dict[int, HeadTransform] = {}
         self._warm_fused_sft_head()
 
@@ -250,7 +252,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             return_acc=True,
         )
 
-    def _resolve_fused_sft_projected(self, model) -> ProjectedModel | None:
+    def _resolve_fused_sft_entry(
+        self, model
+    ) -> tuple[torch.nn.Module, torch.nn.Module, ProjectedModel | None] | None:
         if model is None:
             return None
         config = self.parallelism_config
@@ -269,31 +273,44 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             or getattr(config, "is_pp_mode", False)
         ):
             return None
-        base = base_transformers_model(model)
-        if base._forward_hooks:
-            return None
         cache = getattr(self, "_fused_sft_projected_cache", None)
         if cache is None:
             cache = {}
             self._fused_sft_projected_cache = cache
+        key = id(model)
+        accelerator = getattr(self, "accelerator", None)
+        cached = cache.get(key)
+        if cached is not None and cached[0] is model and cached[1] is accelerator:
+            _, _, base, unwrapped, projected = cached
+            if base._forward_hooks:
+                return None
+            return base, unwrapped, projected
+
+        # Resolve wrappers once per (model, accelerator): recursive extract_model_from_parallel walks every submodule.
+        base = base_transformers_model(model)
+        unwrapped = accelerator.unwrap_model(model) if accelerator is not None else model
         transforms = getattr(self, "_fused_head_transforms", None)
         if transforms is None:
             transforms = {}
             self._fused_head_transforms = transforms
-        key = id(base)
-        if key in cache:
-            return cache[key]
+        base_key = id(base)
         try:
             reject_backbone_without_image_inputs(model)
             backbone = hidden_state_backbone(model)
-            if key not in transforms:
-                transforms[key] = resolve_head_transform(base)
-            head = resolve_output_embedding(model, transforms[key])
+            if base_key not in transforms:
+                transforms[base_key] = resolve_head_transform(base)
+            head = resolve_output_embedding(model, transforms[base_key])
             projected = None if (backbone is None or head.tuner is not None) else ProjectedModel(backbone, head)
         except (TypeError, ValueError):
             projected = None
-        cache[key] = projected
-        return projected
+        cache[key] = (model, accelerator, base, unwrapped, projected)
+        if base._forward_hooks:
+            return None
+        return base, unwrapped, projected
+
+    def _resolve_fused_sft_projected(self, model) -> ProjectedModel | None:
+        entry = self._resolve_fused_sft_entry(model)
+        return None if entry is None else entry[2]
 
     def _fused_sft_head_forward(
         self, projected: ProjectedModel, labels: torch.Tensor, num_items_in_batch, **backbone_inputs
@@ -329,7 +346,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
     def _can_use_fused_sft_head(
         self, model, inputs, labels, *, return_outputs: bool, prediction_loss_only: bool | None
-    ) -> ProjectedModel | None:
+    ) -> tuple[torch.nn.Module, ProjectedModel] | None:
         if labels is None or inputs.get("output_hidden_states") or inputs.get("output_attentions"):
             return None
         if return_outputs and not (
@@ -338,7 +355,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             and self.preprocess_logits_for_metrics is None
         ):
             return None
-        return self._resolve_fused_sft_projected(model)
+        entry = self._resolve_fused_sft_entry(model)
+        if entry is None or entry[2] is None:
+            return None
+        return entry[1], entry[2]
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -356,10 +376,11 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             # No num_items_in_batch: per-token loss scaling is wrong under CP.
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
         elif (
-            projected := self._can_use_fused_sft_head(
+            fused_target := self._can_use_fused_sft_head(
                 model, inputs, labels, return_outputs=return_outputs, prediction_loss_only=prediction_loss_only
             )
         ) is not None:
+            unwrapped_model, projected = fused_target
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
             backbone_inputs = {k: v for k, v in inputs.items() if k != "labels"}
             effective_num_items = (
@@ -376,7 +397,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
                 outputs = self._fused_forward_redirection(
                     model,
-                    self.accelerator.unwrap_model(model),
+                    unwrapped_model,
                     fused_fn,
                     **backbone_inputs,
                 )
@@ -418,10 +439,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             or getattr(args, "loss_type", "nll") != "nll"
         ):
             return None
-        if not (self.model_accepts_loss_kwargs or self._resolve_fused_sft_projected(model) is not None):
-            return None
         micro_bs = _resolve_auto_microbatch_size(inputs, max_tokens)
         if micro_bs is None:
+            return None
+        if not (self.model_accepts_loss_kwargs or self._resolve_fused_sft_projected(model) is not None):
             return None
         return micro_bs, int(inputs["input_ids"].shape[0])
 

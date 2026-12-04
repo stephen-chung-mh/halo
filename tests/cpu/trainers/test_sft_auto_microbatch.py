@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+import halo.trainers.sft as sft_mod
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
-from halo.trainers.sft import _resolve_auto_microbatch_size, _slice_batch_inputs
+from halo.trainers.sft import DistributedSFTTrainer, _resolve_auto_microbatch_size, _slice_batch_inputs
 
 pytestmark = pytest.mark.cpu
 
@@ -105,3 +108,71 @@ def test_auto_microbatch_loss_and_grad_match_unsplit_with_unequal_active_tokens(
     assert torch.allclose(total_loss, loss_full.detach(), atol=1e-6, rtol=1e-6)
     assert torch.allclose(emb.weight.grad, ref_emb_grad, atol=1e-6, rtol=1e-6)
     assert torch.allclose(head.weight.grad, ref_head_grad, atol=1e-6, rtol=1e-6)
+
+
+def test_resolve_fused_sft_entry_caches_unwrapping_and_respects_hooks(monkeypatch) -> None:
+    """Wrapper resolution must run once per (model, accelerator) while honoring dynamically attached forward hooks."""
+    base = torch.nn.Linear(4, 4)
+    wrapper = torch.nn.Sequential(base)
+    unwrap_calls = 0
+    base_calls = 0
+
+    class _FakeAccelerator:
+        def unwrap_model(self, model):
+            nonlocal unwrap_calls
+            unwrap_calls += 1
+            return base
+
+    def _fake_base(model):
+        nonlocal base_calls
+        base_calls += 1
+        return base
+
+    fake_head = SimpleNamespace(tuner=None)
+    monkeypatch.setattr(sft_mod, "base_transformers_model", _fake_base)
+    monkeypatch.setattr(sft_mod, "reject_backbone_without_image_inputs", lambda _m: None)
+    monkeypatch.setattr(sft_mod, "hidden_state_backbone", lambda _m: base)
+    monkeypatch.setattr(sft_mod, "resolve_head_transform", lambda _b: SimpleNamespace())
+    monkeypatch.setattr(sft_mod, "resolve_output_embedding", lambda _m, _t: fake_head)
+
+    trainer = object.__new__(DistributedSFTTrainer)
+    trainer.parallelism_config = SimpleNamespace(is_cp_mode=False, is_tp_mode=False, is_pp_mode=False)
+    trainer.args = SimpleNamespace(use_liger_kernel=False, loss_type="nll")
+    trainer.accelerator = _FakeAccelerator()
+    trainer.aux_loss_enabled = False
+    trainer.label_smoother = None
+    trainer.compute_loss_func = None
+    trainer.compute_metrics = None
+    trainer.preprocess_logits_for_metrics = None
+    trainer._fused_sft_projected_cache = {}
+    trainer._fused_head_transforms = {}
+
+    inputs = {"input_ids": torch.zeros((1, 4), dtype=torch.long)}
+    labels = torch.zeros((1, 4), dtype=torch.long)
+
+    first = trainer._can_use_fused_sft_head(wrapper, inputs, labels, return_outputs=False, prediction_loss_only=None)
+    second = trainer._can_use_fused_sft_head(wrapper, inputs, labels, return_outputs=False, prediction_loss_only=None)
+    third = trainer._resolve_fused_sft_projected(wrapper)
+
+    assert first is not None and second is not None
+    assert first[0] is base and second[0] is base
+    assert first[1] is second[1] is third
+    assert base_calls == 1
+    assert unwrap_calls == 1
+
+    handle = base.register_forward_hook(lambda _m, _i, _o: None)
+    try:
+        assert trainer._resolve_fused_sft_entry(wrapper) is None
+        assert base_calls == 1
+        assert unwrap_calls == 1
+    finally:
+        handle.remove()
+
+    assert trainer._resolve_fused_sft_entry(wrapper) is not None
+    assert base_calls == 1
+
+    # Replacing accelerator invalidates cached unwrap
+    trainer.accelerator = _FakeAccelerator()
+    assert trainer._resolve_fused_sft_entry(wrapper) is not None
+    assert base_calls == 2
+    assert unwrap_calls == 2
