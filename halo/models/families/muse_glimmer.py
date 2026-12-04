@@ -777,7 +777,7 @@ def _mlp_tiled_backward(
         rows = t1 - t0
         h2_t = h2[t0:t1]
         dyd_t = d_y_down[t0:t1]
-        restore = offload and not offload_session.replays_tile(ti)
+        restore = offload and not offload_session.replays_tile(ti, layer_idx)
         if restore:
             gu_t = offload_session.acquire_bwd_tile(layer_idx, ti, rows)
             hg_t = hu_t = None
@@ -1698,9 +1698,7 @@ def _build_text_model_forward(original):
             if offload_candidates:
                 # On datacenter Blackwell the projections outrun the host link during long tiled MLPs.
                 # The final tile can transfer while computation proceeds into the next decoder layer.
-                host_tail_only = (
-                    tokens > 3 * _MLP_TILE_TOKENS and torch.cuda.get_device_capability(hidden_states.device)[0] == 10
-                )
+                blackwell = torch.cuda.get_device_capability(hidden_states.device)[0] == 10
                 offload_session = TileOffloadSession(
                     pool,
                     offload_candidates,
@@ -1709,7 +1707,8 @@ def _build_text_model_forward(original):
                     cols=2 * b0.inter_dim,
                     dtype=hidden_states.dtype,
                     keep_terminal_tiles=True,
-                    host_tail_only=host_tail_only,
+                    host_tail_only=blackwell and tokens > 3 * _MLP_TILE_TOKENS,
+                    replay_before_streamed=blackwell and tokens == 2 * _MLP_TILE_TOKENS,
                 )
                 if offload_session.active_layers:
                     tiers = offload_tiers

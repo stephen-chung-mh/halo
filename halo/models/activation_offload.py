@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
+from bisect import bisect_right
 from collections.abc import Iterable
 from itertools import chain
 
@@ -242,6 +243,7 @@ class TileOffloadSession:
         max_host_bytes: int | None = None,
         keep_terminal_tiles: bool = False,
         host_tail_only: bool = False,
+        replay_before_streamed: bool = False,
     ) -> None:
         self.pool = pool
         self.device = pool.device
@@ -251,6 +253,7 @@ class TileOffloadSession:
         self.dtype = dtype
         self.n_tiles = math.ceil(tokens / tile_rows)
         self._replay_prefix = max(0, self.n_tiles - 1) if host_tail_only else 0
+        self._adjacent_replay_layers: set[int] = set()
         self._resident_count = min(2, self.n_tiles) if keep_terminal_tiles and not self._replay_prefix else 0
         self._resident_layer: int | None = None
         self._layer_slabs: dict[int, list[torch.Tensor]] = {}
@@ -267,30 +270,45 @@ class TileOffloadSession:
             return
         self._owns_stage = True
         try:
-            self._prepare(offloaded_layers, max_host_bytes)
+            self._prepare(offloaded_layers, max_host_bytes, replay_before_streamed and self.n_tiles == 2 and not host_tail_only)
         except BaseException:
             self.release_all()
             raise
         if not self.active_layers:
             self._return_stage()
 
-    def _prepare(self, offloaded_layers: list[int], max_host_bytes: int | None) -> None:
+    def _prepare(self, offloaded_layers: list[int], max_host_bytes: int | None, replay_before_streamed: bool) -> None:
         pool = self.pool
         tile_rows, cols, dtype = self.tile_rows, self.cols, self.dtype
         per_layer = self.n_tiles - self._replay_prefix
-        requested_slabs = len(offloaded_layers) * per_layer - self._resident_count
-        slabs = pool.lease_host_slabs(requested_slabs, tile_rows, cols, dtype, max_host_bytes=max_host_bytes)
-        admitted_layers = (len(slabs) + self._resident_count) // per_layer
-        used_slabs = max(0, admitted_layers * per_layer - self._resident_count)
+        # A newly admitted layer can create a replay opportunity on either side. Preserve the caller's priority.
+        costs = [0]
+        required = -self._resident_count
+        seen: set[int] = set()
+        for layer in offloaded_layers:
+            required += per_layer
+            if replay_before_streamed:
+                required -= (layer - 1 in seen) + (layer + 1 in seen)
+                seen.add(layer)
+            costs.append(required)
+        slabs = pool.lease_host_slabs(costs[-1], tile_rows, cols, dtype, max_host_bytes=max_host_bytes)
+        admitted_layers = bisect_right(costs, len(slabs)) - 1
+        used_slabs = costs[admitted_layers]
         remainder = slabs[used_slabs:]
         if remainder:
             pool.return_host_slabs(tile_rows, cols, dtype, remainder)
         admitted = sorted(offloaded_layers[:admitted_layers])
+        if replay_before_streamed:
+            self._adjacent_replay_layers = {a for a, b in zip(admitted, admitted[1:], strict=False) if b == a + 1}
         if self._resident_count and admitted:
             self._resident_layer = admitted[-1]
-        for idx, li in enumerate(admitted):
-            start = idx * per_layer
-            self._layer_slabs[li] = slabs[start : min(start + per_layer, used_slabs)]
+        start = 0
+        for li in admitted:
+            count = per_layer - (li in self._adjacent_replay_layers)
+            if li == self._resident_layer:
+                count -= self._resident_count
+            self._layer_slabs[li] = slabs[start : start + count]
+            start += count
         self._bwd_order = list(reversed(admitted))
         self.active_layers = frozenset(admitted)
         if self.active_layers:
@@ -306,8 +324,8 @@ class TileOffloadSession:
     def has_layer(self, layer_idx: int) -> bool:
         return layer_idx in self._layer_slabs
 
-    def replays_tile(self, tile_idx: int) -> bool:
-        return tile_idx < self._replay_prefix
+    def replays_tile(self, tile_idx: int, layer_idx: int | None = None) -> bool:
+        return tile_idx < self._replay_prefix or (tile_idx == 0 and layer_idx in self._adjacent_replay_layers)
 
     def forward_tiles(self, layer_idx: int) -> Iterable[int]:
         """Produce the first backward tiles last so they can remain in the two stage slots."""
@@ -321,7 +339,7 @@ class TileOffloadSession:
             tile_idx -= self._resident_count
             if tile_idx < 0:
                 raise RuntimeError("The resident activation tile has not been produced")
-        return self._layer_slabs[layer_idx][tile_idx - self._replay_prefix]
+        return self._layer_slabs[layer_idx][tile_idx - self._replay_prefix - (layer_idx in self._adjacent_replay_layers)]
 
     def acquire_fwd_slot(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
         """Wait for any prior D2H reading ``gpu_stage[slot]`` and return the slice view for writing."""
@@ -336,7 +354,7 @@ class TileOffloadSession:
 
     def commit_fwd_tile(self, layer_idx: int, tile_idx: int, rows: int) -> None:
         """Queue async D2H copy of ``gpu_stage[slot][:rows]`` to its leased pinned host slab."""
-        if self.replays_tile(tile_idx):
+        if self.replays_tile(tile_idx, layer_idx):
             return
         slot = tile_idx & 1
         if layer_idx == self._resident_layer and tile_idx < self._resident_count:
@@ -367,7 +385,7 @@ class TileOffloadSession:
         return min(self.tile_rows, self.tokens - t0)
 
     def _enqueue_h2d(self, layer_idx: int, tile_idx: int) -> None:
-        if self.replays_tile(tile_idx):
+        if self.replays_tile(tile_idx, layer_idx):
             return
         key = (layer_idx, tile_idx)
         slot = tile_idx & 1
@@ -396,6 +414,8 @@ class TileOffloadSession:
 
     def acquire_replay_slot(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
         """Take a slot for backward recomputation after any outstanding copy using it."""
+        if self._resident_layer is not None and layer_idx < self._resident_layer:
+            self.release_layer(self._resident_layer)
         slot = tile_idx & 1
         ready = self._last_restore[slot]
         if self.device.type == "cuda":
