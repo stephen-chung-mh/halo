@@ -374,6 +374,22 @@ def test_bf16_gate_and_up_adapter_gradients_across_an_uneven_token_tile():
         torch.testing.assert_close(tiled, full, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("tier", [TIER_FULL_SAVE, TIER_ATTN_KEPT_DOWN_EXEMPT])
+def test_saved_attention_supports_distinct_retained_cotangents(tier):
+    model = _build_peft_tiny_model()
+    layer = model.base_model.model.model.language_model.layers[3]
+    x = torch.randn(1, 15, model.config.text_config.hidden_size, requires_grad=True)
+    inputs = (x, *(p for p in layer.parameters() if p.requires_grad))
+    cotangents = [torch.randn_like(x) for _ in range(2)]
+    out = run_fused_decoder_layer(layer, x, None, _reference_attn_callable, tier, mlp_tile=8)
+    first = torch.autograd.grad(out, inputs, cotangents[0], retain_graph=True)
+    second = torch.autograd.grad(out, inputs, cotangents[1])
+    for cotangent, observed in zip(cotangents, (first, second), strict=True):
+        fresh = run_fused_decoder_layer(layer, x, None, _reference_attn_callable, tier, mlp_tile=8)
+        for actual, expected in zip(observed, torch.autograd.grad(fresh, inputs, cotangent), strict=True):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def test_unpadded_contiguous_batch_accepts_single_doc_varlen_and_rejects_packed():
     batch_dict = {"input_ids": torch.ones(1, 16, dtype=torch.long), "attention_mask": torch.ones(1, 16, dtype=torch.long)}
     varlen = single_row_varlen_kwargs(batch_dict)

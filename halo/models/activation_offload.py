@@ -251,7 +251,7 @@ class TileOffloadSession:
         self._layer_slabs: dict[int, list[torch.Tensor]] = {}
         self._d2h_events: dict[tuple[int, int], torch.cuda.Event] = {}
         self._h2d_events: dict[tuple[int, int], torch.cuda.Event] = {}
-        self._prefetched: set[tuple[int, int]] = set()
+        self._slot_keys: list[tuple[int, int] | None] = [None, None]
         self._bwd_order: list[int] = []
 
         self.active_layers: frozenset[int] = frozenset()
@@ -316,7 +316,7 @@ class TileOffloadSession:
     def acquire_fwd_slot(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
         """Wait for any prior D2H reading ``gpu_stage[slot]`` and return the slice view for writing."""
         slot = tile_idx & 1
-        if self._resident_layer is not None and (self._resident_layer, slot) in self._prefetched:
+        if self._resident_layer is not None and self._slot_keys[slot] == (self._resident_layer, slot):
             raise RuntimeError("A forward write would overwrite a resident activation tile")
         if self.device.type == "cuda":
             prev_d2h = self.pool._gpu_d2h_slot[slot]
@@ -329,7 +329,7 @@ class TileOffloadSession:
         slot = tile_idx & 1
         if layer_idx == self._resident_layer and tile_idx < self._resident_count:
             key = (layer_idx, tile_idx)
-            self._prefetched.add(key)
+            self._slot_keys[slot] = key
             if self.device.type == "cuda":
                 self._h2d_events[key] = torch.cuda.current_stream(self.device).record_event()
             return
@@ -356,12 +356,12 @@ class TileOffloadSession:
 
     def _enqueue_h2d(self, layer_idx: int, tile_idx: int) -> None:
         key = (layer_idx, tile_idx)
-        if key in self._prefetched or layer_idx not in self._layer_slabs:
-            return
         slot = tile_idx & 1
+        if self._slot_keys[slot] == key or layer_idx not in self._layer_slabs:
+            return
         rows = self._tile_rows_for(tile_idx)
         host_src = self._host_slab(layer_idx, tile_idx)[:rows]
-        self._prefetched.add(key)
+        self._slot_keys[slot] = key
         gpu_dst = self._gpu_stage[slot][:rows]
         if self.device.type != "cuda":
             gpu_dst.copy_(host_src)
@@ -384,7 +384,7 @@ class TileOffloadSession:
         if not self._layer_slabs:
             return
         if self._resident_layer is not None and any(
-            (self._resident_layer, slot) not in self._prefetched for slot in range(self._resident_count)
+            self._slot_keys[slot] != (self._resident_layer, slot) for slot in range(self._resident_count)
         ):
             self.release_layer(self._resident_layer)
             if not self._layer_slabs:
@@ -408,8 +408,7 @@ class TileOffloadSession:
             # A partial backward can start below the resident layer. A later traversal recomputes it.
             self.release_layer(self._resident_layer)
         key = (layer_idx, tile_idx)
-        if key not in self._prefetched:
-            self._enqueue_h2d(layer_idx, tile_idx)
+        self._enqueue_h2d(layer_idx, tile_idx)
         if self.device.type == "cuda":
             ready = self._h2d_events.get(key)
             if ready is not None:

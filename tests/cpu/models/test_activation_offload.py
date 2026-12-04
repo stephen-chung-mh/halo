@@ -165,6 +165,27 @@ def test_partial_backward_drops_the_skipped_resident_layer(produce_last_layer) -
     assert not pool._stage_in_use
 
 
+@pytest.mark.parametrize("keep_terminal", [False, True])
+def test_partial_backward_reloads_a_displaced_prefetch(keep_terminal) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    session = TileOffloadSession(
+        pool, [0, 1, 2], tokens=7, tile_rows=4, cols=3, dtype=torch.float32, keep_terminal_tiles=keep_terminal
+    )
+    for layer in range(3):
+        for tile in session.forward_tiles(layer):
+            rows = 4 if tile == 0 else 3
+            session.acquire_fwd_slot(layer, tile, rows).fill_(10 * layer + tile)
+            session.commit_fwd_tile(layer, tile, rows)
+    session.start_backward_prefetch()
+    # The top derivative prefetches layer 1. A derivative attached to layer 0 displaces both of its tiles.
+    for layer in (2, 0, 1):
+        for tile, rows in enumerate((4, 3)):
+            assert torch.all(session.acquire_bwd_tile(layer, tile, rows) == 10 * layer + tile)
+            session.release_bwd_tile(layer, tile)
+        session.release_layer(layer)
+    assert not pool._stage_in_use
+
+
 def test_gpu_stage_residency_follows_admission_and_storage_geometry() -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     args = {"tokens": 16, "tile_rows": 8, "cols": 4, "dtype": torch.bfloat16}

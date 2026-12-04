@@ -909,12 +909,13 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
 
         keep_attn = tier <= TIER_ATTN_KEPT_DOWN_EXEMPT
         direct_fa3 = isinstance(attn_fn, _DirectFlashAttn3)
-        attn_lse = None
+        extra_attn = ()
         if direct_fa3:
             attn_out, attn_lse = attn_fn.forward(q_rot, k_rot, v_out, binding.attn_scaling, window_size)
-            attn_graph = None
             attn_out_2d = attn_out.reshape(tokens, q_cols)
-            if not keep_attn:
+            if keep_attn:
+                extra_attn = (q_rot, k_rot, v_out, attn_out, attn_lse)
+            else:
                 del q_rot, k_rot, v_out, attn_lse
                 attn_lse = None
         elif keep_attn:
@@ -923,12 +924,11 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 k_leaf = k_rot.detach().requires_grad_(True)
                 v_leaf = v_out.detach().requires_grad_(True)
                 attn_out = attn_fn(q_leaf, k_leaf, v_leaf, binding.attn_scaling, window_size)
-            attn_graph = (q_leaf, k_leaf, v_leaf, attn_out)
+            extra_attn = (q_leaf, k_leaf, v_leaf, attn_out, None)
             attn_out_2d = attn_out.detach().reshape(tokens, q_cols)
             del q_rot, k_rot, v_out
         else:
             attn_out = attn_fn(q_rot, k_rot, v_out, binding.attn_scaling, window_size)
-            attn_graph = None
             attn_out_2d = attn_out.reshape(tokens, q_cols)
             del q_rot, k_rot, v_out
 
@@ -993,7 +993,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         ctx.layer_idx = layer_idx
         ctx.shape = (batch, seq_len, hidden)
         ctx.window_size = window_size
-        ctx._attn_graph = attn_graph
         ctx.has_rope = cos is not None and sin is not None
 
         empty = _empty_0(x.device, dt)
@@ -1001,7 +1000,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         sin_s = sin if ctx.has_rope else empty
 
         if tier == TIER_FULL_SAVE:
-            extra_attn = (q_rot, k_rot, v_out, attn_out, attn_lse) if direct_fa3 else ()
             ctx.save_for_backward(
                 x_2d,
                 a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
@@ -1013,7 +1011,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
         elif tier == TIER_ATTN_KEPT_DOWN_EXEMPT:
             del gate_up, h_g, h_u, h_d
-            extra_attn = (q_rot, k_rot, v_out, attn_out, attn_lse) if direct_fa3 else ()
             ctx.save_for_backward(
                 x_2d,
                 a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
@@ -1070,40 +1067,22 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         h2 = None
 
         if tier == TIER_FULL_SAVE:
-            if direct_fa3:
-                (
-                    y_o, gate_pre, y_down, gate_up,
-                    rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
-                    h_q, h_k, h_v, h_o, h_g, h_u, h_d,
-                    q_leaf, k_leaf, v_leaf, attn_out, attn_lse,
-                ) = saved[17:]
-            else:
-                (
-                    y_o, gate_pre, y_down, gate_up,
-                    rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
-                    h_q, h_k, h_v, h_o, h_g, h_u, h_d,
-                ) = saved[17:]
-                q_leaf, k_leaf, v_leaf, attn_out = ctx._attn_graph
-                ctx._attn_graph = None
+            (
+                y_o, gate_pre, y_down, gate_up,
+                rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
+                h_q, h_k, h_v, h_o, h_g, h_u, h_d,
+                q_leaf, k_leaf, v_leaf, attn_out, attn_lse,
+            ) = saved[17:]
             x_mid, _ = fused_post_norm_res_pre_norm_recompute(
                 x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff, write_h_next=False
             )
         elif tier == TIER_ATTN_KEPT_DOWN_EXEMPT:
-            if direct_fa3:
-                (
-                    y_o, gate_pre, y_down,
-                    rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
-                    h_q, h_k, h_v, h_o,
-                    q_leaf, k_leaf, v_leaf, attn_out, attn_lse,
-                ) = saved[17:]
-            else:
-                (
-                    y_o, gate_pre, y_down,
-                    rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
-                    h_q, h_k, h_v, h_o,
-                ) = saved[17:]
-                q_leaf, k_leaf, v_leaf, attn_out = ctx._attn_graph
-                ctx._attn_graph = None
+            (
+                y_o, gate_pre, y_down,
+                rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
+                h_q, h_k, h_v, h_o,
+                q_leaf, k_leaf, v_leaf, attn_out, attn_lse,
+            ) = saved[17:]
             x_mid, h2 = fused_post_norm_res_pre_norm_recompute(
                 x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff, write_h_next=True
             )
@@ -1276,7 +1255,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
             del d_attn_2d, d_attn_4d, attn_out, attn_lse, v_leaf
         else:
-            dq_rot, dk_rot, dv_out = torch.autograd.grad(attn_out, (q_leaf, k_leaf, v_leaf), d_attn_4d)
+            # Saved tensors give the retained attention graph the lifetime of its enclosing decoder graph.
+            dq_rot, dk_rot, dv_out = torch.autograd.grad(
+                attn_out, (q_leaf, k_leaf, v_leaf), d_attn_4d, retain_graph=tier <= TIER_ATTN_KEPT_DOWN_EXEMPT
+            )
             del d_attn_2d, d_attn_4d, attn_out, v_leaf
         fused_qkv_qk_norm_scale_rope_bwd(
             dq_rot, dk_rot, dv_out, q_leaf.detach(), k_leaf.detach(), q_rstd, k_rstd, cos, sin, d_qkvg,
