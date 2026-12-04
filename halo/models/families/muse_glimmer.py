@@ -796,6 +796,7 @@ def _mlp_tiled_backward(
             gu_t, d_sw_t, write_swiglu_inplace=True, drop_p=binding.drop_d, drop_seed=seed_d, base_row=t0
         )
         sw_t = d_sw_t
+        del d_sw_t
         if offload:
             offload_session.release_bwd_tile(layer_idx, ti)
         else:
@@ -1174,7 +1175,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 gate_up, d_swiglu, write_swiglu_inplace=True, drop_p=binding.drop_d, drop_seed=seed_d
             )
             swiglu_out = d_swiglu
-            del gate_up
+            del gate_up, d_swiglu
 
             if h_d is None:
                 h_d = torch.mm(swiglu_out, lc.a_d.t())
@@ -1238,7 +1239,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             drop_seed=seed_o,
         )
         gated_recomp = d_gated
-        del gate_pre
+        del gate_pre, d_gated
         d_b_o = _scaled_mm_grad(d_y_o.t(), h_o, binding.lora_o.scaling, b_o.dtype)
         d_a_o = _scaled_mm_grad(d_h_o.t(), gated_recomp, binding.lora_o.scaling, a_o.dtype)
         del d_y_o, d_h_o, gated_recomp, h_o
