@@ -592,7 +592,10 @@ def resolve_layer_tiers(
     # Tier 0: Tier 1 + gate_up + 3*h_A (0% recompute).
     b3 = bytes_h
     b2 = 2 * bytes_h
-    b1 = 3 * bytes_h + 3 * bytes_q + 2 * bytes_kv + 4 * tokens * (n_q_heads + 4 + 2 * (kv_dim // 128)) + 4 * bytes_r
+    n_kv_heads = kv_dim * n_q_heads // q_dim
+    # Attention LSE and query rstd are per query head. Key rstd is per KV head.
+    stats_bytes = 4 * tokens * (2 * n_q_heads + n_kv_heads + 4)
+    b1 = 3 * bytes_h + 3 * bytes_q + 2 * bytes_kv + stats_bytes + 4 * bytes_r
     b0 = b1 + 2 * bytes_i + 3 * bytes_r
 
     tiers = [TIER_FULL_CKPT] * num_layers

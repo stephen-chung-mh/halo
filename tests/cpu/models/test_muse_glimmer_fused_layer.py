@@ -137,6 +137,29 @@ def test_resolve_layer_tiers_prioritizes_nope_and_respects_budget():
     assert max(nope_tiers) <= max(swa_tiers)
 
 
+@pytest.mark.parametrize(("q_heads", "kv_heads", "head_dim"), [(32, 2, 128), (8, 8, 64)])
+def test_attention_tier_charges_saved_head_statistics(q_heads, kv_heads, head_dim):
+    tokens, hidden, rank = 16, 256, 8
+    q_dim, kv_dim = q_heads * head_dim, kv_heads * head_dim
+    # x, two residual projections, Q, K, V, O, gate, and four LoRA-A results.
+    bf16_bytes = 2 * tokens * (3 * hidden + 3 * q_dim + 2 * kv_dim + 4 * rank)
+    # Four residual norms, one query and one key norm per head, and attention LSE.
+    fp32_bytes = 4 * tokens * (4 + q_heads + kv_heads + q_heads)
+    config = {
+        "tokens": tokens,
+        "hidden_size": hidden,
+        "q_dim": q_dim,
+        "kv_dim": kv_dim,
+        "inter_dim": 512,
+        "n_q_heads": q_heads,
+        "element_size": 2,
+        "lora_rank": rank,
+    }
+    threshold = bf16_bytes + fp32_bytes
+    for budget, tier in ((threshold - 1, TIER_DOWN_EXEMPT_CKPT), (threshold, TIER_ATTN_KEPT_DOWN_EXEMPT)):
+        assert resolve_layer_tiers(1, ["full_attention"], available_bytes=budget, **config) == [tier]
+
+
 def test_distributed_sft_trainer_fused_head_matches_stock_on_tiny_muse_glimmer(tmp_path, monkeypatch):
     ref_model = _build_peft_tiny_model()
     fused_model = copy.deepcopy(ref_model)
