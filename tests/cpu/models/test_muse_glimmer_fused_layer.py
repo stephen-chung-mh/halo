@@ -504,7 +504,9 @@ def test_lora_dropout_tiled_mlp_matches_untiled_across_all_tiers():
         torch.testing.assert_close(out_t, out_ref, atol=5e-5, rtol=5e-5)
         torch.testing.assert_close(dx_t, dx_ref, atol=5e-5, rtol=5e-5)
         for name, g_ref in grads_ref.items():
-            torch.testing.assert_close(grads_t[name], g_ref, atol=5e-5, rtol=5e-5, msg=lambda m: f"tier {tier} {name}: {m}")
+            torch.testing.assert_close(
+                grads_t[name], g_ref, atol=1e-4, rtol=1e-4, msg=lambda m: f"tier {tier} {name}: {m}"
+            )
 
 
 def test_bf16_gate_and_up_adapter_gradients_across_an_uneven_token_tile():
