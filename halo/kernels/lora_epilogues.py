@@ -12,7 +12,14 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from halo.kernels.fused_glu import GluCombine, _glu_forward
-from halo.kernels.masked_lora import cpu_philox_mask, drop_threshold_u32, fmix32
+from halo.kernels.masked_lora import (
+    cpu_philox_mask,
+    drop_threshold_u16,
+    fmix32,
+    fmix32_pair_keep_1d,
+    fmix32_pair_keep_2d,
+    fmix32_pair_keep_row,
+)
 
 _ELEM_BLOCK = 2048
 _DROP_BLOCK = 4096
@@ -194,23 +201,25 @@ def fused_lora_b_swiglu_fwd(
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["base_elem", "thresh_u32", "scale", "seed"])
+@triton.jit(do_not_specialize=["base_elem", "thresh_u16", "scale", "seed"])
 def _stateless_dropout_kernel(
     dst_ptr,
     src_ptr,
     n_elements,
     base_elem,
-    thresh_u32,
+    thresh_u16,
     scale,
     seed,
     ADD_TO_DST: tl.constexpr,
+    EVEN_START: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    start = pid * BLOCK
+    offs = start + tl.arange(0, BLOCK)
     mask = offs < n_elements
     x = tl.load(src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    keep = fmix32((base_elem + offs).to(tl.uint32) ^ seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+    keep = fmix32_pair_keep_1d(base_elem + start, seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_START)
     y = tl.where(keep, x * scale, 0.0)
     if ADD_TO_DST:
         y = tl.load(dst_ptr + offs, mask=mask, other=0.0).to(tl.float32) + y
@@ -226,7 +235,7 @@ def _cpu_stateless_dropout_mask(shape: tuple[int, ...], p: float, seed: int, *, 
     return cpu_philox_mask(1, total, p, seed, base_row=0).view(shape)
 
 
-@triton.jit(do_not_specialize=["base_row", "thresh_u32", "scale", "seed"])
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "scale", "seed"])
 def _stateless_dropout_2d_strided_kernel(
     dst_ptr,
     src_ptr,
@@ -234,19 +243,23 @@ def _stateless_dropout_2d_strided_kernel(
     stride_src,
     width,
     base_row,
-    thresh_u32,
+    thresh_u16,
     scale,
     seed,
     ADD_TO_DST: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     col_blk = tl.program_id(1).to(tl.int64)
-    cols = col_blk * BLOCK + tl.arange(0, BLOCK)
+    col0 = col_blk * BLOCK
+    cols = col0 + tl.arange(0, BLOCK)
     mask = cols < width
     x = tl.load(src_ptr + row * stride_src + cols, mask=mask, other=0.0).to(tl.float32)
-    lin = ((base_row + row) * width + cols).to(tl.uint32)
-    y = tl.where(fmix32(lin ^ seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32), x * scale, 0.0)
+    keep = fmix32_pair_keep_row(
+        base_row + row, col0, width, seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+    )
+    y = tl.where(keep, x * scale, 0.0)
     if ADD_TO_DST:
         y = tl.load(dst_ptr + row * stride_dst + cols, mask=mask, other=0.0).to(tl.float32) + y
     tl.store(dst_ptr + row * stride_dst + cols, y.to(dst_ptr.dtype.element_ty), mask=mask)
@@ -260,7 +273,7 @@ def stateless_dropout(
     base_row: int = 0,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Out-of-place deterministic dropout using counter-based ``fmix32`` hash (0 saved mask bytes)."""
+    """Out-of-place deterministic dropout using paired-lane ``fmix32`` hash (0 saved mask bytes)."""
     if p <= 0.0:
         if out is not None:
             out.copy_(x)
@@ -285,10 +298,11 @@ def stateless_dropout(
             x.stride(0),
             width,
             int(base_row),
-            drop_threshold_u32(p),
+            drop_threshold_u16(p),
             scale,
             int(seed) & 0x7FFFFFFF,
             ADD_TO_DST=False,
+            EVEN_WIDTH=(width % 2 == 0),
             BLOCK=_ELEM_BLOCK,
             num_warps=8,
         )
@@ -303,10 +317,11 @@ def stateless_dropout(
             src,
             n,
             base_elem,
-            drop_threshold_u32(p),
+            drop_threshold_u16(p),
             scale,
             int(seed) & 0x7FFFFFFF,
             ADD_TO_DST=False,
+            EVEN_START=(base_elem % 2 == 0),
             BLOCK=_DROP_BLOCK,
             num_warps=8,
         )
@@ -317,7 +332,7 @@ def stateless_dropout(
 
 
 def stateless_dropout_(x: torch.Tensor, p: float, seed: int, *, base_row: int = 0) -> torch.Tensor:
-    """In-place deterministic dropout using counter-based ``fmix32`` hash (0 saved mask bytes)."""
+    """In-place deterministic dropout using paired-lane ``fmix32`` hash (0 saved mask bytes)."""
     if p <= 0.0:
         return x
     if not x.is_contiguous():
@@ -332,10 +347,11 @@ def stateless_dropout_(x: torch.Tensor, p: float, seed: int, *, base_row: int = 
             x,
             n,
             base_elem,
-            drop_threshold_u32(p),
+            drop_threshold_u16(p),
             scale,
             int(seed) & 0x7FFFFFFF,
             ADD_TO_DST=False,
+            EVEN_START=(base_elem % 2 == 0),
             BLOCK=_DROP_BLOCK,
             num_warps=8,
         )
@@ -363,10 +379,11 @@ def stateless_dropout_add_(
             src_2d.stride(0),
             width,
             int(base_row),
-            drop_threshold_u32(p),
+            drop_threshold_u16(p),
             scale,
             int(seed) & 0x7FFFFFFF,
             ADD_TO_DST=True,
+            EVEN_WIDTH=(width % 2 == 0),
             BLOCK=_ELEM_BLOCK,
             num_warps=8,
         )
@@ -380,10 +397,11 @@ def stateless_dropout_add_(
             src_c,
             n,
             base_elem,
-            drop_threshold_u32(p),
+            drop_threshold_u16(p),
             scale,
             int(seed) & 0x7FFFFFFF,
             ADD_TO_DST=True,
+            EVEN_START=(base_elem % 2 == 0),
             BLOCK=_DROP_BLOCK,
             num_warps=8,
         )
@@ -628,7 +646,7 @@ def fused_lora_b_add_(
     return y
 
 
-@triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u32", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _drop_mm_fwd_splitk_kernel(
     x_ptr,
     a_ptr,
@@ -640,9 +658,10 @@ def _drop_mm_fwd_splitk_kernel(
     stride_an,
     stride_om,
     base_row,
-    thresh_u32,
+    thresh_u16,
     drop_scale,
     drop_seed,
+    EVEN_WIDTH: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -655,24 +674,26 @@ def _drop_mm_fwd_splitk_kernel(
     rn = tl.arange(0, BLOCK_N)
     mask_m = rm < m_dim
     mask_n = rn < n_dim
-    k_per_split = tl.cdiv(k_dim, SPLIT_K)
+    k_per_split = tl.cdiv(tl.cdiv(k_dim, SPLIT_K), BLOCK_K) * BLOCK_K
     k_start = pid_sk * k_per_split
     k_end = tl.minimum(k_start + k_per_split, k_dim)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     dt = x_ptr.dtype.element_ty
+    rm_u32 = (base_row + rm).to(tl.uint32)
+    seed_u32 = drop_seed.to(tl.uint32)
+    thr_u32 = thresh_u16.to(tl.uint32)
     for k0 in range(k_start, k_end, BLOCK_K):
         rk = k0 + tl.arange(0, BLOCK_K)
         mk = rk < k_end
         x = tl.load(x_ptr + rm[:, None] * stride_xm + rk[None, :], mask=mask_m[:, None] & mk[None, :], other=0.0)
-        lin = ((base_row + rm[:, None]) * k_dim + rk[None, :]).to(tl.uint32)
-        keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+        keep = fmix32_pair_keep_2d(rm_u32, k0, k_dim, seed_u32, thr_u32, BLOCK_K, EVEN_WIDTH)
         xd = tl.where(keep, x.to(tl.float32) * drop_scale, 0.0).to(dt)
         a = tl.load(a_ptr + rn[:, None] * stride_an + rk[None, :], mask=mask_n[:, None] & mk[None, :], other=0.0)
         acc = tl.dot(xd, tl.trans(a), acc)
     tl.atomic_add(out_f32_ptr + rm[:, None] * stride_om + rn[None, :], acc, mask=mask_m[:, None] & mask_n[None, :])
 
 
-@triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u32", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _tma_drop_mm_fwd_kernel(
     x_ptr,
     a_ptr,
@@ -685,7 +706,7 @@ def _tma_drop_mm_fwd_kernel(
     stride_om,
     stride_osplit,
     base_row,
-    thresh_u32,
+    thresh_u16,
     drop_scale,
     drop_seed,
     BLOCK_M: tl.constexpr,
@@ -713,12 +734,12 @@ def _tma_drop_mm_fwd_kernel(
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     dt = x_ptr.dtype.element_ty
     rm_u32 = (base_row + off_m).to(tl.uint32) + tl.arange(0, BLOCK_M).to(tl.uint32)
-    row_base = rm_u32[:, None] * tl.full((), k_dim, dtype=tl.uint32)
+    seed_u32 = drop_seed.to(tl.uint32)
+    thr_u32 = thresh_u16.to(tl.uint32)
     for k0 in tl.range(k_start, k_end, BLOCK_K, num_stages=K_STAGES, warp_specialize=WARP_SPEC):
         x = desc_x.load([off_m, k0])
         a = desc_a.load([off_n, k0])
-        rk_u32 = k0.to(tl.uint32) + tl.arange(0, BLOCK_K).to(tl.uint32)
-        keep = fmix32((row_base + rk_u32[None, :]) ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+        keep = fmix32_pair_keep_2d(rm_u32, k0, k_dim, seed_u32, thr_u32, BLOCK_K, True)
         xd = tl.where(keep, x.to(tl.float32) * drop_scale, 0.0).to(dt)
         acc = tl.dot(xd, tl.trans(a), acc)
     rm64 = off_m.to(tl.int64) + tl.arange(0, BLOCK_M)
@@ -745,7 +766,7 @@ def _launch_tma_drop_mm_fwd(
     rows, k_dim = x.shape
     r_dim = a_mat.shape[0]
     grid = (triton.cdiv(rows, block_m), triton.cdiv(r_dim, block_n), split_k)
-    thresh = drop_threshold_u32(drop_p)
+    thresh = drop_threshold_u16(drop_p)
     scale = float(1.0 / (1.0 - drop_p))
     seed_i = int(seed) & 0x7FFFFFFF
     if split_k == 1:
@@ -895,9 +916,10 @@ def fused_drop_mm_fwd(
             a_mat.stride(0),
             out_f32.stride(0),
             int(base_row),
-            drop_threshold_u32(drop_p),
+            drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)),
             int(seed) & 0x7FFFFFFF,
+            EVEN_WIDTH=(k_dim % 2 == 0),
             BLOCK_M=64,
             BLOCK_N=block_n,
             BLOCK_K=64,
@@ -926,7 +948,7 @@ def fused_drop_mm_fwd(
     return torch.mm(x_d, a_mat.t(), out=out) if out is not None else torch.mm(x_d, a_mat.t())
 
 
-@triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u32", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _fused_add_dropout_mm_kernel(
     dst_ptr,
     dh_ptr,
@@ -938,9 +960,10 @@ def _fused_add_dropout_mm_kernel(
     stride_dhm,
     stride_ak,
     base_row,
-    thresh_u32,
+    thresh_u16,
     drop_scale,
     drop_seed,
+    EVEN_WIDTH: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -949,7 +972,8 @@ def _fused_add_dropout_mm_kernel(
     pid_m = tl.program_id(0).to(tl.int64)
     pid_n = tl.program_id(1).to(tl.int64)
     rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    col0 = pid_n * BLOCK_N
+    rn = col0 + tl.arange(0, BLOCK_N)
     mask_m = rm < m_dim
     mask_n = rn < n_dim
     mask_mn = mask_m[:, None] & mask_n[None, :]
@@ -962,13 +986,15 @@ def _fused_add_dropout_mm_kernel(
         acc = tl.dot(dh, a, acc)
     dst_ptrs = dst_ptr + rm[:, None] * stride_dm + rn[None, :]
     dst_val = tl.load(dst_ptrs, mask=mask_mn, other=0.0).to(tl.float32)
-    lin = ((base_row + rm[:, None]) * n_dim + rn[None, :]).to(tl.uint32)
-    keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+    rm_u32 = (base_row + rm).to(tl.uint32)
+    keep = fmix32_pair_keep_2d(
+        rm_u32, col0, n_dim, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK_N, EVEN_WIDTH
+    )
     out = dst_val + tl.where(keep, acc * drop_scale, 0.0)
     tl.store(dst_ptrs, out.to(dst_ptr.dtype.element_ty), mask=mask_mn)
 
 
-@triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u32", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _tma_add_dropout_mm_kernel(
     dst_ptr,
     dh_ptr,
@@ -980,7 +1006,7 @@ def _tma_add_dropout_mm_kernel(
     stride_dhm,
     stride_ak,
     base_row,
-    thresh_u32,
+    thresh_u16,
     drop_scale,
     drop_seed,
     BLOCK_M: tl.constexpr,
@@ -1004,6 +1030,8 @@ def _tma_add_dropout_mm_kernel(
     num_m = tl.cdiv(m_dim, BLOCK_M)
     num_n = tl.cdiv(n_dim, BLOCK_N)
     total = num_m * num_n
+    seed_u32 = drop_seed.to(tl.uint32)
+    thr_u32 = thresh_u16.to(tl.uint32)
     for tid in tl.range(start_pid, total, PERSIST_SMS, num_stages=LOOP_STAGES, warp_specialize=WARP_SPEC):
         pid_m = tid // num_n
         pid_n = tid % num_n
@@ -1014,9 +1042,7 @@ def _tma_add_dropout_mm_kernel(
         acc = tl.dot(dh, a)
         cur = desc_dst.load([off_m, off_n]).to(tl.float32)
         rm = (base_row + off_m).to(tl.uint32) + tl.arange(0, BLOCK_M).to(tl.uint32)
-        rn = off_n.to(tl.uint32) + tl.arange(0, BLOCK_N).to(tl.uint32)
-        lin = rm[:, None] * tl.full((), n_dim, dtype=tl.uint32) + rn[None, :]
-        keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+        keep = fmix32_pair_keep_2d(rm, off_n, n_dim, seed_u32, thr_u32, BLOCK_N, True)
         out = cur + tl.where(keep, acc * drop_scale, 0.0)
         desc_dst.store([off_m, off_n], out.to(dst_ptr.dtype.element_ty))
 
@@ -1082,7 +1108,7 @@ def fused_add_dropout_mm_(
             dh.stride(0),
             a_mat.stride(0),
             int(base_row),
-            drop_threshold_u32(drop_p),
+            drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)),
             int(seed) & 0x7FFFFFFF,
             BLOCK_M=bm,
@@ -1120,9 +1146,10 @@ def fused_add_dropout_mm_(
             dh.stride(0),
             a_mat.stride(0),
             int(base_row),
-            drop_threshold_u32(drop_p),
+            drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)),
             int(seed) & 0x7FFFFFFF,
+            EVEN_WIDTH=(n_dim % 2 == 0),
             BLOCK_M=bm,
             BLOCK_N=128,
             BLOCK_K=block_k,
@@ -1194,7 +1221,7 @@ def _glu_fwd_and_quant_b128_kernel(
     tl.store(s_out_ptr + row * stride_s + n_groups + grp_offs, su, mask=g_mask)
 
 
-@triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _b128_swiglu_bwd_with_out_kernel(
     q_ptr,
     s_ptr,
@@ -1207,7 +1234,7 @@ def _b128_swiglu_bwd_with_out_kernel(
     inter_dim,
     n_groups,
     base_row,
-    thresh_u32,
+    thresh_u16,
     drop_scale,
     drop_seed,
     WRITE_SWIGLU_INPLACE: tl.constexpr,
@@ -1238,8 +1265,12 @@ def _b128_swiglu_bwd_with_out_kernel(
     if WRITE_SWIGLU_INPLACE:
         sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
         if HAS_DROPOUT:
-            lin = ((base_row + row) * inter_dim + cols).to(tl.uint32)
-            keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+            pidx = ((base_row + row) * (inter_dim // 2) + grp_offs[:, None] * 64 + tl.arange(0, 64)[None, :]).to(
+                tl.uint32
+            )
+            h = fmix32(pidx ^ drop_seed.to(tl.uint32))
+            t16 = thresh_u16.to(tl.uint32)
+            keep = tl.interleave((h & 0xFFFF) >= t16, (h >> 16) >= t16)
             sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
         tl.store(dy_ptr + row * stride_dy + cols, sw, mask=mask)
 
@@ -1331,7 +1362,7 @@ def fused_b128_swiglu_packed_bwd_with_out(
             inter,
             n_groups,
             int(base_row),
-            drop_threshold_u32(drop_p),
+            drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
             int(drop_seed) & 0x7FFFFFFF,
             WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
@@ -1424,7 +1455,7 @@ def warm_lora_epilogue_kernels(
                         a_w = torch.zeros((k_w, n_w), device=device, dtype=dtype)
                         _tma_add_dropout_mm_kernel[(1,)](
                             d_w, h_w, a_w, bm_w, n_w, k_w, d_w.stride(0), h_w.stride(0), a_w.stride(0),
-                            0, drop_threshold_u32(0.05), 1.0 / 0.95, 1,
+                            0, drop_threshold_u16(0.05), 1.0 / 0.95, 1,
                             BLOCK_M=bm_w, BLOCK_N=128, BLOCK_K=k_w, PERSIST_SMS=nsms, LOOP_STAGES=3,
                             WARP_SPEC=False, num_warps=8, num_stages=1,
                         )
@@ -1448,7 +1479,7 @@ def warm_lora_epilogue_kernels(
                 if n_w >= 256 and n_w % 8 == 0:
                     _tma_add_dropout_mm_kernel[(1,)](
                         d_w, h_w, a_w, 128, n_w, k_w, d_w.stride(0), h_w.stride(0), a_w.stride(0),
-                        0, drop_threshold_u32(0.05), 1.0 / 0.95, 1,
+                        0, drop_threshold_u16(0.05), 1.0 / 0.95, 1,
                         BLOCK_M=bm_w, BLOCK_N=bn_w, BLOCK_K=k_w, PERSIST_SMS=nsms, LOOP_STAGES=3,
                         WARP_SPEC=True, num_warps=8, num_stages=1,
                     )
