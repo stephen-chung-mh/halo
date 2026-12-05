@@ -444,6 +444,8 @@ def fused_qkv_lora_b_add_(
     s_v: float,
     q_cols: int,
     k_cols: int,
+    *,
+    b_kv_t: torch.Tensor | None = None,
 ) -> None:
     """In-place add Q, K, and V LoRA-B projections into packed ``qkvg`` in one Triton launch when eligible."""
     rows = qkvg.shape[0]
@@ -499,6 +501,24 @@ def fused_qkv_lora_b_add_(
         )
         return
     qkvg[:, :q_cols].addmm_(h_q, b_q.t(), alpha=s_q)
+    if (
+        qkvg.is_cuda
+        and b_kv_t is not None
+        and r_k == r_v
+        and s_k == s_v
+        and qkvg.stride(1) == 1
+        and h_k.stride(1) == 1
+        and h_v.stride(1) == 1
+        and h_k.stride(0) == h_v.stride(0)
+        and h_k.untyped_storage().data_ptr() == h_v.untyped_storage().data_ptr()
+        and h_v.storage_offset() == h_k.storage_offset() + r_k
+    ):
+        kv_view = qkvg.as_strided(
+            (2, rows, k_cols), (k_cols, qkvg.stride(0), 1), storage_offset=qkvg.storage_offset() + q_cols
+        )
+        h_kv_view = h_k.as_strided((2, rows, r_k), (r_k, h_k.stride(0), 1), storage_offset=h_k.storage_offset())
+        torch.baddbmm(kv_view, h_kv_view, b_kv_t, beta=1.0, alpha=s_k, out=kv_view)
+        return
     qkvg[:, q_cols : q_cols + k_cols].addmm_(h_k, b_k.t(), alpha=s_k)
     qkvg[:, q_cols + k_cols : q_cols + 2 * k_cols].addmm_(h_v, b_v.t(), alpha=s_v)
 
@@ -693,42 +713,44 @@ def _launch_tma_drop_mm_fwd(
     base_row: int,
     *,
     block_m: int,
+    block_n: int = 64,
     split_k: int,
     warp_spec: bool,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _ensure_tma_allocator()
     rows, k_dim = x.shape
     r_dim = a_mat.shape[0]
-    grid = (triton.cdiv(rows, block_m), triton.cdiv(r_dim, 64), split_k)
+    grid = (triton.cdiv(rows, block_m), triton.cdiv(r_dim, block_n), split_k)
     thresh = drop_threshold_u32(drop_p)
     scale = float(1.0 / (1.0 - drop_p))
     seed_i = int(seed) & 0x7FFFFFFF
     if split_k == 1:
-        out = torch.empty((rows, r_dim), device=x.device, dtype=x.dtype)
+        dst = torch.empty((rows, r_dim), device=x.device, dtype=x.dtype) if out is None else out
         _tma_drop_mm_fwd_kernel[grid](
             x,
             a_mat,
-            out,
+            dst,
             rows,
             r_dim,
             k_dim,
             x.stride(0),
             a_mat.stride(0),
-            out.stride(0),
+            dst.stride(0),
             0,
             int(base_row),
             thresh,
             scale,
             seed_i,
             BLOCK_M=block_m,
-            BLOCK_N=64,
+            BLOCK_N=block_n,
             BLOCK_K=128,
             SPLIT_K=1,
             K_STAGES=3,
             WARP_SPEC=warp_spec,
             num_warps=8,
         )
-        return out
+        return dst
     part = torch.empty((split_k, rows, r_dim), device=x.device, dtype=torch.float32)
     _tma_drop_mm_fwd_kernel[grid](
         x,
@@ -746,14 +768,18 @@ def _launch_tma_drop_mm_fwd(
         scale,
         seed_i,
         BLOCK_M=block_m,
-        BLOCK_N=64,
+        BLOCK_N=block_n,
         BLOCK_K=128,
         SPLIT_K=split_k,
         K_STAGES=3,
         WARP_SPEC=warp_spec,
         num_warps=8,
     )
-    return part.sum(dim=0).to(x.dtype)
+    reduced = part.sum(dim=0)
+    if out is not None:
+        out.copy_(reduced)
+        return out
+    return reduced.to(x.dtype)
 
 
 def fused_drop_mm_fwd(
@@ -764,6 +790,8 @@ def fused_drop_mm_fwd(
     *,
     base_row: int = 0,
     inplace_x: bool = False,
+    out: torch.Tensor | None = None,
+    drop_buf: torch.Tensor | None = None,
     _force_triton: bool = False,
 ) -> torch.Tensor:
     """Compute ``stateless_dropout(x, drop_p, seed) @ a_mat.T``, avoiding in-place writeback on wide ``K``."""
@@ -778,24 +806,44 @@ def fused_drop_mm_fwd(
         and 0.0 < drop_p < 1.0
         and x.stride(1) == 1
         and a_mat.stride(1) == 1
-        and r_dim == 64
+        and r_dim in (64, 128)
         and k_dim >= 4096
         and k_dim % 128 == 0
         and x.data_ptr() % 16 == 0
         and a_mat.data_ptr() % 16 == 0
         and x.stride(0) % 8 == 0
         and a_mat.stride(0) % 8 == 0
+        and (out is None or (out.stride(1) == 1 and out.dtype == x.dtype))
     ):
+        if r_dim == 128:
+            return _launch_tma_drop_mm_fwd(
+                x, a_mat, drop_p, seed, base_row, block_m=64, block_n=128, split_k=1, warp_spec=True, out=out
+            )
         if k_dim >= 8192 and (_force_triton or rows >= 2048):
             if rows >= 16384:
-                return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=False)
+                return _launch_tma_drop_mm_fwd(
+                    x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=False, out=out
+                )
             if rows >= 8192:
-                return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=64, split_k=1, warp_spec=True)
+                return _launch_tma_drop_mm_fwd(
+                    x, a_mat, drop_p, seed, base_row, block_m=64, split_k=1, warp_spec=True, out=out
+                )
             if rows >= 4096:
-                return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=64, split_k=2, warp_spec=True)
-            return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=True)
-        if k_dim >= 4096 and rows >= 16384:
-            return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=128, split_k=1, warp_spec=True)
+                return _launch_tma_drop_mm_fwd(
+                    x, a_mat, drop_p, seed, base_row, block_m=64, split_k=2, warp_spec=True, out=out
+                )
+            return _launch_tma_drop_mm_fwd(
+                x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=True, out=out
+            )
+        if k_dim >= 4096:
+            if rows >= 16384:
+                return _launch_tma_drop_mm_fwd(
+                    x, a_mat, drop_p, seed, base_row, block_m=128, split_k=1, warp_spec=True, out=out
+                )
+            if rows >= 2048:
+                return _launch_tma_drop_mm_fwd(
+                    x, a_mat, drop_p, seed, base_row, block_m=64, split_k=1, warp_spec=True, out=out
+                )
     if (
         x.is_cuda
         and not _is_blackwell(x.device)
@@ -833,18 +881,25 @@ def fused_drop_mm_fwd(
             num_warps=4,
             num_stages=3,
         )
+        if out is not None:
+            out.copy_(out_f32)
+            return out
         return out_f32.to(x.dtype)
     if drop_p > 0.0:
         x_d = (
             stateless_dropout_(x, drop_p, seed, base_row=base_row)
             if inplace_x
-            else stateless_dropout(x, drop_p, seed, base_row=base_row)
+            else stateless_dropout(x, drop_p, seed, base_row=base_row, out=drop_buf)
         )
     else:
         x_d = x
     if not x_d.is_cuda and x_d.dtype == torch.bfloat16:
-        return torch.mm(x_d.float(), a_mat.float().t()).to(x_d.dtype)
-    return torch.mm(x_d, a_mat.t())
+        res = torch.mm(x_d.float(), a_mat.float().t()).to(x_d.dtype)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+    return torch.mm(x_d, a_mat.t(), out=out) if out is not None else torch.mm(x_d, a_mat.t())
 
 
 @triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u32", "drop_scale", "drop_seed"])
@@ -1351,8 +1406,11 @@ def warm_lora_epilogue_kernels(
                     _launch_tma_drop_mm_fwd(sw_128, a_i64, 0.05, 1, 0, block_m=64, split_k=sk, warp_spec=ws)
             if q_cols >= 4096 and q_cols % 128 == 0:
                 _launch_tma_drop_mm_fwd(q_128, a_q64, 0.05, 1, 0, block_m=128, split_k=1, warp_spec=True)
-    else:
-        _glu_forward(gu[:1, :inter], gu[:1, inter:], GluCombine.silu())
+                _launch_tma_drop_mm_fwd(q_128, a_q64, 0.05, 1, 0, block_m=64, split_k=1, warp_spec=True)
+            if hidden_size >= 4096 and hidden_size % 128 == 0:
+                _launch_tma_drop_mm_fwd(y_h128, a_gu128, 0.05, 1, 0, block_m=64, block_n=128, split_k=1, warp_spec=True)
+    _glu_forward(gu[:2, :inter], gu[:2, inter:], GluCombine.silu())
+    _glu_forward(gu[:1, :inter], gu[:1, inter:], GluCombine.silu())
     stateless_dropout_(x, 0.05, 1)
     x_strided = torch.zeros((1, hidden_size + 2 * lora_rank), device=device, dtype=dtype)[:, :hidden_size]
     stateless_dropout(x_strided, 0.05, 1)
@@ -1361,3 +1419,145 @@ def warm_lora_epilogue_kernels(
         sw_1, packed_1 = fused_glu_fwd_and_quant_b128(gu[:1])
         fused_b128_swiglu_packed_bwd_with_out(packed_1, sw_1, write_swiglu_inplace=True)
         fused_b128_swiglu_packed_bwd_with_out(packed_1, sw_1, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
+    if lora_rank >= 16 and (lora_rank & (lora_rank - 1)) == 0 and dtype in (torch.bfloat16, torch.float16):
+        s_t = torch.zeros((16, lora_rank), device=device, dtype=dtype)
+        d_t = torch.zeros((16, lora_rank), device=device, dtype=dtype)
+        p_s = torch.tensor([s_t.data_ptr()], device=device, dtype=torch.int64)
+        p_d = torch.tensor([d_t.data_ptr()], device=device, dtype=torch.int64)
+        sc_t = torch.tensor([1.0], device=device, dtype=torch.float32)
+        launch_pack_w_aug_2d(p_s, p_d, sc_t, 16, lora_rank, lora_rank, dtype)
+        launch_pack_flat_slots(p_s, p_d, 16 * lora_rank, dtype)
+        launch_pack_transpose_2d(p_s, p_d, 16, lora_rank, dtype)
+
+
+@triton.jit
+def _pack_w_aug_2d_kernel(
+    src_ptrs,
+    dst_ptrs,
+    scales_ptr,
+    rows,
+    dst_stride_m,
+    R_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    IS_BF16: tl.constexpr,
+):
+    """Fused multi-slice ``dst[m, :R] = src[m, :R] * scale`` for strided ``W_aug`` border columns."""
+    slot = tl.program_id(0)
+    tile_m = tl.program_id(1)
+    off_m = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    off_r = tl.arange(0, R_DIM)
+    mask = off_m[:, None] < rows
+    elem_ty = tl.bfloat16 if IS_BF16 else tl.float16
+    src_base = tl.load(src_ptrs + slot).to(tl.pointer_type(elem_ty))
+    dst_base = tl.load(dst_ptrs + slot).to(tl.pointer_type(elem_ty))
+    sc = tl.load(scales_ptr + slot)
+    x = tl.load(src_base + off_m[:, None].to(tl.int64) * R_DIM + off_r[None, :], mask=mask, other=0.0)
+    y = (x.to(tl.float32) * sc).to(elem_ty)
+    tl.store(dst_base + off_m[:, None].to(tl.int64) * dst_stride_m + off_r[None, :], y, mask=mask)
+
+
+@triton.jit
+def _pack_flat_slots_kernel(
+    src_ptrs,
+    dst_ptrs,
+    numel_per_slot,
+    BLOCK: tl.constexpr,
+    IS_BF16: tl.constexpr,
+):
+    """Coalesced multi-slot flat copy for horizontal ``A`` slabs and stacked ``b_kv_pair``."""
+    slot = tl.program_id(0)
+    blk = tl.program_id(1)
+    offs = blk * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel_per_slot
+    elem_ty = tl.bfloat16 if IS_BF16 else tl.float16
+    src_base = tl.load(src_ptrs + slot).to(tl.pointer_type(elem_ty))
+    dst_base = tl.load(dst_ptrs + slot).to(tl.pointer_type(elem_ty))
+    v = tl.load(src_base + offs, mask=mask)
+    tl.store(dst_base + offs, v, mask=mask)
+
+
+@triton.jit
+def _pack_transpose_2d_kernel(
+    src_ptrs,
+    dst_ptrs,
+    rows,
+    cols: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    IS_BF16: tl.constexpr,
+):
+    """Multi-slot transpose ``dst[c, r] = src[r, c]`` for cached forward ``b_kv_t_pair [2, R, KV]``."""
+    slot = tl.program_id(0)
+    tile_m = tl.program_id(1)
+    off_m = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    off_c = tl.arange(0, cols)
+    mask = off_m[:, None] < rows
+    elem_ty = tl.bfloat16 if IS_BF16 else tl.float16
+    src_base = tl.load(src_ptrs + slot).to(tl.pointer_type(elem_ty))
+    dst_base = tl.load(dst_ptrs + slot).to(tl.pointer_type(elem_ty))
+    x = tl.load(src_base + off_m[:, None].to(tl.int64) * cols + off_c[None, :], mask=mask, other=0.0)
+    tl.store(dst_base + off_c[:, None].to(tl.int64) * rows + off_m[None, :], tl.trans(x), mask=tl.trans(mask))
+
+
+def launch_pack_w_aug_2d(
+    src_ptrs: torch.Tensor,
+    dst_ptrs: torch.Tensor,
+    scales: torch.Tensor,
+    rows: int,
+    r_dim: int,
+    dst_stride: int,
+    dtype: torch.dtype,
+) -> None:
+    """Copy and scale uniform-shape contiguous ``[rows, r_dim]`` LoRA-B slabs into strided ``W_aug`` borders."""
+    if src_ptrs.numel() == 0:
+        return
+    _pack_w_aug_2d_kernel[(int(src_ptrs.numel()), triton.cdiv(rows, 64))](
+        src_ptrs,
+        dst_ptrs,
+        scales,
+        rows,
+        dst_stride,
+        R_DIM=r_dim,
+        BLOCK_M=64,
+        IS_BF16=dtype == torch.bfloat16,
+        num_warps=4,
+    )
+
+
+def launch_pack_flat_slots(
+    src_ptrs: torch.Tensor,
+    dst_ptrs: torch.Tensor,
+    numel_per_slot: int,
+    dtype: torch.dtype,
+) -> None:
+    """Copy uniform-numel contiguous LoRA slots in a single Triton launch."""
+    if src_ptrs.numel() == 0:
+        return
+    _pack_flat_slots_kernel[(int(src_ptrs.numel()), triton.cdiv(numel_per_slot, 2048))](
+        src_ptrs,
+        dst_ptrs,
+        numel_per_slot,
+        BLOCK=2048,
+        IS_BF16=dtype == torch.bfloat16,
+        num_warps=8,
+    )
+
+
+def launch_pack_transpose_2d(
+    src_ptrs: torch.Tensor,
+    dst_ptrs: torch.Tensor,
+    rows: int,
+    cols: int,
+    dtype: torch.dtype,
+) -> None:
+    """Copy-transpose uniform-shape ``[rows, cols] -> [cols, rows]`` slots in one Triton launch."""
+    if src_ptrs.numel() == 0:
+        return
+    _pack_transpose_2d_kernel[(int(src_ptrs.numel()), triton.cdiv(rows, 64))](
+        src_ptrs,
+        dst_ptrs,
+        rows,
+        cols=cols,
+        BLOCK_M=64,
+        IS_BF16=dtype == torch.bfloat16,
+        num_warps=4,
+    )

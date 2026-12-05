@@ -263,6 +263,25 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._fused_head_transforms: dict[int, HeadTransform] = {}
         self._warm_fused_sft_head()
 
+    def get_train_dataloader(self):
+        loader = super().get_train_dataloader()
+        args = getattr(self, "args", None)
+        if (
+            fused_sft_head_enabled()
+            and torch.cuda.is_available()
+            and not getattr(args, "use_cpu", False)
+            and not getattr(args, "use_liger_kernel", False)
+            and not getattr(args, "torch_compile", False)
+            and not self.parallelism_config.is_cp_mode
+            and not self.parallelism_config.is_pp_mode
+            and not self.LOSS_READS_LOGITS
+            and getattr(loader, "device", None) is not None
+        ):
+            # Defer H2D to ``_prepare_inputs`` so token metrics, auto-microbatch slicing, active-label indexing,
+            # and all-ones mask verification run on CPU with zero GPU->CPU syncs.
+            loader.device = None
+        return loader
+
     def _stage_cpu_active_indices(self, dev: torch.device, active_cpu: torch.Tensor) -> torch.Tensor:
         """Transfer precomputed 1D active shifted indices to ``dev`` via one async pinned DMA on CUDA."""
         n = int(active_cpu.numel())
@@ -330,6 +349,15 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                     attended_int = int(attn_cpu.numel())
                 cpu_meta = (labels_cpu.shape, active_cpu, int(active_cpu.numel()), attended_int, all_ones_mask)
 
+        if cpu_meta is not None:
+            target_dev = getattr(getattr(self, "args", None), "device", None)
+            if isinstance(target_dev, torch.device) and target_dev.type == "cuda":
+                inputs = {
+                    k: v.to(device=target_dev, non_blocking=True)
+                    if isinstance(v, torch.Tensor) and v.device.type == "cpu" and v.is_pinned()
+                    else v
+                    for k, v in inputs.items()
+                }
         prepared = super()._prepare_inputs(inputs)
         if cpu_meta is not None and isinstance(prepared, Mapping):
             labels_shape, active_cpu, valid_int, attended_int, all_ones_mask = cpu_meta
@@ -556,6 +584,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 if (self.model_accepts_loss_kwargs or getattr(self, "_auto_microbatch_active", False))
                 else None
             )
+            if isinstance(effective_num_items, torch.Tensor) and effective_num_items.device.type == "cpu":
+                effective_num_items = float(effective_num_items)
             fused_fn = functools.partial(
                 self._fused_sft_head_forward,
                 projected=projected,

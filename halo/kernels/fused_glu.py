@@ -131,10 +131,15 @@ def _glu_fwd_kernel(
     UP_PLUS_ONE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    COL_MAJOR: tl.constexpr = False,
 ):
     # int64, as rows * stride can exceed 2**31.
-    row0 = tl.program_id(0).to(tl.int64) * ROWS
-    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    if COL_MAJOR:
+        cols = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+        row0 = tl.program_id(1).to(tl.int64) * ROWS
+    else:
+        row0 = tl.program_id(0).to(tl.int64) * ROWS
+        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
     col_mask = cols < width
     for r in tl.static_range(ROWS):
         row = row0 + r
@@ -227,6 +232,23 @@ def _glu_forward(
     n_rows, width = gate.shape
     if out is None:
         out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
+    if width >= 4096 and n_rows >= 2:
+        grid = (triton.cdiv(width, 2048), triton.cdiv(n_rows, 2))
+        _glu_fwd_kernel[grid](
+            gate,
+            up,
+            out,
+            n_rows,
+            width,
+            gate.stride(0),
+            up.stride(0),
+            **_kernel_args(combine),
+            BLOCK_M=2048,
+            ROWS=2,
+            COL_MAJOR=True,
+            num_warps=8,
+        )
+        return out
     grid, tile = _glu_launch(n_rows, width)
     _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
     return out

@@ -175,8 +175,13 @@ class NonFiniteStepGuardMixin:
         step."""
         reshard_fsdp2_modules(self.model)
         named = [(name, to_local(param.detach())) for name, param in self.model.named_parameters()]
-        finite = torch.stack([torch.isfinite(shard).all() for _, shard in named]).tolist() if named else []
-        bad = [name for (name, _), ok in zip(named, finite, strict=True) if not ok]
+        bad: list[str] = []
+        by_device: dict[torch.device, list[tuple[str, torch.Tensor]]] = {}
+        for name, shard in named:
+            by_device.setdefault(shard.device, []).append((name, shard))
+        for group in by_device.values():
+            finite = torch.stack([torch.isfinite(shard).all() for _, shard in group]).tolist()
+            bad.extend(name for (name, _), ok in zip(group, finite, strict=True) if not ok)
         reason = None
         if bad:
             shown = ", ".join(bad[:KEY_PREVIEW_COUNT])
