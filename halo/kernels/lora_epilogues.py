@@ -9,12 +9,15 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from halo.kernels.fused_glu import GluCombine, _glu_forward
 from halo.kernels.masked_lora import cpu_philox_mask, drop_threshold_u32, fmix32
 
 _ELEM_BLOCK = 2048
 _DROP_BLOCK = 4096
+_B128_GROUP = 128
+_B128_GROUPS_PER_CTA = 8
 _blackwell_device_cache: dict[int, bool] = {}
 _device_sm_count_cache: dict[int, int] = {}
 
@@ -1057,6 +1060,218 @@ def fused_add_dropout_mm_(
 
 
 
+def b128_int8_packed_tile_bytes(rows: int, inter: int) -> int:
+    """Exact byte length of a flat ``uint8`` Block-128 symmetric INT8 packed ``[gate | up]`` tile (33/64 of BF16)."""
+    if inter <= 0 or inter % _B128_GROUP != 0:
+        raise ValueError(f"inter ({inter}) must be a positive multiple of {_B128_GROUP}")
+    n_groups = inter // _B128_GROUP
+    return rows * (2 * inter + 2 * n_groups * 4)
+
+
+@triton.jit
+def _glu_fwd_and_quant_b128_kernel(
+    gate_up_ptr,
+    sw_out_ptr,
+    q_out_ptr,
+    s_out_ptr,
+    stride_gu,
+    stride_sw,
+    stride_q,
+    stride_s,
+    inter_dim,
+    n_groups,
+    GROUPS_PER_CTA: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    gblk = tl.program_id(1).to(tl.int64)
+    grp_offs = gblk * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
+    g_mask = grp_offs < n_groups
+    c_in = tl.arange(0, 128)
+    cols = grp_offs[:, None] * 128 + c_in[None, :]
+    mask = g_mask[:, None] & (cols < inter_dim)
+
+    g = tl.load(gate_up_ptr + row * stride_gu + cols, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(gate_up_ptr + row * stride_gu + inter_dim + cols, mask=mask, other=0.0).to(tl.float32)
+
+    sw = (g * tl.sigmoid(g) * u).to(sw_out_ptr.dtype.element_ty)
+    tl.store(sw_out_ptr + row * stride_sw + cols, sw, mask=mask)
+
+    sg = tl.maximum(tl.max(tl.abs(g), axis=1) * (1.0 / 127.0), 1e-12)
+    su = tl.maximum(tl.max(tl.abs(u), axis=1) * (1.0 / 127.0), 1e-12)
+    qg = libdevice.rint(tl.clamp(g * (1.0 / sg[:, None]), -127.0, 127.0)).to(tl.int8)
+    qu = libdevice.rint(tl.clamp(u * (1.0 / su[:, None]), -127.0, 127.0)).to(tl.int8)
+
+    tl.store(q_out_ptr + row * stride_q + cols, qg, mask=mask)
+    tl.store(q_out_ptr + row * stride_q + inter_dim + cols, qu, mask=mask)
+    tl.store(s_out_ptr + row * stride_s + grp_offs, sg, mask=g_mask)
+    tl.store(s_out_ptr + row * stride_s + n_groups + grp_offs, su, mask=g_mask)
+
+
+@triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
+def _b128_swiglu_bwd_with_out_kernel(
+    q_ptr,
+    s_ptr,
+    dy_ptr,
+    dgate_up_ptr,
+    stride_q,
+    stride_s,
+    stride_dy,
+    stride_dgu,
+    inter_dim,
+    n_groups,
+    base_row,
+    thresh_u32,
+    drop_scale,
+    drop_seed,
+    WRITE_SWIGLU_INPLACE: tl.constexpr,
+    HAS_DROPOUT: tl.constexpr,
+    GROUPS_PER_CTA: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    gblk = tl.program_id(1).to(tl.int64)
+    grp_offs = gblk * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
+    g_mask = grp_offs < n_groups
+    c_in = tl.arange(0, 128)
+    cols = grp_offs[:, None] * 128 + c_in[None, :]
+    mask = g_mask[:, None] & (cols < inter_dim)
+
+    sg = tl.load(s_ptr + row * stride_s + grp_offs, mask=g_mask, other=0.0)
+    su = tl.load(s_ptr + row * stride_s + n_groups + grp_offs, mask=g_mask, other=0.0)
+    g = tl.load(q_ptr + row * stride_q + cols, mask=mask, other=0).to(tl.float32) * sg[:, None]
+    u = tl.load(q_ptr + row * stride_q + inter_dim + cols, mask=mask, other=0).to(tl.float32) * su[:, None]
+    dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
+
+    sig = tl.sigmoid(g)
+    silu_g = g * sig
+    du = dy * silu_g
+    dg = dy * u * sig * (1.0 + g * (1.0 - sig))
+    tl.store(dgate_up_ptr + row * stride_dgu + cols, dg.to(dgate_up_ptr.dtype.element_ty), mask=mask)
+    tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du.to(dgate_up_ptr.dtype.element_ty), mask=mask)
+
+    if WRITE_SWIGLU_INPLACE:
+        sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
+        if HAS_DROPOUT:
+            lin = ((base_row + row) * inter_dim + cols).to(tl.uint32)
+            keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+            sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
+        tl.store(dy_ptr + row * stride_dy + cols, sw, mask=mask)
+
+
+def fused_glu_fwd_and_quant_b128(
+    gate_up: torch.Tensor,
+    *,
+    sw_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact SwiGLU forward ``[T, I]`` and Block-128 symmetric INT8 packed ``uint8`` tile in one HBM pass."""
+    rows, two_i = gate_up.shape
+    inter = two_i // 2
+    if inter <= 0 or inter % _B128_GROUP != 0:
+        raise ValueError(f"inter ({inter}) must be a positive multiple of {_B128_GROUP}")
+    n_groups = inter // _B128_GROUP
+    q_bytes = rows * (2 * inter)
+    s_bytes = rows * (2 * n_groups) * 4
+    sw = torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype) if sw_out is None else sw_out
+    packed = torch.empty((q_bytes + s_bytes,), device=gate_up.device, dtype=torch.uint8)
+    q_view = packed[:q_bytes].view(torch.int8).view(rows, 2 * inter)
+    s_view = packed[q_bytes:].view(torch.float32).view(rows, 2 * n_groups)
+    if gate_up.is_cuda:
+        grid = (rows, triton.cdiv(n_groups, _B128_GROUPS_PER_CTA))
+        _glu_fwd_and_quant_b128_kernel[grid](
+            gate_up,
+            sw,
+            q_view,
+            s_view,
+            gate_up.stride(0),
+            sw.stride(0),
+            q_view.stride(0),
+            s_view.stride(0),
+            inter,
+            n_groups,
+            GROUPS_PER_CTA=_B128_GROUPS_PER_CTA,
+            num_warps=4,
+        )
+        return sw, packed
+    g = gate_up[:, :inter].float()
+    u = gate_up[:, inter:].float()
+    sw.copy_((g * torch.sigmoid(g) * u).to(gate_up.dtype))
+    g_grp = g.view(rows, n_groups, _B128_GROUP)
+    u_grp = u.view(rows, n_groups, _B128_GROUP)
+    sg = torch.clamp(g_grp.abs().amax(dim=-1) * (1.0 / 127.0), min=1e-12)
+    su = torch.clamp(u_grp.abs().amax(dim=-1) * (1.0 / 127.0), min=1e-12)
+    qg = torch.round(torch.clamp(g_grp / sg.unsqueeze(-1), -127.0, 127.0)).to(torch.int8)
+    qu = torch.round(torch.clamp(u_grp / su.unsqueeze(-1), -127.0, 127.0)).to(torch.int8)
+    q_view[:, :inter].copy_(qg.view(rows, inter))
+    q_view[:, inter:].copy_(qu.view(rows, inter))
+    s_view[:, :n_groups].copy_(sg)
+    s_view[:, n_groups:].copy_(su)
+    return sw, packed
+
+
+def fused_b128_swiglu_packed_bwd_with_out(
+    packed: torch.Tensor,
+    d_swiglu: torch.Tensor,
+    *,
+    write_swiglu_inplace: bool = True,
+    drop_p: float = 0.0,
+    drop_seed: int = 0,
+    base_row: int = 0,
+) -> torch.Tensor:
+    """Compute ``d_gate_up [T, 2*I]`` directly from a read-only Block-128 INT8 packed ``uint8`` tile and optionally
+    overwrite ``d_swiglu`` in place with recomputed ``silu(gate) * up`` (optionally ``fmix32``-dropped)."""
+    rows, inter = d_swiglu.shape
+    expected = b128_int8_packed_tile_bytes(rows, inter)
+    if packed.dtype != torch.uint8 or packed.numel() != expected:
+        raise ValueError(
+            f"Expected uint8 packed tile of {expected} bytes, got {packed.dtype} with {packed.numel()} bytes"
+        )
+    n_groups = inter // _B128_GROUP
+    q_bytes = rows * (2 * inter)
+    q_view = packed[:q_bytes].view(torch.int8).view(rows, 2 * inter)
+    s_view = packed[q_bytes:].view(torch.float32).view(rows, 2 * n_groups)
+    d_gate_up = torch.empty((rows, 2 * inter), device=d_swiglu.device, dtype=d_swiglu.dtype)
+    has_drop = write_swiglu_inplace and drop_p > 0.0
+    if d_swiglu.is_cuda:
+        grid = (rows, triton.cdiv(n_groups, _B128_GROUPS_PER_CTA))
+        _b128_swiglu_bwd_with_out_kernel[grid](
+            q_view,
+            s_view,
+            d_swiglu,
+            d_gate_up,
+            q_view.stride(0),
+            s_view.stride(0),
+            d_swiglu.stride(0),
+            d_gate_up.stride(0),
+            inter,
+            n_groups,
+            int(base_row),
+            drop_threshold_u32(drop_p),
+            float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+            int(drop_seed) & 0x7FFFFFFF,
+            WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
+            HAS_DROPOUT=has_drop,
+            GROUPS_PER_CTA=_B128_GROUPS_PER_CTA,
+            num_warps=4,
+        )
+        return d_gate_up
+    g = (q_view[:, :inter].view(rows, n_groups, _B128_GROUP).float() * s_view[:, :n_groups].unsqueeze(-1)).view(
+        rows, inter
+    )
+    u = (q_view[:, inter:].view(rows, n_groups, _B128_GROUP).float() * s_view[:, n_groups:].unsqueeze(-1)).view(
+        rows, inter
+    )
+    dy = d_swiglu.float()
+    sig = torch.sigmoid(g)
+    silu_g = g * sig
+    sw = (silu_g * u).to(d_swiglu.dtype) if write_swiglu_inplace else None
+    d_gate_up[:, :inter] = (dy * u * sig * (1.0 + g * (1.0 - sig))).to(d_swiglu.dtype)
+    d_gate_up[:, inter:] = (dy * silu_g).to(d_swiglu.dtype)
+    if sw is not None:
+        d_swiglu.copy_(sw)
+        if has_drop:
+            stateless_dropout_(d_swiglu, drop_p, drop_seed, base_row=base_row)
+    return d_gate_up
+
+
 def warm_lora_epilogue_kernels(
     device: torch.device,
     dtype: torch.dtype,
@@ -1142,3 +1357,7 @@ def warm_lora_epilogue_kernels(
     x_strided = torch.zeros((1, hidden_size + 2 * lora_rank), device=device, dtype=dtype)[:, :hidden_size]
     stateless_dropout(x_strided, 0.05, 1)
     stateless_dropout_add_(x, y, 0.05, 1)
+    if inter >= _B128_GROUP and inter % _B128_GROUP == 0:
+        sw_1, packed_1 = fused_glu_fwd_and_quant_b128(gu[:1])
+        fused_b128_swiglu_packed_bwd_with_out(packed_1, sw_1, write_swiglu_inplace=True)
+        fused_b128_swiglu_packed_bwd_with_out(packed_1, sw_1, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
