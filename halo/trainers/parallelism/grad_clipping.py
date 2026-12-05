@@ -164,6 +164,7 @@ class GradientClippingMixin:
                 self._single_gpu_trainable_cache = (model, params, frozen)
                 self._single_gpu_defer_opt_cache = None
                 self._install_fast_trainable_zero_grad()
+                self._install_fast_module_train()
                 return params
             return trainable_clip_params(parameters)
 
@@ -185,6 +186,7 @@ class GradientClippingMixin:
 
         accelerator.clip_grad_norm_ = single_gpu_clip_grad_norm_
         self._install_fast_trainable_zero_grad()
+        self._install_fast_module_train()
 
     def _install_fast_trainable_zero_grad(self) -> None:
         """Avoid walking thousands of frozen submodules in ``model.zero_grad()`` during single-GPU LoRA training."""
@@ -230,6 +232,73 @@ class GradientClippingMixin:
 
         model.zero_grad = fast_zero_grad  # type: ignore[method-assign]
         model._halo_fast_zero_grad_installed = True
+
+    def _install_fast_module_train(self) -> None:
+        """Avoid recursive generator and ``__setattr__`` overhead in ``model.train()`` over large module trees.
+
+        Performs a live non-recursive walk of ``_modules`` so child-only ``eval()`` transitions and live module-tree
+        edits always propagate immediately, falling back to ``nn.Module.train`` if any submodule overrides ``train``."""
+        model = getattr(self, "model", None)
+        base_train = nn.Module.train
+        base_setattr = nn.Module.__setattr__
+        if not isinstance(model, nn.Module) or type(model).train is not base_train:
+            return
+        if "train" in model.__dict__ or getattr(model, "_halo_fast_train_installed", False):
+            return
+        orig_train = model.train
+        fast_types: set[type] = {nn.Module}
+        setattr_types: set[type] = set()
+
+        def fast_train(mode: bool = True):
+            if not isinstance(mode, bool):
+                raise ValueError("training mode is expected to be boolean")
+            root_d = model.__dict__
+            if type(model).__setattr__ is base_setattr and "training" in root_d:
+                if root_d["training"] is not mode:
+                    root_d["training"] = mode
+            else:
+                model.training = mode
+            stack = list(model._modules.values())
+            pop = stack.pop
+            extend = stack.extend
+            ft = fast_types
+            st = setattr_types
+            while stack:
+                m = pop()
+                if m is None:
+                    continue
+                cls = type(m)
+                d = m.__dict__
+                if "train" in d:
+                    return orig_train(mode)
+                if cls in ft:
+                    if "training" in d:
+                        if d["training"] is not mode:
+                            d["training"] = mode
+                    else:
+                        m.training = mode
+                elif cls in st:
+                    m.training = mode
+                elif cls.train is base_train:
+                    if cls.__setattr__ is base_setattr:
+                        ft.add(cls)
+                        if "training" in d:
+                            if d["training"] is not mode:
+                                d["training"] = mode
+                        else:
+                            m.training = mode
+                    else:
+                        st.add(cls)
+                        m.training = mode
+                else:
+                    return orig_train(mode)
+                mods = d.get("_modules")
+                if mods:
+                    extend(mods.values())
+            return model
+
+        model.train = fast_train  # type: ignore[method-assign]
+        model._halo_fast_train_installed = True
 
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the

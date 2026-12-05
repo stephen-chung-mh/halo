@@ -165,5 +165,54 @@ def test_local_deferred_clip_matches_clip_then_step_for_adamw_bf16():
     assert len(fallback_calls) == 1
 
 
+def test_fast_module_train_preserves_pytorch_semantics():
+    """Fast non-recursive model.train() preserves child evals, live edits, custom train(), and shared children."""
+    class _Net(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.block = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Dropout(0.1))
+
+    net = _Net()
+
+    class _Trainer(GradientClippingMixin):
+        def __init__(self, model):
+            self.model = model
+            self._install_fast_module_train()
+
+    _Trainer(net)
+    assert getattr(net, "_halo_fast_train_installed", False)
+
+    # Child-only eval() and direct attribute flip are restored on net.train(True).
+    net.block[1].eval()
+    assert not net.block[1].training
+    assert net.train(True) is net
+    assert net.block[1].training
+
+    # Whole-model eval() propagates to all descendants, and live module additions are picked up.
+    net.eval()
+    assert not net.training and not net.block[0].training and not net.block[1].training
+    added = torch.nn.Dropout(0.2).eval()
+    net.extra = added
+    net.train(True)
+    assert net.training and net.block[0].training and net.block[1].training and added.training
+
+    # Custom train() override on a shared child delegates cleanly with single sibling invocation.
+    custom_calls: list[bool] = []
+
+    class _Custom(torch.nn.Module):
+        def train(self, mode: bool = True):
+            custom_calls.append(mode)
+            return super().train(mode)
+
+    shared = _Custom().eval()
+    net.c1 = shared
+    net.c2 = shared
+    net.train(True)
+    assert custom_calls == [True] and shared.training
+
+    with pytest.raises(ValueError, match="boolean"):
+        net.train(1)  # type: ignore[arg-type]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
