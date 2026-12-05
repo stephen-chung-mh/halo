@@ -819,23 +819,24 @@ def fused_drop_mm_fwd(
             return _launch_tma_drop_mm_fwd(
                 x, a_mat, drop_p, seed, base_row, block_m=64, block_n=128, split_k=1, warp_spec=True, out=out
             )
-        if k_dim >= 8192 and (_force_triton or rows >= 2048):
-            if rows >= 16384:
+        if k_dim >= 8192:
+            if _force_triton or rows >= 4096:
+                if rows >= 16384:
+                    return _launch_tma_drop_mm_fwd(
+                        x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=False, out=out
+                    )
+                if rows >= 8192:
+                    return _launch_tma_drop_mm_fwd(
+                        x, a_mat, drop_p, seed, base_row, block_m=64, split_k=1, warp_spec=True, out=out
+                    )
+                if rows >= 4096:
+                    return _launch_tma_drop_mm_fwd(
+                        x, a_mat, drop_p, seed, base_row, block_m=64, split_k=2, warp_spec=True, out=out
+                    )
                 return _launch_tma_drop_mm_fwd(
-                    x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=False, out=out
+                    x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=True, out=out
                 )
-            if rows >= 8192:
-                return _launch_tma_drop_mm_fwd(
-                    x, a_mat, drop_p, seed, base_row, block_m=64, split_k=1, warp_spec=True, out=out
-                )
-            if rows >= 4096:
-                return _launch_tma_drop_mm_fwd(
-                    x, a_mat, drop_p, seed, base_row, block_m=64, split_k=2, warp_spec=True, out=out
-                )
-            return _launch_tma_drop_mm_fwd(
-                x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=True, out=out
-            )
-        if k_dim >= 4096:
+        elif k_dim >= 4096:
             if rows >= 16384:
                 return _launch_tma_drop_mm_fwd(
                     x, a_mat, drop_p, seed, base_row, block_m=128, split_k=1, warp_spec=True, out=out
