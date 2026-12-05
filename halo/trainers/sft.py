@@ -349,6 +349,15 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                     attended_int = int(attn_cpu.numel())
                 cpu_meta = (labels_cpu.shape, active_cpu, int(active_cpu.numel()), attended_int, all_ones_mask)
 
+        if cpu_meta is not None:
+            target_dev = getattr(getattr(self, "args", None), "device", None)
+            if isinstance(target_dev, torch.device) and target_dev.type == "cuda":
+                inputs = {
+                    k: v.to(device=target_dev, non_blocking=True)
+                    if isinstance(v, torch.Tensor) and v.device.type == "cpu" and v.is_pinned()
+                    else v
+                    for k, v in inputs.items()
+                }
         prepared = super()._prepare_inputs(inputs)
         if cpu_meta is not None and isinstance(prepared, Mapping):
             labels_shape, active_cpu, valid_int, attended_int, all_ones_mask = cpu_meta
@@ -576,7 +585,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 else None
             )
             if isinstance(effective_num_items, torch.Tensor) and effective_num_items.device.type == "cpu":
-                effective_num_items = float(effective_num_items.item())
+                effective_num_items = float(effective_num_items)
             fused_fn = functools.partial(
                 self._fused_sft_head_forward,
                 projected=projected,

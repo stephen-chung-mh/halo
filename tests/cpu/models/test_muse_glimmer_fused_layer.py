@@ -12,16 +12,18 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from trl import SFTConfig
 
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels.muse_glimmer import (
-    centered_rmsnorm_bwd_dx,
-    centered_rmsnorm_fwd,
-    expand_swiglu_derivative_,
+from halo.kernels.lora_epilogues import (
     fused_add_dropout_mm_,
     fused_drop_mm_fwd,
     fused_lora_b_add_,
     fused_qkv_lora_b_add_,
     stateless_dropout,
     stateless_dropout_add_,
+)
+from halo.kernels.muse_glimmer import (
+    centered_rmsnorm_bwd_dx,
+    centered_rmsnorm_fwd,
+    expand_swiglu_derivative_,
 )
 from halo.models.families import muse_glimmer
 from halo.models.families.muse_glimmer import (
@@ -35,6 +37,7 @@ from halo.models.families.muse_glimmer import (
     resolve_layer_tiers,
     resolve_x_mid_retention,
     run_fused_decoder_layer,
+    used_tier_bytes,
 )
 from halo.models.segment_markers import single_row_varlen_kwargs
 from halo.trainers.sft import DistributedSFTTrainer
@@ -781,7 +784,11 @@ def test_centered_rmsnorm_bwd_fused_dy_add_and_disjoint_swiglu_expand():
     torch.manual_seed(91)
     x = torch.randn(17, 64, dtype=torch.bfloat16)
     w = torch.randn(64, dtype=torch.bfloat16) * 0.1
-    _, rstd = centered_rmsnorm_fwd(x, w, 1e-6)
+    y_ref, rstd = centered_rmsnorm_fwd(x, w, 1e-6)
+    y_drop_out = torch.empty_like(x)
+    y_dual, rstd_dual = centered_rmsnorm_fwd(x, w, 1e-6, drop_out=y_drop_out, drop_p=0.05, drop_seed=321)
+    assert torch.equal(y_dual, y_ref) and torch.equal(rstd_dual, rstd)
+    assert torch.equal(y_drop_out, stateless_dropout(y_ref, 0.05, 321))
     dy = torch.randn_like(x)
     dy_add = torch.randn_like(x) * 0.2
     res_add = torch.randn_like(x)
@@ -804,6 +811,62 @@ def test_centered_rmsnorm_bwd_fused_dy_add_and_disjoint_swiglu_expand():
         ref_du = (dy_in.float() * g * sig).to(torch.bfloat16)
         torch.testing.assert_close(packed[:, :16], ref_dg, atol=0, rtol=0)
         torch.testing.assert_close(packed[:, 16:], ref_du, atol=0, rtol=0)
+
+
+def test_stateless_dropout_strided_out_preserves_padding_sentinel():
+    torch.manual_seed(5)
+    x = torch.randn(4, 16)
+    buf = torch.full((4, 17), 999.0)
+    out = stateless_dropout(x, 0.1, 7, base_row=3, out=buf[:, :16])
+    ref = stateless_dropout(x, 0.1, 7, base_row=3)
+    torch.testing.assert_close(out, ref, atol=0.0, rtol=0.0)
+    assert torch.all(buf[:, 16] == 999.0)
+
+
+def test_three_level_pareto_x_mid_and_b_gu_scaled_view():
+    layer_types = ["full_attention" if i % 4 == 3 else "sliding_attention" for i in range(52)]
+    kwargs = {
+        "tokens": 16384,
+        "hidden_size": 6656,
+        "q_dim": 4096,
+        "kv_dim": 256,
+        "inter_dim": 19968,
+        "n_q_heads": 32,
+        "element_size": 2,
+        "lora_rank": 64,
+    }
+    avail = int(114.9 * 1024**3)
+    tiers_exact = resolve_layer_tiers(52, layer_types, available_bytes=avail, **kwargs)
+    assert any(t != TIER_FULL_SAVE for t in tiers_exact)
+
+    inv_all = frozenset(range(51))
+    tiers_inv = resolve_layer_tiers(
+        52, layer_types, available_bytes=avail, invertible_post_mlp=inv_all, swa_fa_recompute=False, **kwargs
+    )
+    assert all(t == TIER_FULL_SAVE for t in tiers_inv)
+    used_inv = used_tier_bytes(tiers_inv, layer_types, invertible_post_mlp=inv_all, swa_fa_recompute=False, **kwargs)
+    assert used_inv < avail
+
+    x_mid_flags = resolve_x_mid_retention(
+        tiers_inv,
+        available_bytes=avail,
+        layer_types=layer_types,
+        invertible_post_mlp=inv_all,
+        swa_fa_recompute=False,
+        **kwargs,
+    )
+    assert sum(x_mid_flags) >= 40
+
+    inter, hidden, r = 12, 8, 4
+    w_aug = torch.zeros(2 * inter, hidden + 2 * r)
+    b_g = torch.randn(inter, r)
+    b_u = torch.randn(inter, r)
+    s_g, s_u = 2.0, 1.5
+    w_aug[:inter, hidden : hidden + r].copy_(b_g * s_g)
+    w_aug[inter:, hidden + r :].copy_(b_u * s_u)
+    rs = w_aug.stride(0)
+    view = w_aug.as_strided((2, inter, r), (inter * rs + r, rs, 1), storage_offset=w_aug.storage_offset() + hidden)
+    torch.testing.assert_close(view, torch.stack((b_g * s_g, b_u * s_u), dim=0), atol=0.0, rtol=0.0)
 
 
 if __name__ == "__main__":

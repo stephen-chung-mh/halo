@@ -149,7 +149,7 @@ def test_local_deferred_clip_matches_clip_then_step_for_adamw_bf16():
             self.accelerator = SimpleNamespace(
                 clip_grad_norm_=lambda ps, mn, nt=2: fallback_calls.append((len(list(ps)), mn, nt)) or torch.tensor(0.0)
             )
-            self._install_local_deferred_clip()
+            self._install_single_gpu_clip()
 
     trainer = _LocalTrainer()
     norm = trainer.accelerator.clip_grad_norm_(params, MAX_NORM)
@@ -163,6 +163,87 @@ def test_local_deferred_clip_matches_clip_then_step_for_adamw_bf16():
     # Non-L2 norm delegates cleanly to the underlying clip callable.
     trainer.accelerator.clip_grad_norm_(params, MAX_NORM, norm_type=float("inf"))
     assert len(fallback_calls) == 1
+
+
+def test_fast_module_train_preserves_pytorch_semantics():
+    """Fast non-recursive model.train() preserves child evals, live edits, custom train(), and shared children."""
+    class _Net(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.block = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Dropout(0.1))
+
+    net = _Net()
+
+    class _Trainer(GradientClippingMixin):
+        def __init__(self, model):
+            self.model = model
+            self._install_fast_module_train()
+
+    _Trainer(net)
+    assert getattr(net, "_halo_fast_train_installed", False)
+
+    # Child-only eval() and direct attribute flip are restored on net.train(True).
+    net.block[1].eval()
+    assert not net.block[1].training
+    assert net.train(True) is net
+    assert net.block[1].training
+
+    # Whole-model eval() propagates to all descendants, and live module additions are picked up.
+    net.eval()
+    assert not net.training and not net.block[0].training and not net.block[1].training
+    added = torch.nn.Dropout(0.2).eval()
+    net.extra = added
+    net.train(True)
+    assert net.training and net.block[0].training and net.block[1].training and added.training
+
+    # Custom train() override on a shared child delegates cleanly with single sibling invocation.
+    custom_calls: list[bool] = []
+
+    class _Custom(torch.nn.Module):
+        def train(self, mode: bool = True):
+            custom_calls.append(mode)
+            return super().train(mode)
+
+    shared = _Custom().eval()
+    custom_calls.clear()
+    net.c1 = shared
+    net.c2 = shared
+    net.train(True)
+    assert custom_calls == [True] and shared.training
+
+    with pytest.raises(ValueError, match="boolean"):
+        net.train(1)  # type: ignore[arg-type]
+
+    # Outer wrapper with custom train() still runs its hook while inner ModuleList container gets fast_train.
+    outer_calls: list[bool] = []
+
+    class _Outer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2) for _ in range(10)])
+
+        def train(self, mode: bool = True):
+            outer_calls.append(mode)
+            return super().train(mode)
+
+    outer = _Outer()
+    _Trainer(outer)
+    assert getattr(outer.layers, "_halo_fast_train_installed", False)
+    assert not getattr(outer, "_halo_fast_train_installed", False)
+    outer.layers[9].eval()
+    outer.train(True)
+    assert outer_calls == [True] and outer.layers[9].training
+
+    # Late class-level monkey-patch to train() on a child class is respected immediately.
+    class _Late(torch.nn.Module):
+        pass
+
+    late_calls: list[bool] = []
+    late_mod = _Late().eval()
+    outer.layers.append(late_mod)
+    _Late.train = lambda self, mode=True: (late_calls.append(mode), torch.nn.Module.train(self, mode))[1]
+    outer.train(True)
+    assert late_calls == [True] and late_mod.training
 
 
 if __name__ == "__main__":

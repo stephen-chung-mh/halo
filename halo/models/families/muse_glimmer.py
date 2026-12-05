@@ -22,6 +22,19 @@ from halo.env import env_flag, env_str
 from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.fused_glu import GluCombine, _glu_forward
 from halo.kernels.fused_linear_ce import _chunk_rows
+from halo.kernels.lora_epilogues import (
+    _is_blackwell,
+    fused_add_dropout_mm_,
+    fused_drop_mm_fwd,
+    fused_lora_b_add_,
+    fused_lora_b_swiglu_fwd,
+    fused_qkv_lora_b_add_,
+    launch_pack_flat_slots,
+    launch_pack_transpose_2d,
+    launch_pack_w_aug_2d,
+    stateless_dropout,
+    stateless_dropout_,
+)
 from halo.kernels.masked_lora import (
     fused_masked_lora_a_fwd,
     fused_masked_lora_dx_add_,
@@ -33,26 +46,16 @@ from halo.kernels.muse_glimmer import (
     centered_rmsnorm_fwd,
     centered_rmsnorm_recompute,
     expand_swiglu_derivative_,
-    fused_add_dropout_mm_,
     fused_attn_sigmoid_gate_bwd,
     fused_attn_sigmoid_gate_fwd,
-    fused_drop_mm_fwd,
-    fused_lora_b_add_,
-    fused_lora_b_swiglu_fwd,
     fused_post_norm_res_fwd,
     fused_post_norm_res_pre_norm_fwd,
     fused_post_norm_res_pre_norm_recompute,
-    fused_qkv_lora_b_add_,
     fused_qkv_qk_norm_scale_rope_bwd,
     fused_qkv_qk_norm_scale_rope_fwd,
     fused_sandwich_bwd,
     fused_swiglu_packed_bwd_with_out,
-    launch_pack_flat_slots,
-    launch_pack_transpose_2d,
-    launch_pack_w_aug_2d,
     replay_dropped_swiglu_,
-    stateless_dropout,
-    stateless_dropout_,
     warm_muse_glimmer_kernels,
 )
 from halo.kernels.uncentered_rmsnorm import frozen_uncentered_rmsnorm
@@ -123,7 +126,9 @@ class _ForwardTransientArena:
         o_aug_cols: int = 0,
     ) -> None:
         o_elems = tokens * (q_cols + o_aug_cols)
-        n_attn = max(tokens * (hidden + qkvg_cols), o_elems)
+        qkvg_end = tokens * (hidden + qkvg_cols)
+        gated_after_qkvg = (q_cols + o_aug_cols) > hidden
+        n_attn = (qkvg_end + o_elems) if gated_after_qkvg else max(qkvg_end, o_elems)
         h2_elems = tokens * (hidden + gu_aug_cols)
         need_disjoint_ydown = gu_aug_cols > 0 and tokens > sw_rows
         n_mlp = tokens * hidden + h2_elems + sw_rows * inter + (tokens * hidden if need_disjoint_ydown else 0)
@@ -131,9 +136,15 @@ class _ForwardTransientArena:
         self.slab = torch.empty((total_elems,), device=device, dtype=dtype)
         self.nbytes = int(self.slab.numel() * self.slab.element_size())
         self.h1 = self.slab[: tokens * hidden].view(tokens, hidden)
-        self.qkvg = self.slab[tokens * hidden : tokens * (hidden + qkvg_cols)].view(tokens, qkvg_cols)
+        self.qkvg = self.slab[tokens * hidden : qkvg_end].view(tokens, qkvg_cols)
+        self.h1_drop = (
+            self.slab[qkvg_end : qkvg_end + tokens * hidden].view(tokens, hidden)
+            if qkvg_end + tokens * hidden <= total_elems
+            else None
+        )
         self.o_aug_cols = o_aug_cols
-        self.gated_aug = self.slab[:o_elems].view(tokens, q_cols + o_aug_cols)
+        gated_start = qkvg_end if gated_after_qkvg else 0
+        self.gated_aug = self.slab[gated_start : gated_start + o_elems].view(tokens, q_cols + o_aug_cols)
         self.gated_attn = self.gated_aug[:, :q_cols] if o_aug_cols > 0 else self.gated_aug
         self.x_mid = self.slab[: tokens * hidden].view(tokens, hidden)
         self.gu_aug_cols = gu_aug_cols
@@ -492,6 +503,7 @@ class _LoraComputeCache:
     o_scale: float = 1.0
     aug_scale_dsts: tuple[torch.Tensor, ...] = ()
     aug_scale_vals: tuple[float, ...] = ()
+    b_gu_scaled_view: torch.Tensor | None = None
 
 
 def _resolve_lora_cache(
@@ -572,6 +584,7 @@ def _resolve_lora_cache(
         cat_srcs_l.extend((b_k, b_v, b_k.t(), b_v.t()))
         cat_params_l.extend((lk.b, lv.b))
 
+    b_gu_scaled_view: torch.Tensor | None = None
     if w_gu_aug is not None:
         gu_aug_cols = r_g + r_u
         hidden = a_g.shape[1]
@@ -586,6 +599,13 @@ def _resolve_lora_cache(
         if lu.scaling != 1.0:
             aug_scale_dsts.append(u_slice)
             aug_scale_vals.append(lu.scaling)
+        if r_g == r_u and w_gu_aug.is_contiguous():
+            row_stride = w_gu_aug.stride(0)
+            b_gu_scaled_view = w_gu_aug.as_strided(
+                (2, inter_dim, r_g),
+                (inter_dim * row_stride + r_g, row_stride, 1),
+                storage_offset=w_gu_aug.storage_offset() + hidden,
+            )
 
     if w_o_aug is not None:
         o_aug_cols = r_o
@@ -632,6 +652,7 @@ def _resolve_lora_cache(
         o_scale=lo.scaling,
         aug_scale_dsts=tuple(aug_scale_dsts),
         aug_scale_vals=tuple(aug_scale_vals),
+        b_gu_scaled_view=b_gu_scaled_view,
     )
     setattr(layer, _LORA_CACHE_ATTR, cache)
     return cache
@@ -652,7 +673,16 @@ def _try_fused_pack_lora_caches(caches: list[_LoraComputeCache]) -> bool:
         return False
     hidden = c0.a_q.shape[1]
     a_numel = r_dim * hidden
-    plan_key = tuple(c.key for c in caches)
+    plan_key = tuple(
+        (
+            c.key,
+            c.a_qkv_cat.data_ptr(),
+            c.a_gu_cat.data_ptr(),
+            c.b_kv_pair.data_ptr() if c.b_kv_pair is not None else 0,
+            c.b_kv_t_pair.data_ptr() if c.b_kv_t_pair is not None else 0,
+        )
+        for c in caches
+    )
     plan = _lora_pack_plan_cache.get(plan_key)
     if plan is None:
         a_src_p: list[int] = []
@@ -1383,6 +1413,9 @@ def resolve_x_mid_retention(
     element_size: int,
     available_bytes: int,
     lora_rank: int = 64,
+    layer_types: tuple[str, ...] | list[str] | None = None,
+    invertible_post_mlp: frozenset[int] = frozenset(),
+    swa_fa_recompute: bool = False,
 ) -> list[bool]:
     """Pareto Step 4: retain ``x_mid`` on Tier-0 layers strictly from spare headroom left after all higher-value
     attention/MLP tier upgrades (never downgrading any layer's ``gate_up`` or attention tier)."""
@@ -1390,16 +1423,20 @@ def resolve_x_mid_retention(
     if not any(t == TIER_FULL_SAVE for t in tiers):
         return save_x_mid
     bytes_h = tokens * hidden_size * element_size
-    bytes_q = tokens * q_dim * element_size
-    bytes_kv = tokens * kv_dim * element_size
-    bytes_i = tokens * inter_dim * element_size
-    bytes_r = tokens * lora_rank * element_size
-    b3 = bytes_h
-    b2 = 2 * bytes_h
-    b1 = 3 * bytes_h + 3 * bytes_q + 2 * bytes_kv + 4 * tokens * (n_q_heads + 4 + 2 * (kv_dim // 128)) + 4 * bytes_r
-    b0 = b1 + 2 * bytes_i + 3 * bytes_r
-    tier_bytes = (b0, b1, b2, b3)
-    used = sum(tier_bytes[t] for t in tiers)
+    used = used_tier_bytes(
+        tiers,
+        layer_types if layer_types is not None else ("full_attention",) * len(tiers),
+        tokens=tokens,
+        hidden_size=hidden_size,
+        q_dim=q_dim,
+        kv_dim=kv_dim,
+        inter_dim=inter_dim,
+        n_q_heads=n_q_heads,
+        element_size=element_size,
+        lora_rank=lora_rank,
+        invertible_post_mlp=invertible_post_mlp,
+        swa_fa_recompute=swa_fa_recompute,
+    )
     for i, t in enumerate(tiers):
         if t == TIER_FULL_SAVE and used + bytes_h <= available_bytes:
             save_x_mid[i] = True
@@ -1426,12 +1463,13 @@ def _sample_layer_dropout_seeds(
 
 
 def _scaled_mm_grad(lhs: torch.Tensor, rhs: torch.Tensor, scaling: float, out_dtype: torch.dtype) -> torch.Tensor:
+    cpu_bf16 = not lhs.is_cuda and lhs.dtype == torch.bfloat16
     if scaling == 1.0:
-        g = torch.mm(lhs, rhs)
+        g = torch.mm(lhs.float(), rhs.float()) if cpu_bf16 else torch.mm(lhs, rhs)
         return g if g.dtype == out_dtype else g.to(out_dtype)
     if lhs.is_cuda and lhs.dtype == out_dtype:
         return torch.addmm(_zero_1x1(lhs.device, out_dtype), lhs, rhs, beta=0.0, alpha=scaling)
-    g = torch.mm(lhs, rhs)
+    g = torch.mm(lhs.float(), rhs.float()) if cpu_bf16 else torch.mm(lhs, rhs)
     if g.dtype == torch.float32:
         g.mul_(scaling)
         return g if g.dtype == out_dtype else g.to(out_dtype)
@@ -1483,16 +1521,20 @@ def _qkv_lora_forward(
     *,
     seeds_qkv: tuple[int, int, int] = (0, 0, 0),
     inplace_h1: bool = False,
+    h1_dropped: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     lc = binding.lora_cache
     qkvg = torch.mm(h1, binding.w_qkvg.t(), out=out)
     if binding.drop_qkv <= 0.0 or (seeds_qkv[0] == seeds_qkv[1] == seeds_qkv[2]):
-        h1_d = (
-            stateless_dropout_(h1, binding.drop_qkv, seeds_qkv[0])
-            if inplace_h1
-            else stateless_dropout(h1, binding.drop_qkv, seeds_qkv[0])
-        )
+        if h1_dropped is not None:
+            h1_d = h1_dropped
+        else:
+            h1_d = (
+                stateless_dropout_(h1, binding.drop_qkv, seeds_qkv[0])
+                if inplace_h1
+                else stateless_dropout(h1, binding.drop_qkv, seeds_qkv[0])
+            )
         h_qkv = torch.mm(h1_d, lc.a_qkv_cat.t())
         r_q = lc.a_q.shape[0]
         r_k = lc.a_k.shape[0]
@@ -1539,22 +1581,21 @@ def _gu_lora_forward(
         r_g = lc.a_g.shape[0]
         h2_view = h2[:, :hidden]
         if binding.drop_gu <= 0.0 or (seeds_gu[0] == seeds_gu[1]):
-            h2_d = (
-                h2_view
-                if binding.drop_gu <= 0.0
-                else stateless_dropout(
-                    h2_view,
-                    binding.drop_gu,
-                    seeds_gu[0],
-                    base_row=base_row,
-                    out=(
-                        h2_drop_buf[: h2.shape[0]]
-                        if (h2_drop_buf is not None and h2_drop_buf.shape[0] >= h2.shape[0])
-                        else None
-                    ),
-                )
+            drop_slice = (
+                h2_drop_buf[: h2.shape[0]]
+                if (h2_drop_buf is not None and h2_drop_buf.shape[0] >= h2.shape[0])
+                else None
             )
-            torch.mm(h2_d, lc.a_gu_cat.t(), out=h2[:, hidden:])
+            fused_drop_mm_fwd(
+                h2_view,
+                lc.a_gu_cat,
+                binding.drop_gu,
+                seeds_gu[0],
+                base_row=base_row,
+                inplace_x=False,
+                out=h2[:, hidden:],
+                drop_buf=drop_slice,
+            )
             gate_up = torch.mm(h2, lc.w_gu_aug.t(), out=out)
             if need_h:
                 h_gu_copy = h2[:, hidden:].clone()
@@ -1825,17 +1866,26 @@ def _mlp_tiled_backward(
                 and lc.b_u.dtype == dt
             ):
                 dy_n = d_gu_t.as_strided((2, rows, inter), (inter, d_gu_t.stride(0), 1))
-                dh_pair = torch.bmm(dy_n, torch.stack((lc.b_g, lc.b_u), dim=0))
-                if s_g == s_u:
-                    if s_g != 1.0:
-                        dh_pair.mul_(s_g)
+                dh_gu_t = torch.empty((rows, r_g + r_u), device=h2.device, dtype=dt)
+                dh_view = dh_gu_t.as_strided((2, rows, r_g), (r_g, r_g + r_u, 1))
+                if lc.b_gu_scaled_view is not None:
+                    torch.bmm(dy_n, lc.b_gu_scaled_view, out=dh_view)
+                elif s_g == s_u:
+                    torch.baddbmm(
+                        _zero_1x1x1(h2.device, dt),
+                        dy_n,
+                        torch.stack((lc.b_g, lc.b_u), dim=0),
+                        beta=0.0,
+                        alpha=s_g,
+                        out=dh_view,
+                    )
                 else:
+                    torch.bmm(dy_n, torch.stack((lc.b_g, lc.b_u), dim=0), out=dh_view)
                     if s_g != 1.0:
-                        dh_pair[0].mul_(s_g)
+                        dh_gu_t[:, :r_g].mul_(s_g)
                     if s_u != 1.0:
-                        dh_pair[1].mul_(s_u)
-                dh_gu_t = dh_pair.transpose(0, 1).contiguous().view(rows, r_g + r_u)
-                del dh_pair
+                        dh_gu_t[:, r_g:].mul_(s_u)
+                del dh_view
             else:
                 dh_gu_t = torch.empty((rows, r_g + r_u), device=h2.device, dtype=dt)
                 _scaled_mm_into(d_gu_t[:, :inter], lc.b_g, s_g, dh_gu_t[:, :r_g])
@@ -1948,8 +1998,20 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         window_size = _layer_window_size(binding.sliding_window, seq_len)
         empty = _empty_0(x.device, dt)
 
+        use_h1_dual = (
+            fwd_arena is not None
+            and fwd_arena.h1_drop is not None
+            and binding.drop_qkv > 0.0
+            and seed_q == seed_k == seed_v
+        )
         h1, rstd_in = centered_rmsnorm_fwd(
-            x_2d, binding.w_in, binding.eps_in, out=(fwd_arena.h1 if fwd_arena is not None else None)
+            x_2d,
+            binding.w_in,
+            binding.eps_in,
+            out=(fwd_arena.h1 if fwd_arena is not None else None),
+            drop_out=(fwd_arena.h1_drop if use_h1_dual else None),
+            drop_p=(binding.drop_qkv if use_h1_dual else 0.0),
+            drop_seed=seed_q,
         )
         qkvg, h_q, h_k, h_v = _qkv_lora_forward(
             h1,
@@ -1957,7 +2019,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             q_cols,
             k_cols,
             seeds_qkv=seeds_qkv,
-            inplace_h1=True,
+            inplace_h1=not use_h1_dual,
+            h1_dropped=(fwd_arena.h1_drop if use_h1_dual else None),
             out=(fwd_arena.qkvg if fwd_arena is not None else None),
         )
         del h1
@@ -2005,7 +2068,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             attn_out_2d = attn_out.reshape(tokens, q_cols)
             del q_rot, k_rot, v_out
 
-        use_o_aug = lc.w_o_aug is not None
+        use_o_aug = lc.w_o_aug is not None and tokens >= 2048
         if use_o_aug:
             if fwd_arena is not None and fwd_arena.o_aug_cols == lc.o_aug_cols:
                 gated_aug = fwd_arena.gated_aug
@@ -2043,7 +2106,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             invert_post_ff = keep_attn and _invert_post_mlp(binding.w_post_ff, dt, default=False)
         else:
             invert_post_ff = keep_attn and allow_invert_post_ff and _invert_post_mlp(binding.w_post_ff, dt, default=True)
-        keep_x_mid = tier == TIER_FULL_SAVE and save_x_mid and not invert_post_ff
+        keep_x_mid = tier == TIER_FULL_SAVE and save_x_mid
 
         use_gu_aug = lc.w_gu_aug is not None
         arena_gu_ok = fwd_arena is not None and fwd_arena.gu_aug_cols == lc.gu_aug_cols
@@ -2359,11 +2422,11 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         del saved
         ctx.maybe_clear_saved_tensors()
 
-        # --- 1 & 2. Post-FF RMSNorm + down_proj + SwiGLU + gate/up backward ---
+        # --- 1 & 2. Post-FF RMSNorm + MLP backward ---
         d_y_down = centered_rmsnorm_bwd_dx(
             dx_out, down_state, post_ff_weight, rstd_post_ff, residual=x_mid if ctx.invert_post_ff else None
         )
-        del down_state, rstd_post_ff
+        del down_state, rstd_post_ff, grad_out
 
         keep_graph = torch._C._autograd._get_current_graph_task_keep_graph()
         can_inplace_gu = _inplace_gate_up_enabled() and not keep_graph
@@ -2427,12 +2490,27 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
             if use_bmm_gu:
                 dy_t = d_gate_up.as_strided((2, inter, tokens), (inter, 1, d_gate_up.stride(0)))
-                h_pair = torch.stack((h_g, h_u), dim=0)
-                db_pair = torch.bmm(dy_t, h_pair)
-                if binding.lora_g.scaling == binding.lora_u.scaling:
-                    if binding.lora_g.scaling != 1.0:
-                        db_pair.mul_(binding.lora_g.scaling)
+                if (
+                    h_g.untyped_storage().data_ptr() == h_u.untyped_storage().data_ptr()
+                    and h_u.storage_offset() == h_g.storage_offset() + r_g
+                    and h_g.stride(0) == h_u.stride(0)
+                    and h_g.stride(0) >= 2 * r_g
+                    and h_g.stride(1) == 1
+                    and h_u.stride(1) == 1
+                ):
+                    h_pair = h_g.as_strided((2, tokens, r_g), (r_g, h_g.stride(0), 1))
                 else:
+                    h_pair = torch.stack((h_g, h_u), dim=0)
+                if binding.lora_g.scaling == binding.lora_u.scaling:
+                    db_pair = torch.baddbmm(
+                        _zero_1x1x1(d_gate_up.device, dt),
+                        dy_t,
+                        h_pair,
+                        beta=0.0,
+                        alpha=binding.lora_g.scaling,
+                    )
+                else:
+                    db_pair = torch.bmm(dy_t, h_pair)
                     if binding.lora_g.scaling != 1.0:
                         db_pair[0].mul_(binding.lora_g.scaling)
                     if binding.lora_u.scaling != 1.0:
@@ -2447,18 +2525,28 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             if shared_gu:
                 if use_bmm_gu:
                     dy_n = d_gate_up.as_strided((2, tokens, inter), (inter, d_gate_up.stride(0), 1))
-                    b_pair = torch.stack((lc.b_g, lc.b_u), dim=0)
-                    dh_pair = torch.bmm(dy_n, b_pair)
-                    if binding.lora_g.scaling == binding.lora_u.scaling:
-                        if binding.lora_g.scaling != 1.0:
-                            dh_pair.mul_(binding.lora_g.scaling)
+                    dh_gu = torch.empty((tokens, r_g + r_u), device=x_2d.device, dtype=dt)
+                    dh_view = dh_gu.as_strided((2, tokens, r_g), (r_g, r_g + r_u, 1))
+                    if lc.b_gu_scaled_view is not None:
+                        torch.bmm(dy_n, lc.b_gu_scaled_view, out=dh_view)
+                    elif binding.lora_g.scaling == binding.lora_u.scaling:
+                        torch.baddbmm(
+                            _zero_1x1x1(x_2d.device, dt),
+                            dy_n,
+                            torch.stack((lc.b_g, lc.b_u), dim=0),
+                            beta=0.0,
+                            alpha=binding.lora_g.scaling,
+                            out=dh_view,
+                        )
                     else:
+                        b_pair = torch.stack((lc.b_g, lc.b_u), dim=0)
+                        torch.bmm(dy_n, b_pair, out=dh_view)
+                        del b_pair
                         if binding.lora_g.scaling != 1.0:
-                            dh_pair[0].mul_(binding.lora_g.scaling)
+                            dh_gu[:, :r_g].mul_(binding.lora_g.scaling)
                         if binding.lora_u.scaling != 1.0:
-                            dh_pair[1].mul_(binding.lora_u.scaling)
-                    dh_gu = dh_pair.transpose(0, 1).contiguous().view(tokens, r_g + r_u)
-                    del b_pair, dh_pair
+                            dh_gu[:, r_g:].mul_(binding.lora_u.scaling)
+                    del dh_view
                 else:
                     dh_gu = torch.empty((tokens, r_g + r_u), device=x_2d.device, dtype=dt)
                     _scaled_mm_into(d_gate_up[:, :inter], lc.b_g, binding.lora_g.scaling, dh_gu[:, :r_g])
@@ -2579,11 +2667,12 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             kv_off = d_qkvg.storage_offset() + q_cols
             kv_t = d_qkvg.as_strided((2, k_cols, tokens), (k_cols, 1, d_qkvg.stride(0)), storage_offset=kv_off)
             if (
-                h_k.stride(1) == 1
-                and h_v.stride(1) == 1
-                and h_k.stride(0) == h_v.stride(0)
-                and h_k.untyped_storage().data_ptr() == h_v.untyped_storage().data_ptr()
+                h_k.untyped_storage().data_ptr() == h_v.untyped_storage().data_ptr()
                 and h_v.storage_offset() == h_k.storage_offset() + r_k
+                and h_k.stride(0) == h_v.stride(0)
+                and h_k.stride(0) >= 2 * r_k
+                and h_k.stride(1) == 1
+                and h_v.stride(1) == 1
             ):
                 h_kv_b = h_k.as_strided((2, tokens, r_k), (r_k, h_k.stride(0), 1), storage_offset=h_k.storage_offset())
             else:
@@ -2598,6 +2687,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                     db_kv[0].mul_(binding.lora_k.scaling)
                 if binding.lora_v.scaling != 1.0:
                     db_kv[1].mul_(binding.lora_v.scaling)
+            del h_kv_b
             d_b_k, d_b_v = db_kv[0], db_kv[1]
             del db_kv
         else:
@@ -2623,10 +2713,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 kv_off = d_qkvg.storage_offset() + q_cols
                 kv_n = d_qkvg.as_strided((2, tokens, k_cols), (k_cols, d_qkvg.stride(0), 1), storage_offset=kv_off)
                 b_kv_b = lc.b_kv_pair if lc.b_kv_pair is not None else torch.stack((lc.b_k, lc.b_v), dim=0)
+                dh_kv_view = dh_qkv.as_strided(
+                    (2, tokens, r_k), (r_k, dh_qkv.stride(0), 1), storage_offset=dh_qkv.storage_offset() + r_q
+                )
                 if binding.lora_k.scaling == binding.lora_v.scaling:
-                    dh_kv_view = dh_qkv.as_strided(
-                        (2, tokens, r_k), (r_k, dh_qkv.stride(0), 1), storage_offset=dh_qkv.storage_offset() + r_q
-                    )
                     torch.baddbmm(
                         _zero_1x1x1(d_qkvg.device, dt),
                         kv_n,
@@ -2636,14 +2726,12 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                         out=dh_kv_view,
                     )
                 else:
-                    dh_kv = torch.bmm(kv_n, b_kv_b)
+                    torch.bmm(kv_n, b_kv_b, out=dh_kv_view)
                     if binding.lora_k.scaling != 1.0:
-                        dh_kv[0].mul_(binding.lora_k.scaling)
+                        dh_qkv[:, r_q : r_q + r_k].mul_(binding.lora_k.scaling)
                     if binding.lora_v.scaling != 1.0:
-                        dh_kv[1].mul_(binding.lora_v.scaling)
-                    dh_qkv[:, r_q : r_q + r_k].copy_(dh_kv[0])
-                    dh_qkv[:, r_q + r_k :].copy_(dh_kv[1])
-                    del dh_kv
+                        dh_qkv[:, r_q + r_k :].mul_(binding.lora_v.scaling)
+                del dh_kv_view
             else:
                 _scaled_mm_into(
                     d_qkvg[:, q_cols : q_cols + k_cols], lc.b_k, binding.lora_k.scaling, dh_qkv[:, r_q : r_q + r_k]
@@ -2669,7 +2757,12 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             del h1_drop
             if ctx.needs_input_grad[0]:
                 d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
-                if d_h1.is_cuda and binding.drop_qkv > 0.0 and dh_qkv.shape[1] not in (64, 128):
+                if (
+                    d_h1.is_cuda
+                    and _is_blackwell(d_h1.device)
+                    and binding.drop_qkv > 0.0
+                    and dh_qkv.shape[1] not in (64, 128)
+                ):
                     # Fuse QKV LoRA-A dropout-add directly into input_layernorm backward (0 bit diffs, -51 launches).
                     tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
                     dx_in = centered_rmsnorm_bwd_dx(
@@ -3184,7 +3277,7 @@ def _build_text_model_forward(original):
                 max_tier0=tier0_cap,
             )
 
-        # Exact-first overflow gating: keep 0% residual inversion & 0% SWA replay whenever 52/52 Tier-0 fits natively.
+        # Strict 3-level Pareto escalation: exact Tier-0 -> residual inversion -> inversion + SWA FA replay.
         tiers_exact = plan_for_bytes(avail_bytes, frozenset())
         swa_fa_recompute = False
         if all(t == TIER_FULL_SAVE for t in tiers_exact):
@@ -3196,18 +3289,32 @@ def _build_text_model_forward(original):
                 for i, binding in enumerate(bindings[:-1])
                 if _invert_post_mlp(binding.w_post_ff, hidden_states.dtype, default=True)
             )
-            swa_fa_recompute = (
-                isinstance(attn_fn, (_DirectFlashAttn3, _DirectFlashAttn4))
-                and tokens >= 16384
-                and env_flag("HALO_MUSE_GLIMMER_SWA_FA_RECOMPUTE", True)
-            )
-            tiers = plan_for_bytes(
+            tiers_inv = plan_for_bytes(
                 avail_bytes,
                 invertible_post_mlp,
-                swa_recomp=swa_fa_recompute,
+                swa_recomp=False,
                 prefer_local=prefer_local_tier0,
                 tier0_cap=max_tier0,
             )
+            if all(t == TIER_FULL_SAVE for t in tiers_inv):
+                tiers = tiers_inv
+            else:
+                swa_fa_recompute = (
+                    isinstance(attn_fn, (_DirectFlashAttn3, _DirectFlashAttn4))
+                    and tokens >= 16384
+                    and env_flag("HALO_MUSE_GLIMMER_SWA_FA_RECOMPUTE", True)
+                )
+                tiers = (
+                    plan_for_bytes(
+                        avail_bytes,
+                        invertible_post_mlp,
+                        swa_recomp=True,
+                        prefer_local=prefer_local_tier0,
+                        tier0_cap=max_tier0,
+                    )
+                    if swa_fa_recompute
+                    else tiers_inv
+                )
 
         plan_avail_bytes = avail_bytes
         offload_session: TileOffloadSession | None = None
@@ -3332,6 +3439,9 @@ def _build_text_model_forward(original):
             element_size=hidden_states.element_size(),
             available_bytes=max(0, plan_avail_bytes - partial_bytes_used),
             lora_rank=lora_rank,
+            layer_types=layer_types,
+            invertible_post_mlp=invertible_post_mlp,
+            swa_fa_recompute=swa_fa_recompute,
         )
         n_offload = len(offload_session.active_layers) if offload_session is not None else 0
         n_x_mid = sum(x_mid_flags)
