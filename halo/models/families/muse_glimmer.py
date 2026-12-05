@@ -466,6 +466,7 @@ class _LoraComputeCache:
     gu_aug_cols: int = 0
     aug_scale_dsts: tuple[torch.Tensor, ...] = ()
     aug_scale_vals: tuple[float, ...] = ()
+    b_gu_scaled_view: torch.Tensor | None = None
 
 
 def _resolve_lora_cache(
@@ -531,6 +532,7 @@ def _resolve_lora_cache(
     aug_scale_vals: list[float] = []
     gu_aug_cols = 0
 
+    b_gu_scaled_view: torch.Tensor | None = None
     if w_gu_aug is not None:
         gu_aug_cols = r_g + r_u
         hidden = a_g.shape[1]
@@ -545,6 +547,13 @@ def _resolve_lora_cache(
         if lu.scaling != 1.0:
             aug_scale_dsts.append(u_slice)
             aug_scale_vals.append(lu.scaling)
+        if r_g == r_u and w_gu_aug.is_contiguous():
+            row_stride = w_gu_aug.stride(0)
+            b_gu_scaled_view = w_gu_aug.as_strided(
+                (2, inter_dim, r_g),
+                (inter_dim * row_stride + r_g, row_stride, 1),
+                storage_offset=w_gu_aug.storage_offset() + hidden,
+            )
 
     cache = _LoraComputeCache(
         key=key,
@@ -574,6 +583,7 @@ def _resolve_lora_cache(
         gu_aug_cols=gu_aug_cols,
         aug_scale_dsts=tuple(aug_scale_dsts),
         aug_scale_vals=tuple(aug_scale_vals),
+        b_gu_scaled_view=b_gu_scaled_view,
     )
     setattr(layer, _LORA_CACHE_ATTR, cache)
     return cache
@@ -1168,6 +1178,9 @@ def resolve_x_mid_retention(
     element_size: int,
     available_bytes: int,
     lora_rank: int = 64,
+    layer_types: tuple[str, ...] | list[str] | None = None,
+    invertible_post_mlp: frozenset[int] = frozenset(),
+    swa_fa_recompute: bool = False,
 ) -> list[bool]:
     """Pareto Step 4: retain ``x_mid`` on Tier-0 layers strictly from spare headroom left after all higher-value
     attention/MLP tier upgrades (never downgrading any layer's ``gate_up`` or attention tier)."""
@@ -1175,16 +1188,20 @@ def resolve_x_mid_retention(
     if not any(t == TIER_FULL_SAVE for t in tiers):
         return save_x_mid
     bytes_h = tokens * hidden_size * element_size
-    bytes_q = tokens * q_dim * element_size
-    bytes_kv = tokens * kv_dim * element_size
-    bytes_i = tokens * inter_dim * element_size
-    bytes_r = tokens * lora_rank * element_size
-    b3 = bytes_h
-    b2 = 2 * bytes_h
-    b1 = 3 * bytes_h + 3 * bytes_q + 2 * bytes_kv + 4 * tokens * (n_q_heads + 4 + 2 * (kv_dim // 128)) + 4 * bytes_r
-    b0 = b1 + 2 * bytes_i + 3 * bytes_r
-    tier_bytes = (b0, b1, b2, b3)
-    used = sum(tier_bytes[t] for t in tiers)
+    used = used_tier_bytes(
+        tiers,
+        layer_types if layer_types is not None else ("full_attention",) * len(tiers),
+        tokens=tokens,
+        hidden_size=hidden_size,
+        q_dim=q_dim,
+        kv_dim=kv_dim,
+        inter_dim=inter_dim,
+        n_q_heads=n_q_heads,
+        element_size=element_size,
+        lora_rank=lora_rank,
+        invertible_post_mlp=invertible_post_mlp,
+        swa_fa_recompute=swa_fa_recompute,
+    )
     for i, t in enumerate(tiers):
         if t == TIER_FULL_SAVE and used + bytes_h <= available_bytes:
             save_x_mid[i] = True
@@ -1609,15 +1626,18 @@ def _mlp_tiled_backward(
                 and lc.b_u.dtype == dt
             ):
                 dy_n = d_gu_t.as_strided((2, rows, inter), (inter, d_gu_t.stride(0), 1))
-                dh_pair = torch.bmm(dy_n, torch.stack((lc.b_g, lc.b_u), dim=0))
-                if s_g == s_u:
-                    if s_g != 1.0:
-                        dh_pair.mul_(s_g)
+                if lc.b_gu_scaled_view is not None:
+                    dh_pair = torch.bmm(dy_n, lc.b_gu_scaled_view)
                 else:
-                    if s_g != 1.0:
-                        dh_pair[0].mul_(s_g)
-                    if s_u != 1.0:
-                        dh_pair[1].mul_(s_u)
+                    dh_pair = torch.bmm(dy_n, torch.stack((lc.b_g, lc.b_u), dim=0))
+                    if s_g == s_u:
+                        if s_g != 1.0:
+                            dh_pair.mul_(s_g)
+                    else:
+                        if s_g != 1.0:
+                            dh_pair[0].mul_(s_g)
+                        if s_u != 1.0:
+                            dh_pair[1].mul_(s_u)
                 dh_gu_t = dh_pair.transpose(0, 1).contiguous().view(rows, r_g + r_u)
                 del dh_pair
             else:
@@ -1817,7 +1837,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             invert_post_ff = keep_attn and _invert_post_mlp(binding.w_post_ff, dt, default=False)
         else:
             invert_post_ff = keep_attn and allow_invert_post_ff and _invert_post_mlp(binding.w_post_ff, dt, default=True)
-        keep_x_mid = tier == TIER_FULL_SAVE and save_x_mid and not invert_post_ff
+        keep_x_mid = tier == TIER_FULL_SAVE and save_x_mid
 
         use_gu_aug = lc.w_gu_aug is not None
         arena_gu_ok = fwd_arena is not None and fwd_arena.gu_aug_cols == lc.gu_aug_cols
@@ -2293,18 +2313,22 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             if shared_gu:
                 if use_bmm_gu:
                     dy_n = d_gate_up.as_strided((2, tokens, inter), (inter, d_gate_up.stride(0), 1))
-                    b_pair = torch.stack((lc.b_g, lc.b_u), dim=0)
-                    dh_pair = torch.bmm(dy_n, b_pair)
-                    if binding.lora_g.scaling == binding.lora_u.scaling:
-                        if binding.lora_g.scaling != 1.0:
-                            dh_pair.mul_(binding.lora_g.scaling)
+                    if lc.b_gu_scaled_view is not None:
+                        dh_pair = torch.bmm(dy_n, lc.b_gu_scaled_view)
                     else:
-                        if binding.lora_g.scaling != 1.0:
-                            dh_pair[0].mul_(binding.lora_g.scaling)
-                        if binding.lora_u.scaling != 1.0:
-                            dh_pair[1].mul_(binding.lora_u.scaling)
+                        b_pair = torch.stack((lc.b_g, lc.b_u), dim=0)
+                        dh_pair = torch.bmm(dy_n, b_pair)
+                        del b_pair
+                        if binding.lora_g.scaling == binding.lora_u.scaling:
+                            if binding.lora_g.scaling != 1.0:
+                                dh_pair.mul_(binding.lora_g.scaling)
+                        else:
+                            if binding.lora_g.scaling != 1.0:
+                                dh_pair[0].mul_(binding.lora_g.scaling)
+                            if binding.lora_u.scaling != 1.0:
+                                dh_pair[1].mul_(binding.lora_u.scaling)
                     dh_gu = dh_pair.transpose(0, 1).contiguous().view(tokens, r_g + r_u)
-                    del b_pair, dh_pair
+                    del dh_pair
                 else:
                     dh_gu = torch.empty((tokens, r_g + r_u), device=x_2d.device, dtype=dt)
                     _scaled_mm_into(d_gate_up[:, :inter], lc.b_g, binding.lora_g.scaling, dh_gu[:, :r_g])
@@ -3016,7 +3040,7 @@ def _build_text_model_forward(original):
                 max_tier0=tier0_cap,
             )
 
-        # Exact-first overflow gating: keep 0% residual inversion & 0% SWA replay whenever 52/52 Tier-0 fits natively.
+        # Strict 3-level Pareto escalation: exact Tier-0 -> residual inversion -> inversion + SWA FA replay.
         tiers_exact = plan_for_bytes(avail_bytes, frozenset())
         swa_fa_recompute = False
         if all(t == TIER_FULL_SAVE for t in tiers_exact):
@@ -3028,18 +3052,32 @@ def _build_text_model_forward(original):
                 for i, binding in enumerate(bindings[:-1])
                 if _invert_post_mlp(binding.w_post_ff, hidden_states.dtype, default=True)
             )
-            swa_fa_recompute = (
-                isinstance(attn_fn, (_DirectFlashAttn3, _DirectFlashAttn4))
-                and tokens >= 16384
-                and env_flag("HALO_MUSE_GLIMMER_SWA_FA_RECOMPUTE", True)
-            )
-            tiers = plan_for_bytes(
+            tiers_inv = plan_for_bytes(
                 avail_bytes,
                 invertible_post_mlp,
-                swa_recomp=swa_fa_recompute,
+                swa_recomp=False,
                 prefer_local=prefer_local_tier0,
                 tier0_cap=max_tier0,
             )
+            if all(t == TIER_FULL_SAVE for t in tiers_inv):
+                tiers = tiers_inv
+            else:
+                swa_fa_recompute = (
+                    isinstance(attn_fn, (_DirectFlashAttn3, _DirectFlashAttn4))
+                    and tokens >= 16384
+                    and env_flag("HALO_MUSE_GLIMMER_SWA_FA_RECOMPUTE", True)
+                )
+                tiers = (
+                    plan_for_bytes(
+                        avail_bytes,
+                        invertible_post_mlp,
+                        swa_recomp=True,
+                        prefer_local=prefer_local_tier0,
+                        tier0_cap=max_tier0,
+                    )
+                    if swa_fa_recompute
+                    else tiers_inv
+                )
 
         plan_avail_bytes = avail_bytes
         offload_session: TileOffloadSession | None = None
@@ -3164,6 +3202,9 @@ def _build_text_model_forward(original):
             element_size=hidden_states.element_size(),
             available_bytes=max(0, plan_avail_bytes - partial_bytes_used),
             lora_rank=lora_rank,
+            layer_types=layer_types,
+            invertible_post_mlp=invertible_post_mlp,
+            swa_fa_recompute=swa_fa_recompute,
         )
         n_offload = len(offload_session.active_layers) if offload_session is not None else 0
         n_x_mid = sum(x_mid_flags)
