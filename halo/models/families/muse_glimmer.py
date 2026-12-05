@@ -155,14 +155,21 @@ class _ForwardTransientArena:
         self.h2 = self.h2_aug[:, :hidden] if gu_aug_cols > 0 else self.h2_aug
         self.sw_rows = sw_rows
         sw_start = tokens * hidden + h2_elems
-        self.sw_buf = self.slab[sw_start : sw_start + sw_rows * inter].view(sw_rows, inter)
-        y_down_tail_start = sw_start + sw_rows * inter
+        sw_end = sw_start + sw_rows * inter
+        self.sw_buf = self.slab[sw_start:sw_end].view(sw_rows, inter)
+        y_down_tail_start = sw_end
         if y_down_tail_start + tokens * hidden <= total_elems:
             self.y_down = self.slab[y_down_tail_start : y_down_tail_start + tokens * hidden].view(tokens, hidden)
             self.y_down_disjoint = True
         else:
             self.y_down = self.slab[tokens * hidden : 2 * tokens * hidden].view(tokens, hidden)
             self.y_down_disjoint = False
+        # Tail of sw_buf holds full-sequence h2_drop with zero extra bytes, disjoint from sw_buf[:mlp_tile] at 16k.
+        self.h2_drop_full = (
+            self.slab[sw_end - tokens * hidden : sw_end].view(tokens, hidden)
+            if sw_rows * inter >= tokens * hidden
+            else None
+        )
         h2_drop_rows = min(tokens, max(0, (total_elems - sw_start) // hidden))
         self.h2_drop = (
             self.slab[sw_start : sw_start + h2_drop_rows * hidden].view(h2_drop_rows, hidden)
@@ -1605,6 +1612,7 @@ def _gu_lora_forward(
     out: torch.Tensor | None = None,
     inplace_h2: bool = False,
     h2_drop_buf: torch.Tensor | None = None,
+    h2_dropped: torch.Tensor | None = None,
     need_h: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     lc = binding.lora_cache
@@ -1645,11 +1653,14 @@ def _gu_lora_forward(
 
     gate_up = torch.mm(h2, binding.w_gu.t(), out=out)
     if binding.drop_gu <= 0.0 or (seeds_gu[0] == seeds_gu[1]):
-        h2_d = (
-            stateless_dropout_(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
-            if inplace_h2
-            else stateless_dropout(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
-        )
+        if h2_dropped is not None:
+            h2_d = h2_dropped
+        else:
+            h2_d = (
+                stateless_dropout_(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
+                if inplace_h2
+                else stateless_dropout(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
+            )
         h_gu = torch.mm(h2_d, lc.a_gu_cat.t())
         r_g = lc.a_g.shape[0]
         h_g = h_gu[:, :r_g]
@@ -1674,6 +1685,7 @@ def _gu_lora_and_swiglu_forward(
     sw_out: torch.Tensor | None = None,
     inplace_h2: bool = False,
     h2_drop_buf: torch.Tensor | None = None,
+    h2_dropped: torch.Tensor | None = None,
     need_h: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Compute ``gate_up`` (including gate/up LoRA-B) and ``swiglu_out`` in one fused HBM pass."""
@@ -1701,11 +1713,14 @@ def _gu_lora_and_swiglu_forward(
 
     gate_up = torch.mm(h2, binding.w_gu.t(), out=out)
     if binding.drop_gu <= 0.0 or (seeds_gu[0] == seeds_gu[1]):
-        h2_d = (
-            stateless_dropout_(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
-            if inplace_h2
-            else stateless_dropout(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
-        )
+        if h2_dropped is not None:
+            h2_d = h2_dropped
+        else:
+            h2_d = (
+                stateless_dropout_(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
+                if inplace_h2
+                else stateless_dropout(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
+            )
         h_gu = torch.mm(h2_d, lc.a_gu_cat.t())
         r_g = lc.a_g.shape[0]
         h_g = h_gu[:, :r_g]
@@ -1735,6 +1750,7 @@ def _mlp_tiled_forward(
     inplace_ydown_into_h2: bool = False,
     y_down_out: torch.Tensor | None = None,
     h2_drop_buf: torch.Tensor | None = None,
+    h2_dropped: torch.Tensor | None = None,
     resident_tiles: tuple[int, ...] = (),
     int8_resident_tiles: bool = False,
     save_lora_h: bool = False,
@@ -1789,6 +1805,7 @@ def _mlp_tiled_forward(
             gu_dst = None
         sw_dst = sw_buf[:rows] if (sw_buf is not None and sw_buf.shape[0] >= rows) else None
         need_h_tile = save_lora_h and not has_gu_aug_cols
+        h2_dropped_t = h2_dropped[t0:t1] if h2_dropped is not None else None
         if is_res and use_int8_res:
             gu_t, hg_t, hu_t = _gu_lora_forward(
                 h2[t0:t1],
@@ -1799,6 +1816,7 @@ def _mlp_tiled_forward(
                 out=gu_dst,
                 inplace_h2=inplace_h2,
                 h2_drop_buf=h2_drop_buf,
+                h2_dropped=h2_dropped_t,
                 need_h=need_h_tile,
             )
             sw_t, packed_u8 = fused_glu_fwd_and_quant_b128(gu_t, sw_out=sw_dst)
@@ -1821,6 +1839,7 @@ def _mlp_tiled_forward(
                 sw_out=sw_dst,
                 inplace_h2=inplace_h2,
                 h2_drop_buf=h2_drop_buf,
+                h2_dropped=h2_dropped_t,
                 need_h=need_h_tile,
             )
             if h_gu_all is not None:
@@ -2282,6 +2301,19 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             h2_drop_buf = None
             h2_drop_tiled = None
 
+        use_h2_dual = (
+            fwd_arena is not None
+            and fwd_arena.h2_drop_full is not None
+            and binding.drop_gu > 0.0
+            and seed_g == seed_u
+            and not use_gu_aug
+            and (
+                tier == TIER_FULL_SAVE
+                or tokens <= mlp_tile
+                or fwd_arena.sw_rows * inter >= mlp_tile * inter + tokens * hidden
+            )
+        )
+        h2_dual_buf = fwd_arena.h2_drop_full if use_h2_dual else None
         x_mid, h2, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fwd(
             x_2d,
             y_o,
@@ -2292,6 +2324,9 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             write_x_mid=True,
             x_mid_out=(fwd_arena.x_mid if (fwd_arena is not None and not keep_x_mid) else None),
             h_next_out=h2_dst,
+            h_next_drop_out=h2_dual_buf,
+            drop_p=(binding.drop_gu if use_h2_dual else 0.0),
+            drop_seed=seed_g,
         )
         if not use_gu_aug:
             h2_in = h2
@@ -2308,8 +2343,9 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                     binding,
                     inter,
                     seeds_gu=seeds_gu,
-                    inplace_h2=not use_gu_aug,
+                    inplace_h2=(not use_gu_aug and not use_h2_dual),
                     h2_drop_buf=h2_drop_buf,
+                    h2_dropped=h2_dual_buf,
                     need_h=need_h,
                 )
                 y_down = (
@@ -2341,8 +2377,9 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                     inter,
                     seeds_gu=seeds_gu,
                     sw_out=sw_dst,
-                    inplace_h2=not use_gu_aug,
+                    inplace_h2=(not use_gu_aug and not use_h2_dual),
                     h2_drop_buf=h2_drop_buf,
+                    h2_dropped=h2_dual_buf,
                     need_h=need_h,
                 )
                 if invert_post_ff:
@@ -2376,11 +2413,12 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 seed_d=seed_d,
                 offload_session=offload_session,
                 layer_idx=layer_idx,
-                inplace_h2=not use_gu_aug,
+                inplace_h2=(not use_gu_aug and not use_h2_dual),
                 sw_buf=(fwd_arena.sw_buf if fwd_arena is not None else None),
                 inplace_ydown_into_h2=(invert_post_ff and not use_gu_aug),
                 y_down_out=(fwd_arena.y_down if can_arena_ydown else None),
                 h2_drop_buf=h2_drop_tiled,
+                h2_dropped=h2_dual_buf,
                 resident_tiles=(resident_tiles if tier == TIER_ATTN_KEPT_DOWN_EXEMPT else ()),
                 int8_resident_tiles=int8_resident_tiles,
                 save_lora_h=(tier == TIER_ATTN_KEPT_DOWN_EXEMPT),
@@ -3369,7 +3407,7 @@ def _build_text_model_forward(original):
 
         use_fwd_arena = (
             hidden_states.is_cuda
-            and tokens >= 16384
+            and tokens >= 1024
             and env_flag("HALO_MUSE_GLIMMER_FWD_ARENA", True)
         )
         fwd_arena = (
@@ -3390,6 +3428,7 @@ def _build_text_model_forward(original):
         )
         compact_margin = (
             use_fwd_arena
+            and tokens >= 16384
             and hidden_states.is_cuda
             and has_preallocated_opt_slabs(hidden_states.device.index)
         )

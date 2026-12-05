@@ -24,6 +24,7 @@ from halo.kernels.muse_glimmer import (
     centered_rmsnorm_bwd_dx,
     centered_rmsnorm_fwd,
     expand_swiglu_derivative_,
+    fused_post_norm_res_pre_norm_fwd,
 )
 from halo.models.families import muse_glimmer
 from halo.models.families.muse_glimmer import (
@@ -869,6 +870,34 @@ def test_three_level_pareto_x_mid_and_b_gu_scaled_view():
     rs = w_aug.stride(0)
     view = w_aug.as_strided((2, inter, r), (inter * rs + r, rs, 1), storage_offset=w_aug.storage_offset() + hidden)
     torch.testing.assert_close(view, torch.stack((b_g * s_g, b_u * s_u), dim=0), atol=0.0, rtol=0.0)
+
+
+def test_dual_output_post_norm_res_pre_norm_and_arena_h2_drop_layout():
+    torch.manual_seed(7)
+    res = torch.randn(16, 64, dtype=torch.bfloat16)
+    y = torch.randn(16, 64, dtype=torch.bfloat16)
+    w_post = torch.randn(64, dtype=torch.bfloat16) * 0.1
+    w_pre = torch.randn(64, dtype=torch.bfloat16) * 0.1
+    x_ref, h_ref, r1_ref, r2_ref = fused_post_norm_res_pre_norm_fwd(res, y, w_post, 1e-6, w_pre, 1e-6)
+    drop_ref = stateless_dropout(h_ref, 0.05, 137)
+
+    drop_out = torch.empty_like(h_ref)
+    x_dual, h_dual, r1_dual, r2_dual = fused_post_norm_res_pre_norm_fwd(
+        res, y, w_post, 1e-6, w_pre, 1e-6, h_next_drop_out=drop_out, drop_p=0.05, drop_seed=137
+    )
+    torch.testing.assert_close(x_dual, x_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(h_dual, h_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(r1_dual, r1_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(r2_dual, r2_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(drop_out, drop_ref, atol=0.0, rtol=0.0)
+
+    # Verify h2_drop_full sits strictly past sw_buf[:mlp_tile] at 16k-equivalent geometry (inter == 3 * hidden).
+    arena = muse_glimmer._ForwardTransientArena(
+        tokens=16, hidden=8, q_cols=8, qkvg_cols=16, inter=24, sw_rows=16, device=torch.device("cpu"), dtype=torch.bfloat16
+    )
+    assert arena.h2_drop_full is not None and arena.h2_drop_full.shape == (16, 8)
+    sw_tile_end = arena.sw_buf.storage_offset() + 8 * 24
+    assert arena.h2_drop_full.storage_offset() >= sw_tile_end
 
 
 if __name__ == "__main__":

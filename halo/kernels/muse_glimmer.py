@@ -204,10 +204,12 @@ def _post_norm_res_pre_norm_fwd_1pass(
     w_pre_ptr,
     x_mid_ptr,
     h_next_ptr,
+    h_next_drop_ptr,
     rstd_post_ptr,
     rstd_pre_ptr,
     stride_row,
     stride_h_next,
+    stride_h_next_drop,
     hidden,
     eps_post,
     eps_pre,
@@ -219,6 +221,7 @@ def _post_norm_res_pre_norm_fwd_1pass(
     WRITE_X_MID: tl.constexpr,
     WRITE_H_NEXT: tl.constexpr,
     HAS_DROPOUT_NEXT: tl.constexpr,
+    WRITE_H_NEXT_DROP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -247,11 +250,18 @@ def _post_norm_res_pre_norm_fwd_1pass(
             tl.store(rstd_pre_ptr + row, rstd_pre)
         w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         h_next_dt = ((x_mid * rstd_pre) * (1.0 + w_pre)).to(h_next_ptr.dtype.element_ty)
-        if HAS_DROPOUT_NEXT:
+        if WRITE_H_NEXT_DROP:
+            tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask)
             lin = ((base_row + row) * hidden + cols).to(tl.uint32)
             keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
-            h_next_dt = tl.where(keep, h_next_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_ptr.dtype.element_ty)
-        tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask)
+            h_drop_dt = tl.where(keep, h_next_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_drop_ptr.dtype.element_ty)
+            tl.store(h_next_drop_ptr + row * stride_h_next_drop + cols, h_drop_dt, mask=mask)
+        else:
+            if HAS_DROPOUT_NEXT:
+                lin = ((base_row + row) * hidden + cols).to(tl.uint32)
+                keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+                h_next_dt = tl.where(keep, h_next_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_ptr.dtype.element_ty)
+            tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask)
 
 
 @triton.jit
@@ -503,12 +513,19 @@ def fused_post_norm_res_pre_norm_fwd(
     write_x_mid: bool = True,
     x_mid_out: torch.Tensor | None = None,
     h_next_out: torch.Tensor | None = None,
+    h_next_drop_out: torch.Tensor | None = None,
+    drop_p: float = 0.0,
+    drop_seed: int = 0,
+    base_row: int = 0,
 ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``(x_mid_or_None, h_next, rstd_post, rstd_pre)`` in one register-resident pass."""
+    """``(x_mid_or_None, h_next, rstd_post, rstd_pre)`` in one register-resident pass, optionally filling
+    ``h_next_drop_out = stateless_dropout(h_next, drop_p, drop_seed)`` with zero extra HBM read of ``h_next``."""
     rows, hidden = y.shape
+    write_drop = h_next_drop_out is not None and drop_p > 0.0
     if y.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
         x_mid = (torch.empty_like(y) if x_mid_out is None else x_mid_out) if write_x_mid else y
         h_next = torch.empty_like(y) if h_next_out is None else h_next_out
+        h_drop = h_next_drop_out if write_drop else h_next
         rstd_post = torch.empty(rows, device=y.device, dtype=torch.float32)
         rstd_pre = torch.empty(rows, device=y.device, dtype=torch.float32)
         _post_norm_res_pre_norm_fwd_1pass[(rows,)](
@@ -518,21 +535,24 @@ def fused_post_norm_res_pre_norm_fwd(
             w_pre,
             x_mid,
             h_next,
+            h_drop,
             rstd_post,
             rstd_pre,
             y.stride(0),
             h_next.stride(0),
+            h_drop.stride(0),
             hidden,
             eps_post,
             eps_pre,
-            0,
-            0,
-            1.0,
-            0,
+            int(base_row),
+            drop_threshold_u32(drop_p) if write_drop else 0,
+            float(1.0 / (1.0 - drop_p)) if write_drop else 1.0,
+            int(drop_seed) & 0x7FFFFFFF,
             USE_SAVED_RSTD=False,
             WRITE_X_MID=write_x_mid,
             WRITE_H_NEXT=True,
             HAS_DROPOUT_NEXT=False,
+            WRITE_H_NEXT_DROP=write_drop,
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
@@ -541,7 +561,16 @@ def fused_post_norm_res_pre_norm_fwd(
     if write_x_mid and x_mid_out is not None:
         x_mid_out.copy_(x_mid)
         x_mid = x_mid_out
-    h_next, rstd_pre = centered_rmsnorm_fwd(x_mid, w_pre, eps_pre, out=h_next_out)
+    h_next, rstd_pre = centered_rmsnorm_fwd(
+        x_mid,
+        w_pre,
+        eps_pre,
+        out=h_next_out,
+        drop_out=(h_next_drop_out if write_drop else None),
+        drop_p=(drop_p if write_drop else 0.0),
+        drop_seed=drop_seed,
+        base_row=base_row,
+    )
     return (x_mid if write_x_mid else None), h_next, rstd_post, rstd_pre
 
 
@@ -571,9 +600,11 @@ def fused_post_norm_res_pre_norm_recompute(
             w_pre,
             x_mid,
             h_next,
+            h_next,
             rstd_post,
             rstd_pre,
             y.stride(0),
+            h_next.stride(0),
             h_next.stride(0),
             hidden,
             0.0,
@@ -586,6 +617,7 @@ def fused_post_norm_res_pre_norm_recompute(
             WRITE_X_MID=True,
             WRITE_H_NEXT=write_h_next,
             HAS_DROPOUT_NEXT=has_drop,
+            WRITE_H_NEXT_DROP=False,
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
@@ -1650,8 +1682,6 @@ def fused_swiglu_packed_bwd_with_out(
     return d_gate_up
 
 
-
-
 def warm_muse_glimmer_kernels(
     device: torch.device,
     dtype: torch.dtype,
@@ -1679,6 +1709,9 @@ def warm_muse_glimmer_kernels(
     centered_rmsnorm_bwd_dx(y, x, w, rstd, residual=x)
     x_out, rstd_post = fused_post_norm_res_fwd(x, y, w, 1e-6)
     x_mid, h_next, r1, r2 = fused_post_norm_res_pre_norm_fwd(x, y, w, 1e-6, w, 1e-6, write_x_mid=True)
+    fused_post_norm_res_pre_norm_fwd(
+        x, y, w, 1e-6, w, 1e-6, write_x_mid=True, h_next_drop_out=torch.empty_like(x), drop_p=0.05, drop_seed=1
+    )
     fused_post_norm_res_pre_norm_fwd(x, y, w, 1e-6, w, 1e-6, write_x_mid=False)
     fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2)
     fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2, drop_p=0.05, drop_seed=1)
