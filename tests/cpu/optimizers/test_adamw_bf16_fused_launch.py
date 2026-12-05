@@ -7,6 +7,7 @@ import math
 import re
 import types
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -36,9 +37,10 @@ from halo.optimizers.adamw_bf16 import (
     _launch_tables,
     _specialization,
     _tensors_per_launch,
+    _vectorized_sr_seeds,
     adamw_bf16_optimizer_from_args,
 )
-from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE, sr_param_index, sr_seed_pair
+from halo.optimizers.stochastic_rounding import _SR_SEED_MASK, SR_BLOCK_SIZE, _splitmix64, sr_param_index, sr_seed_pair
 from tests.common.adamw_bf16_reference import _per_parameter_kernel
 from tests.common.repo import probe_findings
 
@@ -582,6 +584,16 @@ def test_fused_first_step_lands_where_float64_adamw_does_interpreted():
 def test_fused_first_step_matches_the_eager_step_interpreted():
     """At beta2 0.99999, against the eager step, which takes 1 - beta from the float64 betas."""
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
+
+
+def test_vectorized_sr_seeds_match_scalar_splitmix64_bit_for_bit():
+    indices = [0, 1, (1 << 63) - 1, 1 << 63, (1 << 64) - 1, *(sr_param_index(f"layer.{i}.lora_A") for i in range(728))]
+    indices_u64 = np.asarray(indices, dtype=np.uint64)
+    for step in (1, 2, 25, 1024, (1 << 31) - 1):
+        step_mix = _splitmix64(_SR_KEY ^ step)
+        got = _vectorized_sr_seeds(step_mix, indices_u64).tolist()
+        expected = [_splitmix64(step_mix ^ idx) & _SR_SEED_MASK for idx in indices]
+        assert got == expected
 
 
 if __name__ == "__main__":

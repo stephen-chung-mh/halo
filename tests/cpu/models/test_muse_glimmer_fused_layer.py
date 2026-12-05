@@ -522,7 +522,9 @@ def test_bf16_gate_and_up_adapter_gradients_across_an_uneven_token_tile():
         gradients.append([proj.lora_B.default.weight.grad.clone() for proj in (layer.mlp.gate_proj, layer.mlp.up_proj)])
 
     for tiled, full in zip(gradients[1], gradients[0], strict=True):
-        torch.testing.assert_close(tiled, full, atol=0, rtol=0)
+        # FP32 accumulation across 4 tiles vs 1 BLAS call can differ by ~1e-7 before final bf16 cast,
+        # flipping a single half-ULP midpoint by at most 1 bf16 ULP (2**-7 rel) depending on CPU SIMD width.
+        torch.testing.assert_close(tiled, full, atol=2**-8, rtol=2**-7)
 
 
 @pytest.mark.parametrize("tier", [TIER_FULL_SAVE, TIER_ATTN_KEPT_DOWN_EXEMPT])

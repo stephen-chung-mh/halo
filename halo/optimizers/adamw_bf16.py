@@ -9,6 +9,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from typing import Any, NamedTuple
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -404,12 +405,23 @@ class _CachedFusedChunk(NamedTuple):
     easq_ptrs: tuple[int, ...]
     numels: tuple[int, ...]
     param_indices: tuple[int, ...]
+    param_indices_u64: np.ndarray
     static_idx: Tensor
     num_programs: int
     numel_divisible: bool
     p_aligned: bool
     ea_aligned: bool
     easq_aligned: bool
+
+
+def _vectorized_sr_seeds(step_mix: int, param_indices_u64: np.ndarray) -> np.ndarray:
+    """Vectorized SplitMix64 matching ``_splitmix64(step_mix ^ idx) & _SR_SEED_MASK`` bit-for-bit."""
+    with np.errstate(over="ignore"):
+        z = (np.uint64(step_mix) ^ param_indices_u64) + np.uint64(0x9E3779B97F4A7C15)
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        z = (z ^ (z >> np.uint64(31))) & np.uint64(_SR_SEED_MASK)
+    return z.astype(np.int64, copy=False)
 
 
 _adam_table_rings: dict[int, _AdamTableRing] = {}
@@ -562,6 +574,7 @@ def _build_cached_group_chunks(
                     easq_ptrs=tuple(easq_ptrs),
                     numels=tuple(numels),
                     param_indices=tuple(idx_list),
+                    param_indices_u64=np.asarray(idx_list, dtype=np.uint64),
                     static_idx=static_idx,
                     num_programs=num_progs,
                     numel_divisible=numel_div,
@@ -644,10 +657,8 @@ def _try_step_cached_group(
         n_t = len(ch.params)
         slot, idx_host, hp_host, idx_gpu, hp_gpu = ring.acquire_slot(n_t)
         idx_host.copy_(ch.static_idx)
-        idx_host[_ROW_SEED.value] = torch.tensor(
-            [_splitmix64(step_mix ^ idx) & _SR_SEED_MASK for idx in ch.param_indices], dtype=torch.int64
-        )
-        idx_host[_ROW_GRAD.value] = torch.tensor(g_offs, dtype=torch.int64)
+        idx_host[_ROW_SEED.value].numpy()[:] = _vectorized_sr_seeds(step_mix, ch.param_indices_u64)
+        idx_host[_ROW_GRAD.value].numpy()[:] = g_offs
         hp_host.copy_(hp_col)
         idx_gpu.copy_(idx_host, non_blocking=True)
         hp_gpu.copy_(hp_host, non_blocking=True)

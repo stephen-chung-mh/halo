@@ -232,7 +232,7 @@ def _glu_forward(
     n_rows, width = gate.shape
     if out is None:
         out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
-    if width >= 4096 and n_rows >= 2:
+    if width >= 4096 and 2 <= n_rows <= 131070:
         grid = (triton.cdiv(width, 2048), triton.cdiv(n_rows, 2))
         _glu_fwd_kernel[grid](
             gate,

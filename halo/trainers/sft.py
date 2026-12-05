@@ -349,15 +349,6 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                     attended_int = int(attn_cpu.numel())
                 cpu_meta = (labels_cpu.shape, active_cpu, int(active_cpu.numel()), attended_int, all_ones_mask)
 
-        if cpu_meta is not None:
-            target_dev = getattr(getattr(self, "args", None), "device", None)
-            if isinstance(target_dev, torch.device) and target_dev.type == "cuda":
-                inputs = {
-                    k: v.to(device=target_dev, non_blocking=True)
-                    if isinstance(v, torch.Tensor) and v.device.type == "cpu" and v.is_pinned()
-                    else v
-                    for k, v in inputs.items()
-                }
         prepared = super()._prepare_inputs(inputs)
         if cpu_meta is not None and isinstance(prepared, Mapping):
             labels_shape, active_cpu, valid_int, attended_int, all_ones_mask = cpu_meta
@@ -544,6 +535,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         # Set aside: HF pops the labels under a label smoother or a compute_loss_func.
         labels = inputs.get("labels")
         prep = getattr(self, "_cpu_sft_prep_cache", None)
+        self._cpu_sft_prep_cache = None
         cached_active = None
         valid_hint = None
         attended_hint = None
