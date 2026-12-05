@@ -260,6 +260,8 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
             y_c = shift_labels.index_select(0, active_idx[start:end])
             m = end - start
             logits_c = torch.matmul(x_c, w_eff.t())
+            if not need_w_grad:
+                del x_c
             if use_triton:
                 losses_c = torch.empty(m, device=device, dtype=torch.float32)
                 correct_c = torch.empty(m, device=device, dtype=torch.int32) if return_acc else losses_c
