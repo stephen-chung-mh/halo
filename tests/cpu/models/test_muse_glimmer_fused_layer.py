@@ -1115,5 +1115,70 @@ def test_inplace_backward_dual_output_h1_and_h2_drop_parity():
     torch.testing.assert_close(dh2_aug[:, hidden:], sentinel, atol=0.0, rtol=0.0)
 
 
+def test_forward_transient_arena_interval_disjointness_across_geometries():
+    """Verify non-overlapping slab element spans for every simultaneously live buffer pair across 1k-32k layouts."""
+
+    def _span(tensor: torch.Tensor) -> tuple[int, int]:
+        start = tensor.storage_offset()
+        max_off = sum((s - 1) * st for s, st in zip(tensor.shape, tensor.stride(), strict=True))
+        return start, start + max_off + 1
+
+    def _disjoint(a: torch.Tensor, b: torch.Tensor) -> bool:
+        a0, a1 = _span(a)
+        b0, b1 = _span(b)
+        return a1 <= b0 or b1 <= a0
+
+    # Exact Muse-Glimmer proportions scaled 1/64 in width and 1/64 in token count (H=104, Q=64, QKVG=136, I=312, r=2).
+    hidden, q_cols, qkvg_cols, inter = 104, 64, 136, 312
+    cases = [
+        (16, 16, 0, 0),      # 1k untiled Hopper
+        (64, 64, 4, 2),      # 4k untiled Blackwell W_aug
+        (256, 128, 4, 2),    # 16k tiled Blackwell W_aug (mlp_tile=128)
+        (512, 128, 4, 2),    # 32k tiled Blackwell W_aug (host-first (0,1,3,2) requires disjoint y_down!)
+        (512, 128, 0, 0),    # 32k tiled Hopper non-augmented
+    ]
+    for tokens, sw_rows, gu_aug, o_aug in cases:
+        arena = muse_glimmer._ForwardTransientArena(
+            tokens=tokens,
+            hidden=hidden,
+            q_cols=q_cols,
+            qkvg_cols=qkvg_cols,
+            inter=inter,
+            sw_rows=sw_rows,
+            device=torch.device("cpu"),
+            dtype=torch.bfloat16,
+            gu_aug_cols=gu_aug,
+            o_aug_cols=o_aug,
+        )
+        # Attention phase: h1, qkvg, and optional h1_drop are simultaneously live; gated_aug never overlaps qkvg.
+        assert _disjoint(arena.h1, arena.qkvg)
+        if arena.h1_drop is not None:
+            assert _disjoint(arena.h1, arena.h1_drop)
+            assert _disjoint(arena.qkvg, arena.h1_drop)
+        assert _disjoint(arena.qkvg, arena.gated_aug)
+        if arena.o_drop_buf is not None:
+            assert _disjoint(arena.o_drop_buf, arena.gated_aug)
+        # MLP phase: x_mid, h2_aug, sw_buf are pairwise disjoint.
+        assert _disjoint(arena.x_mid, arena.h2_aug)
+        assert _disjoint(arena.x_mid, arena.sw_buf)
+        assert _disjoint(arena.h2_aug, arena.sw_buf)
+        assert _disjoint(arena.y_down, arena.x_mid)
+        assert _disjoint(arena.y_down, arena.sw_buf)
+        # Tiled W_aug: disjoint y_down is unconditionally safe; aliased y_down must stay strictly behind unread
+        # h2_aug tiles in monotonic (0, 1, ...) order (out-of-order schedules skip arena.y_down via is_monotonic_tiles).
+        if gu_aug > 0 and tokens > sw_rows:
+            if arena.y_down_disjoint:
+                assert _disjoint(arena.y_down, arena.h2_aug)
+                if arena.h2_drop_tiled is not None:
+                    assert _disjoint(arena.h2_drop_tiled, arena.y_down)
+            else:
+                for t1 in range(sw_rows, tokens, sw_rows):
+                    assert _disjoint(arena.y_down[:t1], arena.h2_aug[t1:])
+        # Dual-output h2_drop_full sits strictly inside sw_buf and never overlaps x_mid or h2_aug.
+        if arena.h2_drop_full is not None:
+            assert _disjoint(arena.h2_drop_full, arena.x_mid)
+            assert _disjoint(arena.h2_drop_full, arena.h2_aug)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
