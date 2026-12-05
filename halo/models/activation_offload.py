@@ -553,6 +553,9 @@ class TileOffloadSession:
         slot = tile_idx & 1
         if self.device.type == "cuda":
             self._gpu_consumed[slot].record(torch.cuda.current_stream(self.device))
+        if next_slot_free and tile_idx + 4 == self.n_tiles and not self.replays_tile(tile_idx + 3, layer_idx):
+            # The resident tile can prefetch across layers after the other slot queues its nearer reader.
+            return
         self._prefetch_next_for_slot(layer_idx, tile_idx, skip_same_layer=next_slot_free)
 
     def prefetch_after_resident_tile(self, layer_idx: int, tile_idx: int) -> None:

@@ -165,15 +165,17 @@ def test_swa_host_first_early_prefetch_and_retain_graph_inplace_safety():
     assert session._slot_keys == [(1, 0), (1, 1)]
     assert torch.all(session.acquire_bwd_tile(1, 0, 4) == 10)
     session.release_bwd_tile(1, 0, next_slot_free=True)
-    assert session._slot_keys[0] == (0, 0)
+    assert session._slot_keys[0] == (1, 0)
     assert torch.all(session.acquire_bwd_tile(1, 1, 4) == 11)
     session.release_bwd_tile(1, 1, next_slot_free=False)
-    assert session._slot_keys[1] == (1, 3)
+    assert session._slot_keys == [(1, 0), (1, 3)]
     session.prefetch_after_resident_tile(1, 2)
     assert session._slot_keys[0] == (0, 0)
     assert torch.all(session.acquire_bwd_tile(1, 3, 4) == 13)
     session.release_bwd_tile(1, 3, next_slot_free=False)
     assert session._slot_keys[1] == (0, 1)
+    assert torch.all(session.acquire_bwd_tile(0, 0, 4) == 0)
+    assert torch.all(session.acquire_bwd_tile(0, 1, 4) == 1)
     session.release_all()
 
     # Verify retain_graph=True preserves saved gate_up and partial resident tiles across two distinct backward passes.
