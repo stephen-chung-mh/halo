@@ -370,6 +370,16 @@ def partial_resident_tiles_enabled() -> bool:
     return env_flag("HALO_MUSE_GLIMMER_PARTIAL_TILES", True)
 
 
+def _swa_host_first_enabled() -> bool:
+    """Use ``(0, 1)`` host + ``(2, 3)`` device/replay SWA tile layout under partial-tile caching."""
+    return env_flag("HALO_MUSE_GLIMMER_SWA_HOST_FIRST", True)
+
+
+def _inplace_gate_up_enabled() -> bool:
+    """Overwrite exclusively-owned ``gate_up`` with ``d_gate_up`` in place during non-retained backward."""
+    return env_flag("HALO_MUSE_GLIMMER_INPLACE_GU", True)
+
+
 def _max_whole_tier0_override() -> int | None:
     raw = (env_str("HALO_MUSE_GLIMMER_MAX_TIER0", "") or "").strip().lower()
     if raw in ("", "auto"):
@@ -1112,6 +1122,7 @@ def resolve_partial_resident_tiles(
         return [() for _ in range(num_layers)]
     n_tiles = math.ceil(tokens / tile_rows)
     slots = spare_bytes // tile_bytes
+    tile_order = (*range(2, n_tiles), *range(min(2, n_tiles) - 1, -1, -1))
     uncovered: list[tuple[int, list[int]]] = []
     for li in range(num_layers - 1, -1, -1):
         if tiers[li] != TIER_ATTN_KEPT_DOWN_EXEMPT:
@@ -1119,7 +1130,7 @@ def resolve_partial_resident_tiles(
         has_off = offload_session is not None and offload_session.has_layer(li)
         tiles = [
             ti
-            for ti in range(n_tiles - 1, -1, -1)
+            for ti in tile_order
             if (not has_off) or offload_session.replays_tile(ti, li)
         ]
         if tiles:
@@ -1503,6 +1514,7 @@ def _mlp_tiled_backward(
     offload_session: TileOffloadSession | None = None,
     layer_idx: int = -1,
     resident_tiles: dict[int, torch.Tensor] | None = None,
+    inplace_resident_gu: bool = False,
 ):
     """Stream MLP backward + gate/up replay (or async-prefetched / resident HBM tiles) in token tiles, accumulating
     LoRA gradients in fp32 with exact tile-invariant Philox dropout masks via global ``base_row`` offsets."""
@@ -1529,6 +1541,7 @@ def _mlp_tiled_backward(
     s_d = binding.lora_d.scaling
     s_gu = (s_g, s_u)
     offload = offload_session is not None and offload_session.has_layer(layer_idx)
+    res_indices = frozenset(resident_tiles) if resident_tiles else frozenset()
     for ti, t0 in enumerate(range(0, tokens, tile)):
         t1 = min(t0 + tile, tokens)
         rows = t1 - t0
@@ -1556,14 +1569,20 @@ def _mlp_tiled_backward(
         d_hd_t = _scaled_mm_grad(dyd_t, lc.b_d, s_d, dt)
         _add_dropped_mm_(d_sw_t, d_hd_t, lc.a_d, binding.drop_d, seed_d, base_row=t0)
         d_gu_t = fused_swiglu_packed_bwd_with_out(
-            gu_t, d_sw_t, write_swiglu_inplace=True, drop_p=binding.drop_d, drop_seed=seed_d, base_row=t0
+            gu_t,
+            d_sw_t,
+            write_swiglu_inplace=True,
+            inplace_gate_up=(is_resident and inplace_resident_gu),
+            drop_p=binding.drop_d,
+            drop_seed=seed_d,
+            base_row=t0,
         )
         sw_t = d_sw_t
         del d_sw_t
         if is_resident:
             del gu_t
         elif offload:
-            offload_session.release_bwd_tile(layer_idx, ti)
+            offload_session.release_bwd_tile(layer_idx, ti, next_slot_free=(ti + 2) in res_indices)
         else:
             del gu_t
         hd_t = torch.mm(sw_t, lc.a_d.t())
@@ -2103,6 +2122,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         )
         del down_state, rstd_post_ff
 
+        keep_graph = torch._C._autograd._get_current_graph_task_keep_graph()
+        can_inplace_gu = _inplace_gate_up_enabled() and not keep_graph
         if use_tiled_mlp:
             d_h2, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d = _mlp_tiled_backward(
                 h2, d_y_down, binding, inter, mlp_tile,
@@ -2110,10 +2131,12 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 seeds_gu=seeds_gu, seed_d=seed_d,
                 offload_session=ctx.offload_session, layer_idx=ctx.layer_idx,
                 resident_tiles=resident_tile_map,
+                inplace_resident_gu=can_inplace_gu,
             )
             del d_y_down, h2, resident_tile_map
         else:
-            pack_derivatives = tier == TIER_FULL_SAVE and tokens > mlp_tile and (
+            inplace_tier0_gu = tier == TIER_FULL_SAVE and can_inplace_gu
+            pack_derivatives = (not inplace_tier0_gu) and tier == TIER_FULL_SAVE and tokens > mlp_tile and (
                 not gate_up.is_cuda
                 or tokens >= 32768
                 or torch.cuda.get_device_properties(gate_up.device).total_memory < _LARGE_VRAM_BYTES
@@ -2135,7 +2158,12 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
                 _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
                 d_gate_up = fused_swiglu_packed_bwd_with_out(
-                    gate_up, d_swiglu, write_swiglu_inplace=True, drop_p=binding.drop_d, drop_seed=seed_d
+                    gate_up,
+                    d_swiglu,
+                    write_swiglu_inplace=True,
+                    inplace_gate_up=inplace_tier0_gu,
+                    drop_p=binding.drop_d,
+                    drop_seed=seed_d,
                 )
                 if h_d is None:
                     h_d = torch.mm(d_swiglu, lc.a_d.t())
@@ -2963,6 +2991,7 @@ def _build_text_model_forward(original):
                     replay_before_streamed=blackwell and tokens == 2 * _MLP_TILE_TOKENS,
                     pair_forward_tiles=paired,
                     three_tile_layers=three_tile_layers,
+                    swa_host_first=partial_resident_tiles_enabled() and _swa_host_first_enabled(),
                 )
                 if offload_session.active_layers:
                     tiers = offload_tiers
