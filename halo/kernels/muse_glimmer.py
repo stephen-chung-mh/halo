@@ -17,7 +17,6 @@ _DROP_BLOCK = 4096
 _QK_BLOCK_H = 4
 _blackwell_device_cache: dict[int, bool] = {}
 _device_sm_count_cache: dict[int, int] = {}
-_tma_allocator_initialized = False
 
 
 def _is_blackwell(device: torch.device) -> bool:
@@ -52,10 +51,8 @@ def _tma_available() -> bool:
 
 
 def _ensure_tma_allocator() -> None:
-    global _tma_allocator_initialized
-    if not _tma_allocator_initialized:
-        triton.set_allocator(_tma_scratch_alloc)
-        _tma_allocator_initialized = True
+    """Register the Triton TMA global-scratch allocator on the active thread (including PyTorch autograd workers)."""
+    triton.set_allocator(_tma_scratch_alloc)
 
 
 def _single_pass_block(hidden: int) -> int:
