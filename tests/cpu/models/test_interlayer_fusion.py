@@ -12,6 +12,9 @@ from halo.models.families.muse_glimmer import (
     _bind_layer,
     _MuseGlimmerFusedLayerFn,
     _sync_lora_caches,
+    resolve_layer_tiers,
+    resolve_x_mid_retention,
+    used_tier_bytes,
 )
 from tests.cpu.models.test_muse_glimmer_fused_layer import _build_peft_tiny_model, _reference_attn_callable
 
@@ -206,13 +209,17 @@ def test_stateless_dropout_strided_out_preserves_padding_sentinel():
 
 
 def test_three_level_pareto_x_mid_and_b_gu_scaled_view():
-    from halo.models.families.muse_glimmer import resolve_layer_tiers, resolve_x_mid_retention, used_tier_bytes
-
     layer_types = ["full_attention" if i % 4 == 3 else "sliding_attention" for i in range(52)]
-    kwargs = dict(
-        tokens=16384, hidden_size=6656, q_dim=4096, kv_dim=256, inter_dim=19968,
-        n_q_heads=32, element_size=2, lora_rank=64,
-    )
+    kwargs = {
+        "tokens": 16384,
+        "hidden_size": 6656,
+        "q_dim": 4096,
+        "kv_dim": 256,
+        "inter_dim": 19968,
+        "n_q_heads": 32,
+        "element_size": 2,
+        "lora_rank": 64,
+    }
     avail = int(114.9 * 1024**3)
     tiers_exact = resolve_layer_tiers(52, layer_types, available_bytes=avail, **kwargs)
     assert any(t != TIER_FULL_SAVE for t in tiers_exact)
