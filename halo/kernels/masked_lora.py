@@ -25,6 +25,15 @@ def drop_threshold_u32(drop_p: float) -> int:
     return int(drop_p * 4294967296.0)
 
 
+def drop_threshold_u16(drop_p: float) -> int:
+    """Unsigned 16-bit threshold ``round(drop_p * 2^16)`` for paired-lane ``fmix32`` dropout."""
+    if drop_p <= 0.0:
+        return 0
+    if drop_p >= 1.0:
+        return 0x10000
+    return int(round(drop_p * 65536.0))
+
+
 @triton.jit
 def fmix32(x):
     """MurmurHash3 32-bit finalizer (full avalanche, 2 integer multiplies + 3 xor-shifts)."""
@@ -36,39 +45,89 @@ def fmix32(x):
     return x
 
 
+@triton.jit
+def fmix32_pair_keep_lin(lin_u32, seed_u32, thresh_u16):
+    """Paired-lane keep mask from arbitrary uint32 linear index ``lin_u32`` (bit-identical to fast paths)."""
+    h = fmix32((lin_u32 >> 1) ^ seed_u32)
+    u16 = tl.where((lin_u32 & 1) == 0, h & 0xFFFF, h >> 16)
+    return u16 >= thresh_u16
+
+
+@triton.jit
+def fmix32_pair_keep_1d(start_lin_i64, seed_u32, thresh_u16, BLOCK: tl.constexpr, EVEN_START: tl.constexpr):
+    """Half-cost paired-lane 1D keep mask over ``[start_lin_i64, start_lin_i64 + BLOCK)`` via ``tl.interleave``."""
+    if EVEN_START:
+        pidx = ((start_lin_i64 >> 1) + tl.arange(0, BLOCK // 2)).to(tl.uint32)
+        h = fmix32(pidx ^ seed_u32)
+        return tl.interleave((h & 0xFFFF) >= thresh_u16, (h >> 16) >= thresh_u16)
+    lin = (start_lin_i64 + tl.arange(0, BLOCK)).to(tl.uint32)
+    return fmix32_pair_keep_lin(lin, seed_u32, thresh_u16)
+
+
+@triton.jit
+def fmix32_pair_keep_row(
+    row_i64, col0, width, seed_u32, thresh_u16, BLOCK: tl.constexpr, EVEN_WIDTH: tl.constexpr
+):
+    """Half-cost paired-lane keep mask for row ``row_i64`` at even column offset ``col0``."""
+    if EVEN_WIDTH:
+        pidx = (row_i64 * (width // 2) + (col0 // 2) + tl.arange(0, BLOCK // 2)).to(tl.uint32)
+        h = fmix32(pidx ^ seed_u32)
+        return tl.interleave((h & 0xFFFF) >= thresh_u16, (h >> 16) >= thresh_u16)
+    lin = (row_i64 * width + col0 + tl.arange(0, BLOCK)).to(tl.uint32)
+    return fmix32_pair_keep_lin(lin, seed_u32, thresh_u16)
+
+
+@triton.jit
+def fmix32_pair_keep_2d(
+    rm_u32, col0, width: tl.constexpr, seed_u32, thresh_u16, BLOCK_C: tl.constexpr, EVEN_WIDTH: tl.constexpr
+):
+    """Half-cost paired-lane keep mask for 2D tile ``(rm_u32, col0 + [0..BLOCK_C))``."""
+    if EVEN_WIDTH:
+        rc_p = ((col0 >> 1) + tl.arange(0, BLOCK_C // 2)).to(tl.uint32)
+        pidx = rm_u32[:, None] * tl.full((), width // 2, dtype=tl.uint32) + rc_p[None, :]
+        h = fmix32(pidx ^ seed_u32)
+        return tl.interleave((h & 0xFFFF) >= thresh_u16, (h >> 16) >= thresh_u16)
+    rc = (col0 + tl.arange(0, BLOCK_C)).to(tl.uint32)
+    lin = rm_u32[:, None] * tl.full((), width, dtype=tl.uint32) + rc[None, :]
+    return fmix32_pair_keep_lin(lin, seed_u32, thresh_u16)
+
+
 def cpu_philox_mask(
     rows: int, width: int, drop_p: float, seed: int, *, base_row: int = 0
 ) -> torch.Tensor:
-    """Pure counter-keyed CPU dropout mask bit-identical to GPU ``fmix32`` and strictly invariant to ``base_row``."""
-    idx = (
+    """Pure counter-keyed CPU dropout mask bit-identical to GPU paired-lane ``fmix32`` and ``base_row``-invariant."""
+    lin = (
         torch.arange(base_row, base_row + rows, dtype=torch.int64)[:, None] * width
         + torch.arange(width, dtype=torch.int64)[None, :]
     )
-    x = (idx ^ (int(seed) & 0x7FFFFFFF)) & 0xFFFFFFFF
+    x = (((lin >> 1) & 0xFFFFFFFF) ^ (int(seed) & 0x7FFFFFFF)) & 0xFFFFFFFF
     x = ((x ^ (x >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
     x = ((x ^ (x >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
     x = (x ^ (x >> 16)) & 0xFFFFFFFF
-    return x >= drop_threshold_u32(drop_p)
+    u16 = torch.where((lin & 1) == 0, x & 0xFFFF, x >> 16)
+    return u16 >= drop_threshold_u16(drop_p)
 
 
-@triton.jit(do_not_specialize=["base_elem", "thresh_u32", "scale", "seed"])
+@triton.jit(do_not_specialize=["base_elem", "thresh_u16", "scale", "seed"])
 def _fmix_dropout_into_kernel(
     dst_ptr,
     src_ptr,
     n_elements,
     base_elem,
-    thresh_u32,
+    thresh_u16,
     scale,
     seed,
     ADD_TO_DST: tl.constexpr,
+    EVEN_START: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    start = pid * BLOCK
+    offs = start + tl.arange(0, BLOCK)
     mask = offs < n_elements
     x = tl.load(src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    h = fmix32((base_elem + offs).to(tl.uint32) ^ seed.to(tl.uint32))
-    y = tl.where(h >= thresh_u32.to(tl.uint32), x * scale, 0.0)
+    keep = fmix32_pair_keep_1d(base_elem + start, seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_START)
+    y = tl.where(keep, x * scale, 0.0)
     if ADD_TO_DST:
         y = tl.load(dst_ptr + offs, mask=mask, other=0.0).to(tl.float32) + y
     tl.store(dst_ptr + offs, y.to(dst_ptr.dtype.element_ty), mask=mask)
@@ -95,10 +154,11 @@ def _fmix_dropout_into(
         src,
         n,
         base_elem,
-        drop_threshold_u32(drop_p),
+        drop_threshold_u16(drop_p),
         float(scale),
         int(seed) & 0x7FFFFFFF,
         ADD_TO_DST=add_to_dst,
+        EVEN_START=(base_elem % 2 == 0),
         BLOCK=_DROP_BLOCK,
         num_warps=8,
     )

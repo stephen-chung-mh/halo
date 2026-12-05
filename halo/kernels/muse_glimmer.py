@@ -18,7 +18,7 @@ from halo.kernels.lora_epilogues import (
     stateless_dropout_add_,
     warm_lora_epilogue_kernels,
 )
-from halo.kernels.masked_lora import drop_threshold_u32, fmix32
+from halo.kernels.masked_lora import drop_threshold_u16, fmix32_pair_keep_row
 
 __all__ = [
     "centered_rmsnorm_bwd_dx",
@@ -60,7 +60,7 @@ def _single_pass_block(hidden: int) -> int:
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _centered_rmsnorm_fwd_1pass(
     x_ptr,
     w_ptr,
@@ -73,10 +73,11 @@ def _centered_rmsnorm_fwd_1pass(
     hidden,
     eps,
     base_row,
-    thresh_u32,
+    thresh_u16,
     drop_scale,
     drop_seed,
     HAS_DROP_OUT: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -89,13 +90,14 @@ def _centered_rmsnorm_fwd_1pass(
     y_dt = ((x * rstd) * (1.0 + w)).to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + row * stride_out + cols, y_dt, mask=mask)
     if HAS_DROP_OUT:
-        lin = ((base_row + row) * hidden + cols).to(tl.uint32)
-        keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+        keep = fmix32_pair_keep_row(
+            base_row + row, 0, hidden, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+        )
         yd_dt = tl.where(keep, y_dt.to(tl.float32) * drop_scale, 0.0).to(drop_out_ptr.dtype.element_ty)
         tl.store(drop_out_ptr + row * stride_drop + cols, yd_dt, mask=mask)
 
 
-@triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _centered_rmsnorm_fwd_with_rstd_1pass(
     x_ptr,
     w_ptr,
@@ -105,10 +107,11 @@ def _centered_rmsnorm_fwd_with_rstd_1pass(
     stride_out,
     hidden,
     base_row,
-    thresh_u32,
+    thresh_u16,
     drop_scale,
     drop_seed,
     HAS_DROPOUT: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -119,13 +122,14 @@ def _centered_rmsnorm_fwd_with_rstd_1pass(
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     y_dt = ((x * rstd) * (1.0 + w)).to(out_ptr.dtype.element_ty)
     if HAS_DROPOUT:
-        lin = ((base_row + row) * hidden + cols).to(tl.uint32)
-        keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+        keep = fmix32_pair_keep_row(
+            base_row + row, 0, hidden, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+        )
         y_dt = tl.where(keep, y_dt.to(tl.float32) * drop_scale, 0.0).to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + row * stride_out + cols, y_dt, mask=mask)
 
 
-@triton.jit(do_not_specialize=["dy_base_row", "dy_thresh_u32", "dy_drop_scale", "dy_drop_seed"])
+@triton.jit(do_not_specialize=["dy_base_row", "dy_thresh_u16", "dy_drop_scale", "dy_drop_seed"])
 def _centered_rmsnorm_bwd_dx_1pass(
     dy_ptr,
     x_ptr,
@@ -143,13 +147,14 @@ def _centered_rmsnorm_bwd_dx_1pass(
     stride_dx,
     hidden,
     dy_base_row,
-    dy_thresh_u32,
+    dy_thresh_u16,
     dy_drop_scale,
     dy_drop_seed,
     HAS_ADD: tl.constexpr,
     FROM_RESIDUAL: tl.constexpr,
     HAS_DY_ADD: tl.constexpr,
     DY_ADD_DROP: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -160,8 +165,9 @@ def _centered_rmsnorm_bwd_dx_1pass(
     if HAS_DY_ADD:
         da = tl.load(dy_add_ptr + row * stride_dy_add + cols, mask=mask, other=0.0).to(tl.float32)
         if DY_ADD_DROP:
-            lin = ((dy_base_row + row) * hidden + cols).to(tl.uint32)
-            keep = fmix32(lin ^ dy_drop_seed.to(tl.uint32)) >= dy_thresh_u32.to(tl.uint32)
+            keep = fmix32_pair_keep_row(
+                dy_base_row + row, 0, hidden, dy_drop_seed.to(tl.uint32), dy_thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+            )
             da = tl.where(keep, da * dy_drop_scale, 0.0)
         dy = (dy + da).to(dy_ptr.dtype.element_ty).to(tl.float32)
     x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
@@ -196,7 +202,7 @@ def _post_norm_res_fwd_1pass(
     tl.store(out_ptr + row * stride_out + cols, (res + normed).to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _post_norm_res_pre_norm_fwd_1pass(
     res_ptr,
     y_ptr,
@@ -214,7 +220,7 @@ def _post_norm_res_pre_norm_fwd_1pass(
     eps_post,
     eps_pre,
     base_row,
-    thresh_u32,
+    thresh_u16,
     drop_scale,
     drop_seed,
     USE_SAVED_RSTD: tl.constexpr,
@@ -222,6 +228,7 @@ def _post_norm_res_pre_norm_fwd_1pass(
     WRITE_H_NEXT: tl.constexpr,
     HAS_DROPOUT_NEXT: tl.constexpr,
     WRITE_H_NEXT_DROP: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -252,14 +259,16 @@ def _post_norm_res_pre_norm_fwd_1pass(
         h_next_dt = ((x_mid * rstd_pre) * (1.0 + w_pre)).to(h_next_ptr.dtype.element_ty)
         if WRITE_H_NEXT_DROP:
             tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask)
-            lin = ((base_row + row) * hidden + cols).to(tl.uint32)
-            keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+            keep = fmix32_pair_keep_row(
+                base_row + row, 0, hidden, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+            )
             h_drop_dt = tl.where(keep, h_next_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_drop_ptr.dtype.element_ty)
             tl.store(h_next_drop_ptr + row * stride_h_next_drop + cols, h_drop_dt, mask=mask)
         else:
             if HAS_DROPOUT_NEXT:
-                lin = ((base_row + row) * hidden + cols).to(tl.uint32)
-                keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+                keep = fmix32_pair_keep_row(
+                    base_row + row, 0, hidden, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+                )
                 h_next_dt = tl.where(keep, h_next_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_ptr.dtype.element_ty)
             tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask)
 
@@ -345,10 +354,11 @@ def centered_rmsnorm_fwd(
             hidden,
             eps,
             int(base_row),
-            drop_threshold_u32(drop_p) if has_drop_out else 0,
+            drop_threshold_u16(drop_p) if has_drop_out else 0,
             float(1.0 / (1.0 - drop_p)) if has_drop_out else 1.0,
             int(drop_seed) & 0x7FFFFFFF,
             HAS_DROP_OUT=has_drop_out,
+            EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
@@ -391,10 +401,11 @@ def centered_rmsnorm_recompute(
             out.stride(0),
             hidden,
             int(base_row),
-            drop_threshold_u32(drop_p),
+            drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
             int(drop_seed) & 0x7FFFFFFF,
             HAS_DROPOUT=has_drop,
+            EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
@@ -447,13 +458,14 @@ def centered_rmsnorm_bwd_dx(
             dx.stride(0),
             hidden,
             int(dy_add_base_row),
-            drop_threshold_u32(dy_add_drop_p) if dy_add_drop else 0,
+            drop_threshold_u16(dy_add_drop_p) if dy_add_drop else 0,
             float(1.0 / (1.0 - dy_add_drop_p)) if dy_add_drop else 1.0,
             int(dy_add_seed) & 0x7FFFFFFF,
             HAS_ADD=has_add,
             FROM_RESIDUAL=residual is not None,
             HAS_DY_ADD=has_dy_add,
             DY_ADD_DROP=dy_add_drop,
+            EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
@@ -545,7 +557,7 @@ def fused_post_norm_res_pre_norm_fwd(
             eps_post,
             eps_pre,
             int(base_row),
-            drop_threshold_u32(drop_p) if write_drop else 0,
+            drop_threshold_u16(drop_p) if write_drop else 0,
             float(1.0 / (1.0 - drop_p)) if write_drop else 1.0,
             int(drop_seed) & 0x7FFFFFFF,
             USE_SAVED_RSTD=False,
@@ -553,6 +565,7 @@ def fused_post_norm_res_pre_norm_fwd(
             WRITE_H_NEXT=True,
             HAS_DROPOUT_NEXT=False,
             WRITE_H_NEXT_DROP=write_drop,
+            EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
@@ -610,7 +623,7 @@ def fused_post_norm_res_pre_norm_recompute(
             0.0,
             0.0,
             int(base_row),
-            drop_threshold_u32(drop_p),
+            drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
             int(drop_seed) & 0x7FFFFFFF,
             USE_SAVED_RSTD=True,
@@ -618,6 +631,7 @@ def fused_post_norm_res_pre_norm_recompute(
             WRITE_H_NEXT=write_h_next,
             HAS_DROPOUT_NEXT=has_drop,
             WRITE_H_NEXT_DROP=False,
+            EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
@@ -1326,7 +1340,7 @@ def _attn_sigmoid_gate_fwd_kernel(
     tl.store(gated_out_ptr + row * stride_gated_out + cols, (a * sig).to(gated_out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _attn_sigmoid_gate_bwd_kernel(
     dgated_ptr,
     attn_ptr,
@@ -1340,18 +1354,20 @@ def _attn_sigmoid_gate_bwd_kernel(
     stride_dgate,
     width,
     base_row,
-    thresh_u32,
+    thresh_u16,
     drop_scale,
     drop_seed,
     WRITE_RECOMP_GATED: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Computes ``d_attn`` and ``d_gate`` (scattered directly into ``dqkvg``), overwriting ``dgated`` with recomputed
     ``attn * sigmoid(gate)`` (optionally ``fmix32``-dropped) when requested."""
     row = tl.program_id(0).to(tl.int64)
     col_block = tl.program_id(1).to(tl.int64)
-    cols = col_block * BLOCK + tl.arange(0, BLOCK)
+    col0 = col_block * BLOCK
+    cols = col0 + tl.arange(0, BLOCK)
     mask = cols < width
     dy = tl.load(dgated_ptr + row * stride_dgated + cols, mask=mask, other=0.0).to(tl.float32)
     a = tl.load(attn_ptr + row * stride_attn + cols, mask=mask, other=0.0).to(tl.float32)
@@ -1364,8 +1380,9 @@ def _attn_sigmoid_gate_bwd_kernel(
     if WRITE_RECOMP_GATED:
         recomp = (a * sig).to(dgated_ptr.dtype.element_ty)
         if HAS_DROPOUT:
-            lin = ((base_row + row) * width + cols).to(tl.uint32)
-            keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+            keep = fmix32_pair_keep_row(
+                base_row + row, col0, width, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+            )
             recomp = tl.where(keep, recomp.to(tl.float32) * drop_scale, 0.0).to(dgated_ptr.dtype.element_ty)
         tl.store(dgated_ptr + row * stride_dgated + cols, recomp, mask=mask)
 
@@ -1436,11 +1453,12 @@ def fused_attn_sigmoid_gate_bwd(
             d_gate_dest.stride(0),
             width,
             int(base_row),
-            drop_threshold_u32(drop_p),
+            drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
             int(drop_seed) & 0x7FFFFFFF,
             WRITE_RECOMP_GATED=recompute_gated_inplace,
             HAS_DROPOUT=has_drop,
+            EVEN_WIDTH=(width % 2 == 0),
             BLOCK=_ELEM_BLOCK,
             num_warps=8,
         )
@@ -1457,7 +1475,7 @@ def fused_attn_sigmoid_gate_bwd(
     return d_attn
 
 
-@triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _swiglu_packed_bwd_with_out_kernel(
     gate_up_ptr,
     dy_ptr,
@@ -1467,17 +1485,19 @@ def _swiglu_packed_bwd_with_out_kernel(
     stride_dgu,
     inter_dim,
     base_row,
-    thresh_u32,
+    thresh_u16,
     drop_scale,
     drop_seed,
     WRITE_SWIGLU_INPLACE: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
     GRADIENT: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     col_block = tl.program_id(1).to(tl.int64)
-    cols = col_block * BLOCK + tl.arange(0, BLOCK)
+    col0 = col_block * BLOCK
+    cols = col0 + tl.arange(0, BLOCK)
     mask = cols < inter_dim
     g = tl.load(gate_up_ptr + row * stride_gu + cols, mask=mask, other=0.0).to(tl.float32)
     u = tl.load(gate_up_ptr + row * stride_gu + inter_dim + cols, mask=mask, other=0.0).to(tl.float32)
@@ -1492,8 +1512,9 @@ def _swiglu_packed_bwd_with_out_kernel(
     if WRITE_SWIGLU_INPLACE:
         sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
         if HAS_DROPOUT:
-            lin = ((base_row + row) * inter_dim + cols).to(tl.uint32)
-            keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+            keep = fmix32_pair_keep_row(
+                base_row + row, col0, inter_dim, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+            )
             sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
         tl.store(dy_ptr + row * stride_dy + cols, sw, mask=mask)
 
@@ -1505,9 +1526,10 @@ def replay_dropped_swiglu_(
     rows, width = out.shape
     if out.is_cuda:
         _swiglu_packed_bwd_with_out_kernel[(rows, triton.cdiv(width, _ELEM_BLOCK))](
-            gate_up, out, out, gate_up.stride(0), width, width, width, 0, drop_threshold_u32(drop_p),
+            gate_up, out, out, gate_up.stride(0), width, width, width, 0, drop_threshold_u16(drop_p),
             1.0 / (1.0 - drop_p) if drop_p else 1.0, int(seed) & 0x7FFFFFFF,
-            WRITE_SWIGLU_INPLACE=True, HAS_DROPOUT=drop_p > 0.0, BLOCK=_ELEM_BLOCK, GRADIENT=False, num_warps=8,
+            WRITE_SWIGLU_INPLACE=True, HAS_DROPOUT=drop_p > 0.0, EVEN_WIDTH=(width % 2 == 0),
+            BLOCK=_ELEM_BLOCK, GRADIENT=False, num_warps=8,
         )
         return
     for start in range(0, rows, tile_rows):
@@ -1546,6 +1568,7 @@ def expand_swiglu_derivative_(gate_up: torch.Tensor, packed: torch.Tensor, tile_
                 0,
                 WRITE_SWIGLU_INPLACE=False,
                 HAS_DROPOUT=False,
+                EVEN_WIDTH=(width % 2 == 0),
                 BLOCK=_ELEM_BLOCK,
                 num_warps=8,
             )
@@ -1564,7 +1587,7 @@ def expand_swiglu_derivative_(gate_up: torch.Tensor, packed: torch.Tensor, tile_
         end = start
 
 
-@triton.jit(do_not_specialize=["rows", "base_row", "thresh_u32", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["rows", "base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _swiglu_packed_bwd_colmajor_kernel(
     gate_up_ptr,
     dy_ptr,
@@ -1575,17 +1598,19 @@ def _swiglu_packed_bwd_colmajor_kernel(
     stride_dgu,
     inter_dim,
     base_row,
-    thresh_u32,
+    thresh_u16,
     drop_scale,
     drop_seed,
     WRITE_SWIGLU_INPLACE: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_M: tl.constexpr,
 ):
     col_blk = tl.program_id(0).to(tl.int64)
     row_blk = tl.program_id(1).to(tl.int64)
-    cols = col_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    col0 = col_blk * BLOCK_N
+    cols = col0 + tl.arange(0, BLOCK_N)
     cmask = cols < inter_dim
     for r_i in tl.static_range(0, BLOCK_M):
         row = row_blk * BLOCK_M + r_i
@@ -1602,8 +1627,15 @@ def _swiglu_packed_bwd_colmajor_kernel(
             if WRITE_SWIGLU_INPLACE:
                 sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
                 if HAS_DROPOUT:
-                    lin = ((base_row + row) * inter_dim + cols).to(tl.uint32)
-                    keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+                    keep = fmix32_pair_keep_row(
+                        base_row + row,
+                        col0,
+                        inter_dim,
+                        drop_seed.to(tl.uint32),
+                        thresh_u16.to(tl.uint32),
+                        BLOCK_N,
+                        EVEN_WIDTH,
+                    )
                     sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
                 tl.store(dy_ptr + row * stride_dy + cols, sw, mask=cmask)
 
@@ -1636,11 +1668,12 @@ def fused_swiglu_packed_bwd_with_out(
                 d_gate_up.stride(0),
                 inter,
                 int(base_row),
-                drop_threshold_u32(drop_p),
+                drop_threshold_u16(drop_p),
                 float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
                 int(drop_seed) & 0x7FFFFFFF,
                 WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
                 HAS_DROPOUT=has_drop,
+                EVEN_WIDTH=(inter % 2 == 0),
                 BLOCK_N=1024,
                 BLOCK_M=4,
                 num_warps=4,
@@ -1656,11 +1689,12 @@ def fused_swiglu_packed_bwd_with_out(
             d_gate_up.stride(0),
             inter,
             int(base_row),
-            drop_threshold_u32(drop_p),
+            drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
             int(drop_seed) & 0x7FFFFFFF,
             WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
             HAS_DROPOUT=has_drop,
+            EVEN_WIDTH=(inter % 2 == 0),
             BLOCK=_ELEM_BLOCK,
             num_warps=8,
         )

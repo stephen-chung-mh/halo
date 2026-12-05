@@ -7,6 +7,7 @@ import torch
 
 from halo.kernels.masked_lora import (
     cpu_philox_mask,
+    drop_threshold_u16,
     fused_masked_lora_a_fwd,
     fused_masked_lora_dx_add_,
     fused_rmsnorm_masked_lora_da,
@@ -94,6 +95,20 @@ def test_masked_lora_empty_rows_and_independent_seeds():
     m1 = cpu_philox_mask(8, 32, 0.25, 11)
     m2 = cpu_philox_mask(8, 32, 0.25, 22)
     assert not torch.equal(m1, m2)
+
+
+def test_paired_lane_mask_odd_width_and_threshold():
+    assert drop_threshold_u16(0.0) == 0
+    assert drop_threshold_u16(1.0) == 0x10000
+    assert drop_threshold_u16(0.05) == 3277
+    for width in (32, 37):
+        full = cpu_philox_mask(15, width, 0.05, 4242, base_row=0)
+        top = cpu_philox_mask(7, width, 0.05, 4242, base_row=0)
+        bot = cpu_philox_mask(8, width, 0.05, 4242, base_row=7)
+        assert torch.equal(torch.cat((top, bot), dim=0), full)
+    big = cpu_philox_mask(128, 256, 0.05, 999)
+    drop_rate = 1.0 - big.float().mean().item()
+    assert abs(drop_rate - 0.05) < 0.01
 
 
 if __name__ == "__main__":
