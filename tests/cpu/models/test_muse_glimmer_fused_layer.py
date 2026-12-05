@@ -1057,5 +1057,22 @@ def test_interlayer_forward_sandwich_and_save_tier1_lora_h_false(monkeypatch):
     assert t_with - t_without == 4 * 3 * 1024 * 16 * 2
 
 
+def test_strided_stateless_dropout_add_parity():
+    torch.manual_seed(99)
+    rows, width, pad = 16, 64, 16
+    base = torch.randn(rows, width, dtype=torch.bfloat16)
+    src = torch.randn(rows, width, dtype=torch.bfloat16)
+    for base_row in (0, 7):
+        for p in (0.0, 0.05):
+            dst_c = base.clone()
+            dst_s_buf = torch.randn(rows, width + pad, dtype=torch.bfloat16)
+            dst_s_buf[:, :width].copy_(base)
+            sentinel = dst_s_buf[:, width:].clone()
+            stateless_dropout_add_(dst_c, src, p, 42, base_row=base_row)
+            stateless_dropout_add_(dst_s_buf[:, :width], src, p, 42, base_row=base_row)
+            torch.testing.assert_close(dst_s_buf[:, :width], dst_c, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(dst_s_buf[:, width:], sentinel, atol=0.0, rtol=0.0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

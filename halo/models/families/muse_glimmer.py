@@ -2296,7 +2296,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             del attn_out, attn_out_2d
 
         if use_o_aug:
-            o_drop_buf = fwd_arena.o_drop_buf if (fwd_arena is not None and not is_blackwell) else None
+            o_drop_buf = fwd_arena.o_drop_buf if fwd_arena is not None else None
             fused_drop_mm_fwd(
                 gated_attn,
                 lc.a_o,

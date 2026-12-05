@@ -237,6 +237,7 @@ def _stateless_dropout_2d_strided_kernel(
     thresh_u32,
     scale,
     seed,
+    ADD_TO_DST: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -246,6 +247,8 @@ def _stateless_dropout_2d_strided_kernel(
     x = tl.load(src_ptr + row * stride_src + cols, mask=mask, other=0.0).to(tl.float32)
     lin = ((base_row + row) * width + cols).to(tl.uint32)
     y = tl.where(fmix32(lin ^ seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32), x * scale, 0.0)
+    if ADD_TO_DST:
+        y = tl.load(dst_ptr + row * stride_dst + cols, mask=mask, other=0.0).to(tl.float32) + y
     tl.store(dst_ptr + row * stride_dst + cols, y.to(dst_ptr.dtype.element_ty), mask=mask)
 
 
@@ -285,6 +288,7 @@ def stateless_dropout(
             drop_threshold_u32(p),
             scale,
             int(seed) & 0x7FFFFFFF,
+            ADD_TO_DST=False,
             BLOCK=_ELEM_BLOCK,
             num_warps=8,
         )
@@ -347,8 +351,27 @@ def stateless_dropout_add_(
     """In-place fused ``dst += stateless_dropout(src, p, seed)`` with 0 saved mask bytes."""
     if p <= 0.0:
         return dst.add_(src)
-    src_c = src.contiguous()
     scale = 1.0 / (1.0 - p)
+    if dst.is_cuda and dst.ndim == 2 and (not dst.is_contiguous() or not src.is_contiguous()) and dst.stride(1) == 1:
+        src_2d = src if src.stride(1) == 1 else src.contiguous()
+        rows, width = dst.shape
+        grid = (rows, triton.cdiv(width, _ELEM_BLOCK))
+        _stateless_dropout_2d_strided_kernel[grid](
+            dst,
+            src_2d,
+            dst.stride(0),
+            src_2d.stride(0),
+            width,
+            int(base_row),
+            drop_threshold_u32(p),
+            scale,
+            int(seed) & 0x7FFFFFFF,
+            ADD_TO_DST=True,
+            BLOCK=_ELEM_BLOCK,
+            num_warps=8,
+        )
+        return dst
+    src_c = src.contiguous()
     if dst.is_cuda and dst.is_contiguous():
         n = dst.numel()
         base_elem = int(base_row) * (dst.shape[1] if dst.ndim == 2 else 1)
@@ -1442,6 +1465,7 @@ def warm_lora_epilogue_kernels(
     stateless_dropout_(x, 0.05, 1)
     x_strided = torch.zeros((1, hidden_size + 2 * lora_rank), device=device, dtype=dtype)[:, :hidden_size]
     stateless_dropout(x_strided, 0.05, 1)
+    stateless_dropout_add_(x_strided, y, 0.05, 1)
     stateless_dropout_add_(x, y, 0.05, 1)
     if inter >= _B128_GROUP and inter % _B128_GROUP == 0:
         sw_1, packed_1 = fused_glu_fwd_and_quant_b128(gu[:1])
