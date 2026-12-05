@@ -1850,6 +1850,38 @@ def _mlp_tiled_forward(
     return y_down, res_tuple, None, None, None
 
 
+def _accum_db_gu_tile(
+    d_gu_t: torch.Tensor,
+    hg_t: torch.Tensor,
+    hu_t: torch.Tensor,
+    inter: int,
+    r_g: int,
+    dt: torch.dtype,
+    d_b_gu: torch.Tensor | None,
+    d_b_g: torch.Tensor,
+    d_b_u: torch.Tensor,
+) -> None:
+    """Accumulate tiled ``(d_b_g, d_b_u)`` in fp32 via zero-copy batched ``bmm_fp32`` when contiguous."""
+    if d_b_gu is not None and d_gu_t.stride(1) == 1 and hg_t.dtype == dt and hu_t.dtype == dt:
+        rows = d_gu_t.shape[0]
+        dy_t = d_gu_t.as_strided((2, inter, rows), (inter, 1, d_gu_t.stride(0)))
+        if (
+            hg_t.untyped_storage().data_ptr() == hu_t.untyped_storage().data_ptr()
+            and hu_t.storage_offset() == hg_t.storage_offset() + r_g
+            and hg_t.stride(0) == hu_t.stride(0)
+            and hg_t.stride(0) >= 2 * r_g
+            and hg_t.stride(1) == 1
+            and hu_t.stride(1) == 1
+        ):
+            h_pair = hg_t.as_strided((2, rows, r_g), (r_g, hg_t.stride(0), 1))
+        else:
+            h_pair = torch.stack((hg_t, hu_t), dim=0)
+        bmm_fp32(dy_t, h_pair, out=d_b_gu)
+        return
+    mm_fp32(d_gu_t[:, :inter].t(), hg_t, out=d_b_g)
+    mm_fp32(d_gu_t[:, inter:].t(), hu_t, out=d_b_u)
+
+
 def _mlp_tiled_backward(
     h2: torch.Tensor,
     d_y_down: torch.Tensor,
@@ -2015,24 +2047,7 @@ def _mlp_tiled_backward(
                     hg_t, hu_t = h_gu_t[:, :r_g], h_gu_t[:, r_g:]
             elif has_saved_h_gu:
                 hg_t, hu_t = saved_h_g[t0:t1], saved_h_u[t0:t1]
-            if d_b_gu is not None and d_gu_t.stride(1) == 1 and hg_t.dtype == dt and hu_t.dtype == dt:
-                dy_t = d_gu_t.as_strided((2, inter, rows), (inter, 1, d_gu_t.stride(0)))
-                if (
-                    hg_t.untyped_storage().data_ptr() == hu_t.untyped_storage().data_ptr()
-                    and hu_t.storage_offset() == hg_t.storage_offset() + r_g
-                    and hg_t.stride(0) == hu_t.stride(0)
-                    and hg_t.stride(0) >= 2 * r_g
-                    and hg_t.stride(1) == 1
-                    and hu_t.stride(1) == 1
-                ):
-                    h_pair = hg_t.as_strided((2, rows, r_g), (r_g, hg_t.stride(0), 1))
-                else:
-                    h_pair = torch.stack((hg_t, hu_t), dim=0)
-                bmm_fp32(dy_t, h_pair, out=d_b_gu)
-                del dy_t, h_pair
-            else:
-                mm_fp32(d_gu_t[:, :inter].t(), hg_t, out=d_b_g)
-                mm_fp32(d_gu_t[:, inter:].t(), hu_t, out=d_b_u)
+            _accum_db_gu_tile(d_gu_t, hg_t, hu_t, inter, r_g, dt, d_b_gu, d_b_g, d_b_u)
             mm_fp32(dh_gu_t.t(), h2_t, out=d_a_gu)
             del d_gu_t, dh_gu_t, hg_t, hu_t
         else:
@@ -2047,24 +2062,7 @@ def _mlp_tiled_backward(
                 hg_t, hu_t = fused_masked_lora_a_fwd(
                     h2_t, (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
                 )
-            if d_b_gu is not None and d_gu_t.stride(1) == 1 and hg_t.dtype == dt and hu_t.dtype == dt:
-                dy_t = d_gu_t.as_strided((2, inter, rows), (inter, 1, d_gu_t.stride(0)))
-                if (
-                    hg_t.untyped_storage().data_ptr() == hu_t.untyped_storage().data_ptr()
-                    and hu_t.storage_offset() == hg_t.storage_offset() + r_g
-                    and hg_t.stride(0) == hu_t.stride(0)
-                    and hg_t.stride(0) >= 2 * r_g
-                    and hg_t.stride(1) == 1
-                    and hu_t.stride(1) == 1
-                ):
-                    h_pair = hg_t.as_strided((2, rows, r_g), (r_g, hg_t.stride(0), 1))
-                else:
-                    h_pair = torch.stack((hg_t, hu_t), dim=0)
-                bmm_fp32(dy_t, h_pair, out=d_b_gu)
-                del dy_t, h_pair
-            else:
-                mm_fp32(d_gu_t[:, :inter].t(), hg_t, out=d_b_g)
-                mm_fp32(d_gu_t[:, inter:].t(), hu_t, out=d_b_u)
+            _accum_db_gu_tile(d_gu_t, hg_t, hu_t, inter, r_g, dt, d_b_gu, d_b_g, d_b_u)
             dag_t, dau_t = fused_rmsnorm_masked_lora_da(
                 h2_t,
                 (d_hg_t, d_hu_t),
@@ -3461,8 +3459,17 @@ def _build_text_model_forward(original):
             if all(t == TIER_FULL_SAVE for t in tiers_inv):
                 tiers = tiers_inv
             else:
+                # Escalate to SWA FA replay only when attention-kept Tier-1 still overflows (Tier-2/3 layers),
+                # when partial-tile replay elimination caps Tier-0 (max_tier0 == 0), or when host offload is off;
+                # never drop SWA outputs (~6 ms/GiB) just to buy zero-replay offloaded Tier-0 upgrades (~0.2 ms/GiB).
+                need_swa_recomp = (
+                    any(t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers_inv)
+                    or (max_tier0 == 0)
+                    or (not activation_offload_enabled())
+                )
                 swa_fa_recompute = (
-                    isinstance(attn_fn, (_DirectFlashAttn3, _DirectFlashAttn4))
+                    need_swa_recomp
+                    and isinstance(attn_fn, (_DirectFlashAttn3, _DirectFlashAttn4))
                     and tokens >= 16384
                     and env_flag("HALO_MUSE_GLIMMER_SWA_FA_RECOMPUTE", True)
                 )
