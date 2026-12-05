@@ -171,6 +171,23 @@ def uses_muse_glimmer_fused_layer() -> bool:
     return env_flag("HALO_MUSE_GLIMMER_FUSED_LAYER", True)
 
 
+def _invert_post_mlp(weight: torch.Tensor, dtype: torch.dtype) -> bool:
+    if dtype not in _SUPPORTED_DTYPES or not env_flag("HALO_MUSE_GLIMMER_INVERT_POST_MLP"):
+        return False
+    if weight.requires_grad or weight.is_meta or weight.is_inference() or weight.numel() == 0:
+        return False
+    key = (weight._version, weight.data_ptr(), weight.dtype, weight.device, weight.shape, weight.stride())
+    cached = getattr(weight, "_halo_post_mlp_gain_check", None)
+    if cached is None or cached[0] != key:
+        if weight.is_cuda and torch.cuda.is_current_stream_capturing():
+            return False
+        gain = 1.0 + weight.detach().float()
+        eligible = bool((torch.isfinite(gain) & (gain.abs() >= 0.05)).all().item())
+        cached = (key, eligible)
+        weight._halo_post_mlp_gain_check = cached
+    return cached[1]
+
+
 def _remat_tier_override() -> int | None:
     raw = (env_str("HALO_MUSE_GLIMMER_REMAT_TIER", "auto") or "auto").strip().lower()
     if raw in ("", "auto"):
@@ -451,6 +468,8 @@ def _bind_layer_or_reason(layer: nn.Module, x_dtype: torch.dtype) -> tuple[_Laye
             and c_binding.lora_q.a.data_ptr() == c_ptrs[2]
             and c_binding.lora_d.b.data_ptr() == c_ptrs[3]
             and not c_binding.w_in.requires_grad
+            and c_binding.w_post_ff is layer.post_feedforward_layernorm.weight
+            and not c_binding.w_post_ff.requires_grad
             and c_binding.lora_q.a.requires_grad
         ):
             return c_binding, None
@@ -577,6 +596,7 @@ def resolve_layer_tiers(
     available_bytes: int,
     lora_rank: int = 64,
     override: int | None = None,
+    invertible_post_mlp: frozenset[int] = frozenset(),
 ) -> list[int]:
     """Select per-layer rematerialization tier (0..3) maximizing FLOPs saved per activation byte within
     ``available_bytes``, prioritizing full-attention (NoPE) layers for attention retention."""
@@ -617,9 +637,11 @@ def resolve_layer_tiers(
     full_indices = [i for i in range(num_layers) if layer_types[i] == "full_attention"]
     local_indices = [i for i in range(num_layers) if layer_types[i] != "full_attention"]
     for i in (*full_indices, *local_indices):
-        if tiers[i] == TIER_DOWN_EXEMPT_CKPT and used + delta_21 <= available_bytes:
+        # Every next fused layer saves its input. The final output has no guaranteed decoder owner.
+        cost = delta_21 - (bytes_h if i + 1 < num_layers and i in invertible_post_mlp else 0)
+        if tiers[i] == TIER_DOWN_EXEMPT_CKPT and used + cost <= available_bytes:
             tiers[i] = TIER_ATTN_KEPT_DOWN_EXEMPT
-            used += delta_21
+            used += cost
 
     # Step 3: upgrade to Tier 0 (0% recomputation) while headroom remains.
     delta_10 = b0 - b1
@@ -988,6 +1010,12 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
 
         x_out, rstd_post_ff = fused_post_norm_res_fwd(x_mid, y_down, binding.w_post_ff, binding.eps_post_ff)
         del x_mid
+        ctx.invert_post_ff = keep_attn and _invert_post_mlp(binding.w_post_ff, dt)
+        down_state = x_out if ctx.invert_post_ff else y_down
+        del y_down
+        if ctx.invert_post_ff:
+            # Autograd checks for in-place changes to the frozen gain before using it as a divisor.
+            extra_attn += (binding.w_post_ff,)
 
         ctx.binding = binding
         ctx.attn_fn = attn_fn
@@ -1010,7 +1038,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 x_2d,
                 a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
                 cos_s, sin_s,
-                y_o, gate_pre, y_down, gate_up,
+                y_o, gate_pre, down_state, gate_up,
                 rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
                 h_q, h_k, h_v, h_o, h_g, h_u, h_d,
                 *extra_attn,
@@ -1021,7 +1049,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 x_2d,
                 a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
                 cos_s, sin_s,
-                y_o, gate_pre, y_down,
+                y_o, gate_pre, down_state,
                 rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
                 h_q, h_k, h_v, h_o,
                 *extra_attn,
@@ -1032,10 +1060,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 x_2d,
                 a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
                 cos_s, sin_s,
-                y_down, rstd_post_ff,
+                down_state, rstd_post_ff,
             )
         else:
-            del gate_up, h_g, h_u, h_d, y_down, rstd_post_ff
+            del gate_up, h_g, h_u, h_d, down_state, rstd_post_ff
             ctx.save_for_backward(
                 x_2d,
                 a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
@@ -1060,6 +1088,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         k_cols = binding.n_kv_heads * binding.head_dim
         inter = binding.inter_dim
         saved = ctx.saved_tensors
+        post_ff_weight = binding.w_post_ff
+        if ctx.invert_post_ff:
+            post_ff_weight = saved[-1]
+            saved = saved[:-1]
         x_2d = saved[0]
         a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d = saved[1:15]
         cos_s, sin_s = saved[15], saved[16]
@@ -1074,7 +1106,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
 
         if tier == TIER_FULL_SAVE:
             (
-                y_o, gate_pre, y_down, gate_up,
+                y_o, gate_pre, down_state, gate_up,
                 rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
                 h_q, h_k, h_v, h_o, h_g, h_u, h_d,
                 q_leaf, k_leaf, v_leaf, attn_out, attn_lse,
@@ -1084,7 +1116,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
         elif tier == TIER_ATTN_KEPT_DOWN_EXEMPT:
             (
-                y_o, gate_pre, y_down,
+                y_o, gate_pre, down_state,
                 rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
                 h_q, h_k, h_v, h_o,
                 q_leaf, k_leaf, v_leaf, attn_out, attn_lse,
@@ -1154,13 +1186,18 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 del swiglu_re
                 _, rstd_post_ff = centered_rmsnorm_fwd(y_down, binding.w_post_ff, binding.eps_post_ff)
 
+            down_state = y_down
+            del y_down
+
         # Local tensor names now cover every remaining reader. Retained traversals keep the context's saves.
         del saved
         ctx.maybe_clear_saved_tensors()
 
         # --- 1 & 2. Post-FF RMSNorm + down_proj + SwiGLU + gate/up backward ---
-        d_y_down = centered_rmsnorm_bwd_dx(dx_out, y_down, binding.w_post_ff, rstd_post_ff)
-        del y_down, rstd_post_ff
+        d_y_down = centered_rmsnorm_bwd_dx(
+            dx_out, down_state, post_ff_weight, rstd_post_ff, residual=x_mid if ctx.invert_post_ff else None
+        )
+        del down_state, rstd_post_ff
 
         if use_tiled_mlp:
             d_h2, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d = _mlp_tiled_backward(
@@ -1671,13 +1708,16 @@ def _build_text_model_forward(original):
         )
         layer_types = self.config.layer_types[: len(layers)]
         override = _remat_tier_override()
+        invertible_post_mlp = frozenset(
+            i for i, binding in enumerate(bindings[:-1]) if _invert_post_mlp(binding.w_post_ff, hidden_states.dtype)
+        )
 
         def plan_for_bytes(available: int) -> list[int]:
             return resolve_layer_tiers(
                 len(layers), layer_types, tokens=tokens, hidden_size=hidden, q_dim=q_dim, kv_dim=kv_dim,
                 inter_dim=b0.inter_dim, n_q_heads=b0.n_q_heads, element_size=hidden_states.element_size(),
                 available_bytes=max(0, available), lora_rank=max(b0.lora_q.a.shape[0], b0.lora_g.a.shape[0]),
-                override=override,
+                override=override, invertible_post_mlp=invertible_post_mlp,
             )
 
         tiers = plan_for_bytes(avail_bytes)

@@ -78,13 +78,16 @@ def _centered_rmsnorm_bwd_dx_1pass(
     w_ptr,
     rstd_ptr,
     add_ptr,
+    residual_ptr,
     dx_ptr,
     stride_dy,
     stride_x,
     stride_add,
+    stride_residual,
     stride_dx,
     hidden,
     HAS_ADD: tl.constexpr,
+    FROM_RESIDUAL: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -95,8 +98,14 @@ def _centered_rmsnorm_bwd_dx_1pass(
     x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     dy_w = dy * (1.0 + w)
-    coeff = rstd * rstd * rstd * (tl.sum(dy_w * x, axis=0) / hidden)
-    dx = dy_w * rstd - x * coeff
+    if FROM_RESIDUAL:
+        mid = tl.load(residual_ptr + row * stride_residual + cols, mask=mask, other=0.0).to(tl.float32)
+        u = (x - mid) / tl.where(mask, 1.0 + w, 1.0)
+        u = u * tl.rsqrt(tl.maximum(tl.sum(u * u, axis=0) / hidden, 1.0))
+        dx = rstd * (dy_w - u * (tl.sum(dy_w * u, axis=0) / hidden))
+    else:
+        coeff = rstd * rstd * rstd * (tl.sum(dy_w * x, axis=0) / hidden)
+        dx = dy_w * rstd - x * coeff
     if HAS_ADD:
         dx = dx + tl.load(add_ptr + row * stride_add + cols, mask=mask, other=0.0).to(tl.float32)
     tl.store(dx_ptr + row * stride_dx + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
@@ -273,35 +282,48 @@ def centered_rmsnorm_recompute(
 
 
 def centered_rmsnorm_bwd_dx(
-    dy: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rstd: torch.Tensor, add_to: torch.Tensor | None = None
+    dy: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rstd: torch.Tensor, add_to: torch.Tensor | None = None,
+    *, residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``dx`` (or ``add_to + dx`` when ``add_to`` is given) for centered ``1 + w`` RMSNorm."""
+    """Centered RMSNorm input gradient. With a residual, x holds the rounded output of the residual addition."""
     rows, hidden = x.shape
     if x.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
+        if residual is not None:
+            x, dy, residual = x.contiguous(), dy.contiguous(), residual.contiguous()
         dx = torch.empty_like(x)
         has_add = add_to is not None
         add_arg = add_to if has_add else x
+        residual_arg = residual if residual is not None else x
         _centered_rmsnorm_bwd_dx_1pass[(rows,)](
             dy,
             x,
-            weight,
-            rstd,
+            weight.contiguous(),
+            rstd.contiguous(),
             add_arg,
+            residual_arg,
             dx,
             dy.stride(0),
             x.stride(0),
             add_arg.stride(0),
+            residual_arg.stride(0),
             dx.stride(0),
             hidden,
             HAS_ADD=has_add,
+            FROM_RESIDUAL=residual is not None,
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
         return dx
     xf = x.float()
-    dy_w = dy.float() * (1.0 + weight.float())
-    coeff = (rstd * rstd * rstd * (dy_w * xf).mean(-1)).unsqueeze(-1)
-    dx = (dy_w * rstd.unsqueeze(-1) - xf * coeff).to(x.dtype)
+    scale = 1.0 + weight.float()
+    dy_w = dy.float() * scale
+    if residual is not None:
+        u = (xf - residual.float()) / scale
+        u = u * u.square().mean(-1, keepdim=True).clamp_min(1.0).rsqrt()
+        dx = (rstd.unsqueeze(-1) * (dy_w - u * (dy_w * u).mean(-1, keepdim=True))).to(x.dtype)
+    else:
+        coeff = (rstd * rstd * rstd * (dy_w * xf).mean(-1)).unsqueeze(-1)
+        dx = (dy_w * rstd.unsqueeze(-1) - xf * coeff).to(x.dtype)
     return dx if add_to is None else add_to + dx
 
 
@@ -316,7 +338,7 @@ def fused_post_norm_res_fwd(
         _post_norm_res_fwd_1pass[(rows,)](
             residual,
             y,
-            weight,
+            weight.contiguous(),
             out,
             rstd,
             residual.stride(0),
