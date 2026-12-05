@@ -3,6 +3,8 @@ on the modules below it, and packed-document re-injection for families whose for
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import inspect
 from abc import ABC, abstractmethod
@@ -10,6 +12,25 @@ from abc import ABC, abstractmethod
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 _STASH_ATTR = "_halo_packed_position_ids"
+_no_position_restart: contextvars.ContextVar[bool] = contextvars.ContextVar("_halo_no_position_restart", default=False)
+
+
+def is_position_restart_disabled() -> bool:
+    """True when the caller certified on CPU that ``position_ids`` were not supplied (so monotonic 0..S-1)."""
+    return _no_position_restart.get()
+
+
+@contextlib.contextmanager
+def no_position_restart_context(*, enabled: bool):
+    """Avoid a Layer-0 CUDA stream sync in ``positions_restart`` for padded batches without ``position_ids``."""
+    if not enabled:
+        yield
+        return
+    token = _no_position_restart.set(True)
+    try:
+        yield
+    finally:
+        _no_position_restart.reset(token)
 
 
 def get_stashed_position_ids(module):
@@ -102,7 +123,7 @@ def install_packed_position_ids_injection(modeling_module, owner_cls, stash_targ
         return False
     if not forward_names_position_ids(owner_cls):
         raise RuntimeError(
-            f"{owner_cls.__qualname__}.forward takes no position_ids parameter, so the stash that keeps a packed row's "
+            f"{owner_cls.__qualname__}.forward takes no position_ids parameter, so the stash keeping a packed row's "
             f"documents apart would read None: re-derive the patch on this release's forward."
         )
     registry = modeling_module.ALL_ATTENTION_FUNCTIONS

@@ -4,6 +4,7 @@ metrics, folded across the world once per log."""
 import functools
 import inspect
 import logging
+from collections.abc import Mapping
 from functools import cached_property
 from types import SimpleNamespace
 from typing import ClassVar
@@ -25,6 +26,7 @@ from halo.kernels.fused_linear_ce import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.attention.packed_position_ids import no_position_restart_context
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.head_transform import HeadTransform, resolve_head_transform
 from halo.models.introspection.module_tree import hidden_state_backbone
@@ -85,7 +87,15 @@ def _replace_chunked_nll_loss_type(training_args) -> None:
 
 @torch.no_grad()
 def _record_loss_metrics(
-    metrics: WorldMetrics, outputs, inputs, labels, cp_shard: tuple[int, int] | None, *, training: bool
+    metrics: WorldMetrics,
+    outputs,
+    inputs,
+    labels,
+    cp_shard: tuple[int, int] | None,
+    *,
+    training: bool,
+    valid_tokens_hint: int | None = None,
+    attended_tokens_hint: int | None = None,
 ) -> None:
     """No collective and no host read. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
     a non-final rank's last position then predicts the next chunk's first token, as in the loss."""
@@ -101,13 +111,19 @@ def _record_loss_metrics(
         metrics.fraction("mean_token_accuracy", ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum(), tokens)
         metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
     elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
-        targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
-        tokens = (targets != LABEL_IGNORE_INDEX).sum()
+        if valid_tokens_hint is not None and cp_shard is None:
+            tokens = valid_tokens_hint
+        else:
+            targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
+            tokens = (targets != LABEL_IGNORE_INDEX).sum()
         metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
-    attention_mask = inputs.get("attention_mask")
-    attended = attention_mask.sum() if attention_mask is not None else inputs["input_ids"].numel()
+    if attended_tokens_hint is not None:
+        attended = attended_tokens_hint
+    else:
+        attention_mask = inputs.get("attention_mask")
+        attended = attention_mask.sum() if attention_mask is not None else inputs["input_ids"].numel()
     metrics.sum("attended_tokens", attended * int(training))
 
     aux_loss = getattr(outputs, "aux_loss", None)
@@ -129,6 +145,8 @@ def _record_loss_metrics(
 
 
 _AUTO_MICROBATCH_DEFAULT_MAX_TOKENS = 8192
+_AUTO_MICROBATCH_LARGE_VRAM_MAX_TOKENS = 16384
+_AUTO_MICROBATCH_LARGE_VRAM_BYTES = 150 * (1024**3)
 _AUTO_MICROBATCH_FORBIDDEN_KEYS = frozenset(
     {
         TREE_ATTENTION_KEY,
@@ -145,7 +163,7 @@ _AUTO_MICROBATCH_FORBIDDEN_KEYS = frozenset(
 )
 
 
-def _auto_microbatch_max_tokens() -> int | None:
+def _auto_microbatch_max_tokens(device: torch.device | None = None) -> int | None:
     if not env_flag("HALO_SFT_AUTO_MICROBATCH", True):
         return None
     raw = (env_str("HALO_SFT_AUTO_MICROBATCH_MAX_TOKENS", "") or "").strip()
@@ -155,6 +173,12 @@ def _auto_microbatch_max_tokens() -> int | None:
             return val if val > 0 else None
         except ValueError:
             pass
+    if (
+        device is not None
+        and device.type == "cuda"
+        and torch.cuda.get_device_properties(device).total_memory >= _AUTO_MICROBATCH_LARGE_VRAM_BYTES
+    ):
+        return _AUTO_MICROBATCH_LARGE_VRAM_MAX_TOKENS
     return _AUTO_MICROBATCH_DEFAULT_MAX_TOKENS
 
 
@@ -217,11 +241,103 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self._cpu_sft_prep_cache = None
+        self._cpu_sft_prep_ring: list[tuple[torch.Tensor, torch.cuda.Event]] = []
         self._fused_sft_projected_cache: dict[
             int, tuple[torch.nn.Module, object, torch.nn.Module, torch.nn.Module, ProjectedModel | None]
         ] = {}
         self._fused_head_transforms: dict[int, HeadTransform] = {}
         self._warm_fused_sft_head()
+
+    def _stage_cpu_active_indices(self, dev: torch.device, active_cpu: torch.Tensor) -> torch.Tensor:
+        """Transfer precomputed 1D active shifted indices to ``dev`` via one async pinned DMA on CUDA."""
+        n = int(active_cpu.numel())
+        if n == 0:
+            return torch.empty(0, dtype=torch.long, device=dev)
+        if dev.type != "cuda":
+            return active_cpu.to(dev)
+        ring = getattr(self, "_cpu_sft_prep_ring", None)
+        if ring is None:
+            ring = self._cpu_sft_prep_ring = []
+        chosen = next((idx for idx, (_, done_event) in enumerate(ring) if done_event.query()), None)
+        if chosen is None:
+            if len(ring) < 8:
+                ring.append((torch.empty(max(n, 16384), dtype=torch.long, pin_memory=True), torch.cuda.Event()))
+                chosen = len(ring) - 1
+            else:
+                chosen = 0
+                ring[0][1].synchronize()
+        pinned, done_event = ring[chosen]
+        if pinned.numel() < n:
+            pinned = torch.empty(max(n, pinned.numel() * 2), dtype=torch.long, pin_memory=True)
+            ring[chosen] = (pinned, done_event)
+        view = pinned[:n]
+        view.copy_(active_cpu)
+        active_dev = view.to(dev, non_blocking=True)
+        done_event.record(torch.cuda.current_stream(dev))
+        if chosen != len(ring) - 1:
+            ring.append(ring.pop(chosen))
+        return active_dev
+
+    def _prepare_inputs(self, inputs):
+        """Precompute supervised indices and mask metadata on CPU before H2D to avoid GPU ``nonzero``/.all() syncs."""
+        cpu_meta = None
+        args = getattr(self, "args", None)
+        if (
+            fused_sft_head_enabled()
+            and torch.cuda.is_available()
+            and not getattr(args, "use_cpu", False)
+            and not getattr(args, "use_liger_kernel", False)
+            and not getattr(args, "torch_compile", False)
+            and not self.parallelism_config.is_cp_mode
+            and not self.LOSS_READS_LOGITS
+            and isinstance(inputs, Mapping)
+            and inputs.get(TREE_ATTENTION_KEY) is None
+        ):
+            labels_cpu = inputs.get("labels")
+            if (
+                isinstance(labels_cpu, torch.Tensor)
+                and labels_cpu.device.type == "cpu"
+                and labels_cpu.ndim == 2
+                and labels_cpu.size(1) >= 2
+            ):
+                active_cpu = (labels_cpu[:, 1:].reshape(-1) != LABEL_IGNORE_INDEX).nonzero(as_tuple=False).squeeze(-1)
+                attn_cpu = inputs.get("attention_mask")
+                all_ones_mask = False
+                attended_int = None
+                if (
+                    isinstance(attn_cpu, torch.Tensor)
+                    and attn_cpu.device.type == "cpu"
+                    and attn_cpu.ndim == 2
+                    and (attn_cpu.dtype == torch.bool or not attn_cpu.is_floating_point())
+                    and (attn_cpu != 1).nonzero(as_tuple=False).size(0) == 0
+                ):
+                    all_ones_mask = True
+                    attended_int = int(attn_cpu.numel())
+                cpu_meta = (labels_cpu.shape, active_cpu, int(active_cpu.numel()), attended_int, all_ones_mask)
+
+        prepared = super()._prepare_inputs(inputs)
+        if cpu_meta is not None and isinstance(prepared, Mapping):
+            labels_shape, active_cpu, valid_int, attended_int, all_ones_mask = cpu_meta
+            labels_dev = prepared.get("labels")
+            if isinstance(labels_dev, torch.Tensor) and labels_dev.shape == labels_shape:
+                active_dev = self._stage_cpu_active_indices(labels_dev.device, active_cpu)
+                attn_dev = prepared.get("attention_mask")
+                self._cpu_sft_prep_cache = (
+                    labels_dev,
+                    labels_dev._version,
+                    attn_dev,
+                    attn_dev._version if isinstance(attn_dev, torch.Tensor) else None,
+                    active_dev,
+                    valid_int,
+                    attended_int,
+                    all_ones_mask,
+                )
+            else:
+                self._cpu_sft_prep_cache = None
+        else:
+            self._cpu_sft_prep_cache = None
+        return prepared
 
     @property
     def _fused_forward_redirection(self) -> _ForwardRedirection:
@@ -262,6 +378,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if (
             not fused_sft_head_enabled()
             or args is None
+            or (getattr(args, "use_cpu", False) and env_str("HALO_FUSED_SFT_HEAD", "") == "")
             or getattr(args, "use_liger_kernel", False)
             or self.LOSS_READS_LOGITS
             or getattr(self, "aux_loss_enabled", False)
@@ -313,17 +430,27 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         return None if entry is None else entry[2]
 
     def _fused_sft_head_forward(
-        self, projected: ProjectedModel, labels: torch.Tensor, num_items_in_batch, **backbone_inputs
+        self,
+        projected: ProjectedModel,
+        labels: torch.Tensor,
+        num_items_in_batch,
+        *,
+        cached_active_indices: torch.Tensor | None = None,
+        no_pos_restart: bool = False,
+        **backbone_inputs,
     ):
         bump_forward_generation()
-        # Precompute active shifted positions before enqueuing the backbone so CUDA nonzero never drains the
-        # full decoder forward launch queue mid-step.
-        active_indices = (
-            torch.nonzero(labels[:, 1:].reshape(-1) != LABEL_IGNORE_INDEX, as_tuple=False).squeeze(-1)
-            if labels.ndim == 2 and labels.shape[1] > 1
-            else None
-        )
-        hidden = projected.backbone(**{**backbone_inputs, "use_cache": False}).last_hidden_state
+        # Reuse CPU-staged active indices when available; else precompute before backbone launch queue.
+        if cached_active_indices is not None:
+            active_indices = cached_active_indices
+        else:
+            active_indices = (
+                torch.nonzero(labels[:, 1:].reshape(-1) != LABEL_IGNORE_INDEX, as_tuple=False).squeeze(-1)
+                if labels.ndim == 2 and labels.shape[1] > 1
+                else None
+            )
+        with no_position_restart_context(enabled=no_pos_restart):
+            hidden = projected.backbone(**{**backbone_inputs, "use_cache": False}).last_hidden_state
         head_proj = projected.head.projector()
         loss, token_acc = fused_linear_cross_entropy(
             hidden,
@@ -334,8 +461,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             hidden_scale=head_proj.transform.hidden_scale,
             logit_scale=head_proj.transform.logit_scale,
             softcap=head_proj.transform.softcap,
+            vocab_cut=head_proj.transform.vocab_size,
             return_token_accuracy=True,
             active_indices=active_indices,
+            active_indices_strictly_increasing=True,
         )
         if self.model_accepts_loss_kwargs and num_items_in_batch is not None and self.args.average_tokens_across_devices:
             if self.args.n_gpu > 1:
@@ -372,6 +501,22 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._pad_to_cp_multiple(inputs)
         # Set aside: HF pops the labels under a label smoother or a compute_loss_func.
         labels = inputs.get("labels")
+        prep = getattr(self, "_cpu_sft_prep_cache", None)
+        cached_active = None
+        valid_hint = None
+        attended_hint = None
+        all_ones_mask = False
+        if prep is not None and labels is not None and prep[0] is labels and prep[1] == labels._version:
+            cached_active = prep[4]
+            valid_hint = prep[5]
+            attn_now = inputs.get("attention_mask")
+            if (
+                attn_now is prep[2]
+                and isinstance(attn_now, torch.Tensor)
+                and attn_now._version == prep[3]
+            ):
+                attended_hint = prep[6]
+                all_ones_mask = bool(prep[7])
         if cp_shard is not None:
             # No num_items_in_batch: per-token loss scaling is wrong under CP.
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
@@ -383,6 +528,15 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             unwrapped_model, projected = fused_target
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
             backbone_inputs = {k: v for k, v in inputs.items() if k != "labels"}
+            drop_mask = (
+                all_ones_mask
+                and backbone_inputs.get("position_ids") is None
+                and backbone_inputs.get("pixel_values") is None
+                and backbone_inputs.get("pixel_values_videos") is None
+                and backbone_inputs.get("mm_encoder_outputs") is None
+            )
+            if drop_mask:
+                backbone_inputs["attention_mask"] = None
             effective_num_items = (
                 num_items_in_batch
                 if (self.model_accepts_loss_kwargs or getattr(self, "_auto_microbatch_active", False))
@@ -393,6 +547,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 projected=projected,
                 labels=labels,
                 num_items_in_batch=effective_num_items,
+                cached_active_indices=cached_active,
+                no_pos_restart=drop_mask or backbone_inputs.get("position_ids") is None,
             )
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
                 outputs = self._fused_forward_redirection(
@@ -412,14 +568,22 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
         _record_loss_metrics(
-            self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
+            self._loss_metrics["train" if training else "eval"],
+            outputs,
+            inputs,
+            labels,
+            cp_shard,
+            training=training,
+            valid_tokens_hint=valid_hint,
+            attended_tokens_hint=attended_hint,
         )
         return (loss, outputs) if return_outputs else loss
 
     def _can_auto_microbatch(self, model, inputs: dict) -> tuple[int, int] | None:
         if model is None:
             return None
-        max_tokens = _auto_microbatch_max_tokens()
+        device = getattr(getattr(self, "accelerator", None), "device", None)
+        max_tokens = _auto_microbatch_max_tokens(device)
         if max_tokens is None:
             return None
         config = self.parallelism_config
@@ -452,9 +616,15 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             return super()._run_training_step(model, inputs, num_items_in_batch)
         micro_bs, batch = plan
         model.train()
-        inputs = self._prepare_inputs(inputs)
-        full_labels = inputs["labels"]
-        full_active = (full_labels[:, 1:] != LABEL_IGNORE_INDEX).sum().clamp_min(1)
+        raw_labels = inputs["labels"]
+        slice_on_cpu = isinstance(raw_labels, torch.Tensor) and raw_labels.device.type == "cpu"
+        if slice_on_cpu:
+            full_active_int = max(1, int((raw_labels[:, 1:] != LABEL_IGNORE_INDEX).nonzero(as_tuple=False).size(0)))
+            full_active = float(full_active_int)
+        else:
+            inputs = self._prepare_inputs(inputs)
+            full_labels = inputs["labels"]
+            full_active = (full_labels[:, 1:] != LABEL_IGNORE_INDEX).sum().clamp_min(1)
         if num_items_in_batch is not None and self.model_accepts_loss_kwargs:
             effective_num_items = num_items_in_batch
             scale_by_grad_accum = False
@@ -468,13 +638,20 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         try:
             for start in range(0, batch, micro_bs):
                 micro_inputs = _slice_batch_inputs(inputs, start, min(start + micro_bs, batch))
+                if slice_on_cpu:
+                    micro_inputs = self._prepare_inputs(micro_inputs)
                 with self.compute_loss_context_manager():
                     if use_fused or self.model_accepts_loss_kwargs:
                         micro_loss = self.compute_loss(model, micro_inputs, num_items_in_batch=effective_num_items)
                     else:
                         micro_loss = self.compute_loss(model, micro_inputs, num_items_in_batch=None)
                         micro_active = (micro_inputs["labels"][:, 1:] != LABEL_IGNORE_INDEX).sum()
-                        micro_loss = micro_loss * (micro_active.to(micro_loss.dtype) / full_active.to(micro_loss.dtype))
+                        denom_t = (
+                            full_active
+                            if isinstance(full_active, torch.Tensor)
+                            else torch.tensor(full_active, device=micro_loss.device, dtype=micro_loss.dtype)
+                        )
+                        micro_loss = micro_loss * (micro_active.to(micro_loss.dtype) / denom_t.to(micro_loss.dtype))
                 if scale_by_grad_accum:
                     micro_loss = micro_loss / self.current_gradient_accumulation_steps
                 self.accelerator.backward(micro_loss)

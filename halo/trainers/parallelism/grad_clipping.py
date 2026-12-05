@@ -4,6 +4,7 @@ EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 from __future__ import annotations
 
 import math
+import types
 from collections.abc import Callable
 
 import torch
@@ -13,6 +14,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.multi_tensor_norm import multi_tensor_l2_norm_sq
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -50,6 +52,10 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    if len(shards) >= 8:
+        fused = multi_tensor_l2_norm_sq(shards, device=device)
+        if fused is not None:
+            return fused
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
@@ -122,28 +128,108 @@ class GradientClippingMixin:
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
 
-    def _install_local_deferred_clip(self) -> None:
-        """On a single-device run, hand the L2 clip coefficient to a deferring optimizer (AdamWBF16) instead of
-        running a separate ``_foreach_mul_`` pass over every bf16 gradient."""
-        base_clip = self.accelerator.clip_grad_norm_
+    def _install_single_gpu_clip(self) -> None:
+        """Defer single-GPU L2 gradient scaling into ``AdamWBF16.step`` to eliminate the separate ``_foreach_mul_``
+        pass over every gradient while matching clip-then-step bit for bit, and cache trainable parameter lists
+        to avoid walking thousands of frozen PEFT/vision submodules every step."""
+        accelerator = getattr(self, "accelerator", None)
+        if accelerator is None:
+            return
+        base_clip = accelerator.clip_grad_norm_
+        self._single_gpu_trainable_cache: tuple[nn.Module, list[nn.Parameter], tuple[nn.Parameter, ...]] | None = None
+        self._single_gpu_defer_opt_cache: tuple[object, int, tuple[int, ...]] | None = None
 
-        def local_deferred_clip_grad_norm_(parameters, max_norm, norm_type=2):
-            if norm_type != 2:
+        def _resolve_params(parameters) -> list[nn.Parameter]:
+            model = getattr(self, "model", None)
+            if (
+                model is not None
+                and isinstance(parameters, types.GeneratorType)
+                and parameters.gi_frame is not None
+                and parameters.gi_frame.f_code is nn.Module.parameters.__code__
+                and parameters.gi_frame.f_locals.get("self") is model
+                and parameters.gi_frame.f_locals.get("recurse", True)
+            ):
+                cached = self._single_gpu_trainable_cache
+                if (
+                    cached is not None
+                    and cached[0] is model
+                    and all(p.requires_grad for p in cached[1])
+                    and not any(p.requires_grad for p in cached[2])
+                ):
+                    parameters.close()
+                    return cached[1]
+                all_params = list(parameters)
+                params = [p for p in all_params if p.requires_grad]
+                frozen = tuple(p for p in all_params if not p.requires_grad)
+                self._single_gpu_trainable_cache = (model, params, frozen)
+                self._single_gpu_defer_opt_cache = None
+                self._install_fast_trainable_zero_grad()
+                return params
+            return trainable_clip_params(parameters)
+
+        def single_gpu_clip_grad_norm_(parameters, max_norm, norm_type=2):
+            if norm_type != 2 or getattr(accelerator, "scaler", None) is not None:
                 return base_clip(parameters, max_norm, norm_type)
-            params = trainable_clip_params(parameters)
-            deferred = self._grad_scale_deferring_optimizer(params)
+            params = _resolve_params(parameters)
+            if not params:
+                return torch.tensor(0.0, device=current_device())
+            deferred = self._grad_scale_deferring_optimizer(params) if is_clipping_enabled(max_norm) else None
             if deferred is None:
                 return base_clip(params, max_norm, norm_type)
             shards = local_grad_shards(params)
-            if len({g.device for g in shards}) > 1:
-                return base_clip(params, max_norm, norm_type)
-            device = shards[0].device if shards else current_device()
-            total_norm = local_grad_norm_sq(shards, device=device).sqrt()
-            if shards and is_clipping_enabled(max_norm):
-                deferred.defer_grad_scale(clip_coefficient(float(max_norm), total_norm))
+            if not shards:
+                return torch.tensor(0.0, device=current_device())
+            total_norm = local_grad_norm_sq(shards, device=shards[0].device).sqrt()
+            deferred.defer_grad_scale(clip_coefficient(float(max_norm), total_norm))
             return total_norm
 
-        self.accelerator.clip_grad_norm_ = local_deferred_clip_grad_norm_
+        accelerator.clip_grad_norm_ = single_gpu_clip_grad_norm_
+        self._install_fast_trainable_zero_grad()
+
+    def _install_fast_trainable_zero_grad(self) -> None:
+        """Avoid walking thousands of frozen submodules in ``model.zero_grad()`` during single-GPU LoRA training."""
+        model = getattr(self, "model", None)
+        if not isinstance(model, nn.Module) or type(model).zero_grad is not nn.Module.zero_grad:
+            return
+        if "zero_grad" in model.__dict__ or getattr(model, "_halo_fast_zero_grad_installed", False):
+            return
+        orig_zero_grad = model.zero_grad
+        state: dict[str, object] = {"trainable": None, "frozen": ()}
+
+        def fast_zero_grad(set_to_none: bool = True) -> None:
+            trainable: tuple[nn.Parameter, ...] | None = state["trainable"]  # type: ignore[assignment]
+            frozen: tuple[nn.Parameter, ...] = state["frozen"]  # type: ignore[assignment]
+            if trainable is None:
+                all_params = list(model.parameters())
+                tr = tuple(p for p in all_params if p.requires_grad)
+                fr = tuple(p for p in all_params if not p.requires_grad)
+                if tr and len(tr) * 2 < len(all_params):
+                    state["trainable"] = tr
+                    state["frozen"] = fr
+                else:
+                    state["trainable"] = ()
+                    state["frozen"] = ()
+                orig_zero_grad(set_to_none=set_to_none)
+                return
+            if not trainable or any(not p.requires_grad for p in trainable) or any(p.requires_grad for p in frozen):
+                state["trainable"] = None
+                state["frozen"] = ()
+                orig_zero_grad(set_to_none=set_to_none)
+                return
+            for p in trainable:
+                g = p.grad
+                if g is not None:
+                    if set_to_none:
+                        p.grad = None
+                    else:
+                        if g.grad_fn is not None:
+                            g.detach_()
+                        else:
+                            g.requires_grad_(False)
+                        g.zero_()
+
+        model.zero_grad = fast_zero_grad  # type: ignore[method-assign]
+        model._halo_fast_zero_grad_installed = True
 
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
@@ -177,9 +263,17 @@ class GradientClippingMixin:
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
+        group_lens = tuple(len(group["params"]) for group in optimizer.param_groups)
+        cache_key = (optimizer, id(params), group_lens)
+        if getattr(self, "_single_gpu_defer_opt_cache", None) == cache_key and all(p.grad is not None for p in params):
+            return optimizer
         clipped = {id(p) for p in params if p.grad is not None}
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
-        return optimizer if clipped == stepped else None
+        if clipped != stepped:
+            return None
+        if len(clipped) == len(params) == sum(group_lens):
+            self._single_gpu_defer_opt_cache = cache_key
+        return optimizer
 
     def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,

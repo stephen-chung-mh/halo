@@ -11,8 +11,6 @@ import halo.trainers.sft as sft_mod
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.trainers.sft import DistributedSFTTrainer, _resolve_auto_microbatch_size, _slice_batch_inputs
 
-pytestmark = pytest.mark.cpu
-
 
 def test_resolve_auto_microbatch_size_splits_large_batches() -> None:
     batch = {
@@ -176,3 +174,6 @@ def test_resolve_fused_sft_entry_caches_unwrapping_and_respects_hooks(monkeypatc
     assert trainer._resolve_fused_sft_entry(wrapper) is not None
     assert base_calls == 2
     assert unwrap_calls == 2
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

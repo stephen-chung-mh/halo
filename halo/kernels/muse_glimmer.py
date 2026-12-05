@@ -15,7 +15,7 @@ _MAX_SINGLE_PASS_HIDDEN = 8192
 _ELEM_BLOCK = 2048
 _DROP_BLOCK = 4096
 _QK_BLOCK_H = 4
-_BLACKWELL_DEVICE_CACHE: dict[int, bool] = {}
+_blackwell_device_cache: dict[int, bool] = {}
 
 
 def _is_blackwell(device: torch.device) -> bool:
@@ -23,11 +23,11 @@ def _is_blackwell(device: torch.device) -> bool:
     if device.type != "cuda":
         return False
     idx = 0 if device.index is None else int(device.index)
-    cached = _BLACKWELL_DEVICE_CACHE.get(idx)
+    cached = _blackwell_device_cache.get(idx)
     if cached is not None:
         return cached
     is_bw = torch.cuda.get_device_capability(device)[0] >= 10
-    _BLACKWELL_DEVICE_CACHE[idx] = is_bw
+    _blackwell_device_cache[idx] = is_bw
     return is_bw
 
 
@@ -92,13 +92,16 @@ def _centered_rmsnorm_bwd_dx_1pass(
     w_ptr,
     rstd_ptr,
     add_ptr,
+    residual_ptr,
     dx_ptr,
     stride_dy,
     stride_x,
     stride_add,
+    stride_residual,
     stride_dx,
     hidden,
     HAS_ADD: tl.constexpr,
+    FROM_RESIDUAL: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -109,8 +112,14 @@ def _centered_rmsnorm_bwd_dx_1pass(
     x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     dy_w = dy * (1.0 + w)
-    coeff = rstd * rstd * rstd * (tl.sum(dy_w * x, axis=0) / hidden)
-    dx = dy_w * rstd - x * coeff
+    if FROM_RESIDUAL:
+        mid = tl.load(residual_ptr + row * stride_residual + cols, mask=mask, other=0.0).to(tl.float32)
+        u = (x - mid) / tl.where(mask, 1.0 + w, 1.0)
+        u = u * tl.rsqrt(tl.maximum(tl.sum(u * u, axis=0) / hidden, 1.0))
+        dx = rstd * (dy_w - u * (tl.sum(dy_w * u, axis=0) / hidden))
+    else:
+        coeff = rstd * rstd * rstd * (tl.sum(dy_w * x, axis=0) / hidden)
+        dx = dy_w * rstd - x * coeff
     if HAS_ADD:
         dx = dx + tl.load(add_ptr + row * stride_add + cols, mask=mask, other=0.0).to(tl.float32)
     tl.store(dx_ptr + row * stride_dx + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
@@ -233,20 +242,29 @@ def _sandwich_bwd_1pass(
     tl.store(dy_o_out_ptr + off, dy_o.to(dy_o_out_ptr.dtype.element_ty), mask=mask)
 
 
-def centered_rmsnorm_fwd(x: torch.Tensor, weight: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+def centered_rmsnorm_fwd(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """``(y, rstd)`` for ``y = ((x * rstd) * (1 + w)).to(x.dtype)`` over ``[T, H]``."""
     rows, hidden = x.shape
     if x.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
-        out = torch.empty_like(x)
+        dst = torch.empty_like(x) if out is None else out
         rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
         _centered_rmsnorm_fwd_1pass[(rows,)](
-            x, weight, out, rstd, x.stride(0), out.stride(0), hidden, eps, BLOCK=_single_pass_block(hidden), num_warps=8
+            x, weight, dst, rstd, x.stride(0), dst.stride(0), hidden, eps, BLOCK=_single_pass_block(hidden), num_warps=8
         )
-        return out, rstd
+        return dst, rstd
     xf = x.float()
     rstd = torch.rsqrt(xf.pow(2).mean(-1) + eps)
-    out = (xf * rstd.unsqueeze(-1) * (1.0 + weight.float())).to(x.dtype)
-    return out, rstd
+    res = (xf * rstd.unsqueeze(-1) * (1.0 + weight.float())).to(x.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out, rstd
+    return res, rstd
 
 
 def centered_rmsnorm_recompute(
@@ -287,35 +305,48 @@ def centered_rmsnorm_recompute(
 
 
 def centered_rmsnorm_bwd_dx(
-    dy: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rstd: torch.Tensor, add_to: torch.Tensor | None = None
+    dy: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rstd: torch.Tensor, add_to: torch.Tensor | None = None,
+    *, residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``dx`` (or ``add_to + dx`` when ``add_to`` is given) for centered ``1 + w`` RMSNorm."""
+    """Centered RMSNorm input gradient. With a residual, x holds the rounded output of the residual addition."""
     rows, hidden = x.shape
     if x.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
+        if residual is not None:
+            x, dy, residual = x.contiguous(), dy.contiguous(), residual.contiguous()
         dx = torch.empty_like(x)
         has_add = add_to is not None
         add_arg = add_to if has_add else x
+        residual_arg = residual if residual is not None else x
         _centered_rmsnorm_bwd_dx_1pass[(rows,)](
             dy,
             x,
-            weight,
-            rstd,
+            weight.contiguous(),
+            rstd.contiguous(),
             add_arg,
+            residual_arg,
             dx,
             dy.stride(0),
             x.stride(0),
             add_arg.stride(0),
+            residual_arg.stride(0),
             dx.stride(0),
             hidden,
             HAS_ADD=has_add,
+            FROM_RESIDUAL=residual is not None,
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
         return dx
     xf = x.float()
-    dy_w = dy.float() * (1.0 + weight.float())
-    coeff = (rstd * rstd * rstd * (dy_w * xf).mean(-1)).unsqueeze(-1)
-    dx = (dy_w * rstd.unsqueeze(-1) - xf * coeff).to(x.dtype)
+    scale = 1.0 + weight.float()
+    dy_w = dy.float() * scale
+    if residual is not None:
+        u = (xf - residual.float()) / scale
+        u = u * u.square().mean(-1, keepdim=True).clamp_min(1.0).rsqrt()
+        dx = (rstd.unsqueeze(-1) * (dy_w - u * (dy_w * u).mean(-1, keepdim=True))).to(x.dtype)
+    else:
+        coeff = (rstd * rstd * rstd * (dy_w * xf).mean(-1)).unsqueeze(-1)
+        dx = (dy_w * rstd.unsqueeze(-1) - xf * coeff).to(x.dtype)
     return dx if add_to is None else add_to + dx
 
 
@@ -330,7 +361,7 @@ def fused_post_norm_res_fwd(
         _post_norm_res_fwd_1pass[(rows,)](
             residual,
             y,
-            weight,
+            weight.contiguous(),
             out,
             rstd,
             residual.stride(0),
@@ -355,12 +386,14 @@ def fused_post_norm_res_pre_norm_fwd(
     eps_pre: float,
     *,
     write_x_mid: bool = True,
+    x_mid_out: torch.Tensor | None = None,
+    h_next_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(x_mid_or_None, h_next, rstd_post, rstd_pre)`` in one register-resident pass."""
     rows, hidden = y.shape
     if y.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
-        x_mid = torch.empty_like(y) if write_x_mid else y
-        h_next = torch.empty_like(y)
+        x_mid = (torch.empty_like(y) if x_mid_out is None else x_mid_out) if write_x_mid else y
+        h_next = torch.empty_like(y) if h_next_out is None else h_next_out
         rstd_post = torch.empty(rows, device=y.device, dtype=torch.float32)
         rstd_pre = torch.empty(rows, device=y.device, dtype=torch.float32)
         _post_norm_res_pre_norm_fwd_1pass[(rows,)](
@@ -389,7 +422,10 @@ def fused_post_norm_res_pre_norm_fwd(
         )
         return (x_mid if write_x_mid else None), h_next, rstd_post, rstd_pre
     x_mid, rstd_post = fused_post_norm_res_fwd(residual, y, w_post, eps_post)
-    h_next, rstd_pre = centered_rmsnorm_fwd(x_mid, w_pre, eps_pre)
+    if write_x_mid and x_mid_out is not None:
+        x_mid_out.copy_(x_mid)
+        x_mid = x_mid_out
+    h_next, rstd_pre = centered_rmsnorm_fwd(x_mid, w_pre, eps_pre, out=h_next_out)
     return (x_mid if write_x_mid else None), h_next, rstd_post, rstd_pre
 
 
@@ -1171,11 +1207,15 @@ def _attn_sigmoid_gate_bwd_kernel(
 
 
 def fused_attn_sigmoid_gate_fwd(
-    attn_out: torch.Tensor, gate_view: torch.Tensor, *, save_gate: bool = True
+    attn_out: torch.Tensor,
+    gate_view: torch.Tensor,
+    *,
+    save_gate: bool = True,
+    gated_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """``(attn_out * sigmoid(gate_view), contiguous_gate_or_None)`` for ``[T, Q]``."""
     rows, width = attn_out.shape
-    gated = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype)
+    gated = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if gated_out is None else gated_out
     gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
     if attn_out.is_cuda:
         grid = (rows, triton.cdiv(width, _ELEM_BLOCK))
@@ -1319,6 +1359,8 @@ def fused_lora_b_swiglu_fwd(
     h_u: torch.Tensor,
     b_u: torch.Tensor,
     s_u: float,
+    *,
+    sw_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Update ``gate_up [T, 2*I]`` in-place with gate/up LoRA-B projections and return ``silu(gate) * up [T, I]``."""
     rows = gate_up.shape[0]
@@ -1338,12 +1380,12 @@ def fused_lora_b_swiglu_fwd(
         and r_g >= 16
         and rows >= 16
     ):
-        sw_out = torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype)
+        dst = torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype) if sw_out is None else sw_out
         block_k = min(64, triton.next_power_of_2(r_g))
         grid = (triton.cdiv(rows, 64), triton.cdiv(inter, 128))
         _fused_lora_b_swiglu_fwd_kernel[grid](
             gate_up,
-            sw_out,
+            dst,
             h_g,
             b_g,
             h_u,
@@ -1352,7 +1394,7 @@ def fused_lora_b_swiglu_fwd(
             inter,
             r_g,
             gate_up.stride(0),
-            sw_out.stride(0),
+            dst.stride(0),
             h_g.stride(0),
             h_u.stride(0),
             b_g.stride(0),
@@ -1365,13 +1407,17 @@ def fused_lora_b_swiglu_fwd(
             num_warps=8,
             num_stages=2,
         )
-        return sw_out
+        return dst
 
     gate_up[:, :inter].addmm_(h_g, b_g.t(), alpha=s_g)
     gate_up[:, inter:].addmm_(h_u, b_u.t(), alpha=s_u)
     if gate_up.is_cuda:
-        return _glu_forward(gate_up[:, :inter], gate_up[:, inter:], GluCombine.silu())
-    return GluCombine.silu()._eager(gate_up[:, :inter], gate_up[:, inter:])
+        return _glu_forward(gate_up[:, :inter], gate_up[:, inter:], GluCombine.silu(), out=sw_out)
+    res = GluCombine.silu()._eager(gate_up[:, :inter], gate_up[:, inter:])
+    if sw_out is not None:
+        sw_out.copy_(res)
+        return sw_out
+    return res
 
 
 @triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
@@ -1390,6 +1436,7 @@ def _swiglu_packed_bwd_with_out_kernel(
     WRITE_SWIGLU_INPLACE: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
     BLOCK: tl.constexpr,
+    GRADIENT: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     col_block = tl.program_id(1).to(tl.int64)
@@ -1397,13 +1444,14 @@ def _swiglu_packed_bwd_with_out_kernel(
     mask = cols < inter_dim
     g = tl.load(gate_up_ptr + row * stride_gu + cols, mask=mask, other=0.0).to(tl.float32)
     u = tl.load(gate_up_ptr + row * stride_gu + inter_dim + cols, mask=mask, other=0.0).to(tl.float32)
-    dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
     sig = tl.sigmoid(g)
     silu_g = g * sig
-    du = dy * silu_g
-    dg = dy * u * sig * (1.0 + g * (1.0 - sig))
-    tl.store(dgate_up_ptr + row * stride_dgu + cols, dg.to(dgate_up_ptr.dtype.element_ty), mask=mask)
-    tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du.to(dgate_up_ptr.dtype.element_ty), mask=mask)
+    if GRADIENT:
+        dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
+        du = dy * silu_g
+        dg = dy * u * sig * (1.0 + g * (1.0 - sig))
+        tl.store(dgate_up_ptr + row * stride_dgu + cols, dg.to(dgate_up_ptr.dtype.element_ty), mask=mask)
+        tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du.to(dgate_up_ptr.dtype.element_ty), mask=mask)
     if WRITE_SWIGLU_INPLACE:
         sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
         if HAS_DROPOUT:
@@ -1411,6 +1459,88 @@ def _swiglu_packed_bwd_with_out_kernel(
             keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
             sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
         tl.store(dy_ptr + row * stride_dy + cols, sw, mask=mask)
+
+
+def replay_dropped_swiglu_(
+    gate_up: torch.Tensor, out: torch.Tensor, drop_p: float, seed: int, tile_rows: int
+) -> None:
+    """Recreate the resident backward's activation into an owned contiguous workspace."""
+    rows, width = out.shape
+    if out.is_cuda:
+        _swiglu_packed_bwd_with_out_kernel[(rows, triton.cdiv(width, _ELEM_BLOCK))](
+            gate_up, out, out, gate_up.stride(0), width, width, width, 0, drop_threshold_u32(drop_p),
+            1.0 / (1.0 - drop_p) if drop_p else 1.0, int(seed) & 0x7FFFFFFF,
+            WRITE_SWIGLU_INPLACE=True, HAS_DROPOUT=drop_p > 0.0, BLOCK=_ELEM_BLOCK, GRADIENT=False, num_warps=8,
+        )
+        return
+    for start in range(0, rows, tile_rows):
+        span = slice(start, start + tile_rows)
+        gate = gate_up[span, :width].float()
+        out[span].copy_(gate * torch.sigmoid(gate) * gate_up[span, width:].float())
+        if drop_p:
+            stateless_dropout_(out[span], drop_p, seed, base_row=start)
+
+
+@triton.jit
+def _expand_swiglu_subtrees(
+    gate_up_ptr, work_ptr, rows, width, stride_gu, first_root,
+    ROOT_GROUP: tl.constexpr, LEVELS: tl.constexpr, COLS: tl.constexpr,
+):
+    root = first_root + tl.program_id(0).to(tl.int64)
+    lane = tl.arange(0, 1 << LEVELS)
+    # A subtree level of size k begins at global row root*k and local lane k.
+    group_width = tl.full((1 << LEVELS,), 1, tl.int32)
+    for level in tl.static_range(1, LEVELS):
+        group_width = tl.where(lane >= (1 << level), 1 << level, group_width)
+    row = (root - 1) * group_width + lane
+    col = tl.program_id(1).to(tl.int64) * COLS + tl.arange(0, COLS)
+    mask = ((row < rows) & ((lane != 0) | ROOT_GROUP))[:, None] & (col < width)[None, :]
+    src = row[:, None] * width + col[None, :]
+    dst = (2 * row[:, None]) * width + col[None, :]
+    dy = tl.load(work_ptr + src, mask, other=0.0).to(tl.float32)
+    # Outputs 2*r and 2*r+1 may replace inputs held by other warps of this subtree.
+    tl.debug_barrier()
+    gu = gate_up_ptr + row[:, None] * stride_gu + col[None, :]
+    gate = tl.load(gu, mask, other=0.0).to(tl.float32)
+    up = tl.load(gu + width, mask, other=0.0).to(tl.float32)
+    sig = tl.sigmoid(gate)
+    tl.store(work_ptr + dst, dy * up * sig * (1.0 + gate * (1.0 - sig)), mask)
+    tl.store(work_ptr + dst + width, dy * (gate * sig), mask)
+
+
+def _swiglu_expansion_groups(rows: int):
+    # In descending depth order, partition the row tree into disjoint subtrees in each launch.
+    levels = max(1, (rows - 1).bit_length())
+    while levels:
+        count = min(5, levels)
+        levels -= count
+        yield 1 << levels, count
+
+
+def expand_swiglu_derivative_(gate_up: torch.Tensor, packed: torch.Tensor, tile_rows: int) -> None:
+    """Expand a contiguous [T, I] derivative in the prefix of packed into [T, 2*I], preserving gate_up."""
+    rows, two_i = packed.shape
+    width = two_i // 2
+    if packed.is_cuda:
+        for first_root, levels in _swiglu_expansion_groups(rows):
+            _expand_swiglu_subtrees[(first_root, triton.cdiv(width, 128))](
+                gate_up, packed, rows, width, gate_up.stride(0), first_root,
+                ROOT_GROUP=first_root == 1, LEVELS=levels, COLS=128,
+                num_warps=4,
+            )
+        return
+    dy = packed.view(-1)[: rows * width].view(rows, width)
+    end = rows
+    while end:
+        start = max((end + 1) // 2 if end > 1 else 0, end - tile_rows)
+        span = slice(start, end)
+        gate, up = gate_up[span, :width].float(), gate_up[span, width:].float()
+        incoming = dy[span].float()
+        sig = torch.sigmoid(gate)
+        du = incoming * (gate * sig)
+        packed[span, :width].copy_(incoming * up * sig * (1.0 + gate * (1.0 - sig)))
+        packed[span, width:].copy_(du)
+        end = start
 
 
 def fused_swiglu_packed_bwd_with_out(
@@ -1956,6 +2086,7 @@ def fused_add_dropout_mm_(
     seed: int,
     *,
     base_row: int = 0,
+    scratch: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """In-place ``dst += stateless_dropout(dh @ a_mat, drop_p, seed)`` with zero intermediate buffer."""
     if drop_p <= 0.0:
@@ -1997,7 +2128,17 @@ def fused_add_dropout_mm_(
             num_stages=2,
         )
         return dst
-    tmp = torch.mm(dh, a_mat)
+    if not dst.is_cuda and dh.dtype == torch.bfloat16:
+        tmp = torch.mm(dh.float(), a_mat.float())
+    elif (
+        scratch is not None
+        and scratch.shape == dst.shape
+        and scratch.dtype == dst.dtype
+        and scratch.device == dst.device
+    ):
+        tmp = torch.mm(dh, a_mat, out=scratch)
+    else:
+        tmp = torch.mm(dh, a_mat)
     stateless_dropout_add_(dst, tmp, drop_p, seed, base_row=base_row)
     return dst
 
@@ -2024,6 +2165,7 @@ def warm_muse_glimmer_kernels(
     centered_rmsnorm_recompute(x, w, rstd, drop_p=0.05, drop_seed=1)
     centered_rmsnorm_bwd_dx(y, x, w, rstd)
     centered_rmsnorm_bwd_dx(y, x, w, rstd, add_to=x)
+    centered_rmsnorm_bwd_dx(y, x, w, rstd, residual=x)
     x_out, rstd_post = fused_post_norm_res_fwd(x, y, w, 1e-6)
     x_mid, h_next, r1, r2 = fused_post_norm_res_pre_norm_fwd(x, y, w, 1e-6, w, 1e-6, write_x_mid=True)
     fused_post_norm_res_pre_norm_fwd(x, y, w, 1e-6, w, 1e-6, write_x_mid=False)
@@ -2096,38 +2238,41 @@ def warm_muse_glimmer_kernels(
         b_q16 = torch.zeros((q_cols, lora_rank), device=device, dtype=dtype)
         b_k16 = torch.zeros((k_cols, lora_rank), device=device, dtype=dtype)
         fused_qkv_lora_b_add_(qkvg_16, h_r16, b_q16, 1.0, h_r16, b_k16, 1.0, h_r16, b_k16, 1.0, q_cols, k_cols)
-        y_h16 = torch.zeros((16, hidden_size), device=device, dtype=dtype)
-        b_h16 = torch.zeros((hidden_size, lora_rank), device=device, dtype=dtype)
-        fused_lora_b_add_(y_h16, h_r16, b_h16, 1.0, _force_triton=True)
-        a_i16 = torch.zeros((lora_rank, inter), device=device, dtype=dtype)
-        sw_16 = torch.zeros((16, inter), device=device, dtype=dtype)
-        fused_drop_mm_fwd(sw_16, a_i16, 0.05, 1, _force_triton=True)
-        fused_add_dropout_mm_(
-            y_h16,
-            torch.zeros((16, 3 * lora_rank), device=device, dtype=dtype),
-            torch.zeros((3 * lora_rank, hidden_size), device=device, dtype=dtype),
-            0.05,
-            1,
-        )
-        fused_add_dropout_mm_(
-            y_h16,
-            h_gu,
-            torch.zeros((2 * lora_rank, hidden_size), device=device, dtype=dtype),
-            0.05,
-            1,
-        )
-        fused_add_dropout_mm_(
-            torch.zeros((16, q_cols), device=device, dtype=dtype),
-            h_r16,
-            torch.zeros((lora_rank, q_cols), device=device, dtype=dtype),
-            0.05,
-            1,
-        )
-        fused_add_dropout_mm_(sw_16, h_r16, a_i16, 0.05, 1)
+        if not is_blackwell:
+            y_h16 = torch.zeros((16, hidden_size), device=device, dtype=dtype)
+            b_h16 = torch.zeros((hidden_size, lora_rank), device=device, dtype=dtype)
+            fused_lora_b_add_(y_h16, h_r16, b_h16, 1.0, _force_triton=True)
+            a_i16 = torch.zeros((lora_rank, inter), device=device, dtype=dtype)
+            sw_16 = torch.zeros((16, inter), device=device, dtype=dtype)
+            fused_drop_mm_fwd(sw_16, a_i16, 0.05, 1, _force_triton=True)
+            fused_add_dropout_mm_(
+                y_h16,
+                torch.zeros((16, 3 * lora_rank), device=device, dtype=dtype),
+                torch.zeros((3 * lora_rank, hidden_size), device=device, dtype=dtype),
+                0.05,
+                1,
+            )
+            fused_add_dropout_mm_(
+                y_h16,
+                h_gu,
+                torch.zeros((2 * lora_rank, hidden_size), device=device, dtype=dtype),
+                0.05,
+                1,
+            )
+            fused_add_dropout_mm_(
+                torch.zeros((16, q_cols), device=device, dtype=dtype),
+                h_r16,
+                torch.zeros((lora_rank, q_cols), device=device, dtype=dtype),
+                0.05,
+                1,
+            )
+            fused_add_dropout_mm_(sw_16, h_r16, a_i16, 0.05, 1)
     else:
         _glu_forward(gu[:1, :inter], gu[:1, inter:], GluCombine.silu())
     fused_swiglu_packed_bwd_with_out(gu[:1], dy, write_swiglu_inplace=True)
     fused_swiglu_packed_bwd_with_out(gu[:1], dy, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
     fused_swiglu_packed_bwd_with_out(gu[:1], dy, write_swiglu_inplace=False)
+    replay_dropped_swiglu_(gu[:1], dy, 0.05, 1, 1)
+    expand_swiglu_derivative_(gu[:1], gu[:1].clone(), 1)
     stateless_dropout_(x, 0.05, 1)
     stateless_dropout_add_(x, y, 0.05, 1)

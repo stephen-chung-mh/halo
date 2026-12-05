@@ -147,7 +147,7 @@ class ModeSetupMixin:
                     dp_replicate_size=config.dp_replicate_size,
                 )
         else:
-            self._install_local_deferred_clip()
+            self._install_single_gpu_clip()
         if mode and is_global_main_process():
             logger.info(f"✓ {mode} mode configured")
 

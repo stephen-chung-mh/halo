@@ -1,14 +1,7 @@
-"""Fast-hash (Murmur3 ``fmix32``) counter-keyed LoRA dropout and Hopper Tensor-Core Triton kernels:
+"""Fast-hash (``fmix32``) counter-keyed LoRA dropout and fused Tensor-Core Triton kernels.
 
-- ``fmix32`` / ``drop_threshold_u32`` / ``cpu_philox_mask``: bit-consistent CPU/GPU counter-keyed dropout masks
-  strictly invariant to ``base_row`` / token-tiling / rematerialization tier.
-- ``fused_masked_lora_a_fwd``: cuBLAS ``X @ A_i^T`` paired with fast ``fmix32`` dropout (zero extra allocation when
-  ``inplace_last=True`` for single-projection sites like ``o_proj`` and ``down_proj``; at most one transient buffer
-  for multi-projection sites).
-- ``fused_masked_lora_dx_add_``: Hopper-tiled Tensor-Core Triton kernel fusing ``dst += sum_i drop_i(s_i * dH_i @ A_i)``
-  with zero wide temporary allocations.
-- ``fused_rmsnorm_masked_lora_da``: Hopper-tiled Tensor-Core Triton kernel fusing centered ``(1 + w)`` RMSNorm
-  recompute + independent per-projection ``fmix32`` masks + deterministic split-T ``dA_i = s_i * dH_i^T @ h_drop_i``.
+Provides bit-consistent CPU/GPU dropout masks invariant to ``base_row`` tiling alongside ``fused_masked_lora_a_fwd``,
+``fused_masked_lora_dx_add_``, and ``fused_rmsnorm_masked_lora_da``.
 """
 
 from __future__ import annotations

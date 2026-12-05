@@ -8,6 +8,7 @@ import pytest
 import torch
 from datasets import Dataset
 from peft import LoraConfig, get_peft_model
+from torch.multiprocessing.reductions import StorageWeakRef
 from trl import SFTConfig
 
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -18,6 +19,7 @@ from halo.kernels.muse_glimmer import (
     fused_qkv_lora_b_add_,
     stateless_dropout,
 )
+from halo.models.families import muse_glimmer
 from halo.models.families.muse_glimmer import (
     TIER_ATTN_KEPT_DOWN_EXEMPT,
     TIER_DOWN_EXEMPT_CKPT,
@@ -35,8 +37,6 @@ from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.equivalence.cp_equivalence import reference_flash_attn
 from tests.common.offline_grpo import make_offline_tokenizer
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
-
-pytestmark = pytest.mark.cpu
 
 _FAMILY = TINY_DENSE_FAMILIES["muse_glimmer"]
 _LORA_REGEX = (
@@ -117,6 +117,120 @@ def test_fused_layer_matches_stock_forward_and_all_lora_gradients(tier, layer_id
     assert checked == 14
 
 
+def test_final_backward_releases_resident_gate_up_before_attention(monkeypatch):
+    lm = _build_peft_tiny_model().get_base_model().model.language_model
+    x = torch.randn(1, 19, lm.config.hidden_size, requires_grad=True)
+    out = run_fused_decoder_layer(lm.layers[3], x, None, _reference_attn_callable, TIER_FULL_SAVE, mlp_tile=8)
+    gate_up, = (
+        StorageWeakRef(t.untyped_storage()) for t in out.grad_fn.saved_tensors
+        if t is not None and t.shape == (19, 2 * lm.config.intermediate_size)
+    )
+    released = []
+    sandwich = muse_glimmer.fused_sandwich_bwd
+
+    def observe(*args, **kwargs):
+        released.append(gate_up.expired())
+        return sandwich(*args, **kwargs)
+
+    monkeypatch.setattr(muse_glimmer, "fused_sandwich_bwd", observe)
+    dy = torch.randn_like(out)
+    first, = torch.autograd.grad(out, x, dy, retain_graph=True)
+    final, = torch.autograd.grad(out, x, dy)
+    assert torch.equal(first, final)
+    assert released == [False, True]
+
+
+@pytest.mark.parametrize("tier", [0, 1, 2, 3])
+def test_post_mlp_residual_shares_output_and_falls_back(monkeypatch, tier):
+    lm = _build_peft_tiny_model(lora_dropout=0.05).bfloat16().get_base_model().model.language_model
+    layer = lm.layers[3]
+    hidden = lm.config.hidden_size
+    x = torch.randn(2, 7, 2 * hidden, dtype=torch.bfloat16)[..., ::2].requires_grad_()
+    dy = torch.randn(7, 2, hidden, dtype=x.dtype).transpose(0, 1)
+    assert not x.is_contiguous() and not dy.is_contiguous()
+    params = tuple(p for p in layer.parameters() if p.requires_grad)
+
+    def run(enabled, invert):
+        monkeypatch.setenv("HALO_MUSE_GLIMMER_INVERT_POST_MLP", str(int(enabled)))
+        out = run_fused_decoder_layer(
+            layer, x, None, _reference_attn_callable, tier, mlp_tile=8, dropout_seeds=(1, 2, 3, 4, 5, 6, 7)
+        )
+        assert out.grad_fn.invert_post_ff is invert
+        if tier <= 1:
+            state = out.grad_fn.saved_tensors[19]
+            assert (state.untyped_storage().data_ptr() == out.untyped_storage().data_ptr()) is invert
+        first = torch.autograd.grad(out, (x, *params), dy, retain_graph=True)
+        last = torch.autograd.grad(out, (x, *params), dy)
+        assert all(torch.equal(a, b) for a, b in zip(first, last, strict=True))
+        return out.detach(), first
+
+    ref, exact = run(False, False)
+    candidate, observed = run(True, tier <= 1)
+    assert torch.equal(candidate, ref)
+    assert all(g.isfinite().all() for g in observed)
+    if tier >= 2:
+        assert all(torch.equal(a, b) for a, b in zip(exact, observed, strict=True))
+    with torch.no_grad():
+        layer.post_feedforward_layernorm.weight[0] = -1.0
+    ref, exact = run(False, False)
+    candidate, observed = run(True, False)
+    assert torch.equal(ref, candidate)
+    assert all(torch.equal(a, b) for a, b in zip(exact, observed, strict=True))
+
+
+def test_residual_adjoint_matches_dense_rank_one_jacobian():
+    torch.manual_seed(79)
+    hidden = 9
+    w = torch.linspace(-0.5, 0.5, hidden)
+    mid, dy = torch.randn(2, 3, hidden, dtype=torch.bfloat16).unbind()
+    output = (mid + 2 * torch.randn_like(mid)).bfloat16()
+    rstd = torch.tensor([0.5, 1.0, 2.0])
+    grad = muse_glimmer.centered_rmsnorm_bwd_dx(dy, output, w, rstd, residual=mid)
+    u = (output.double() - mid.double()) / (1 + w.double())
+    u /= u.square().mean(-1, keepdim=True).clamp_min(1).sqrt()
+    jacobian = torch.eye(hidden) - u.unsqueeze(2) * u.unsqueeze(1) / hidden
+    expected = (jacobian @ ((1 + w) * dy.double()).unsqueeze(2)).squeeze(2) * rstd[:, None]
+    assert torch.equal(grad, expected.to(grad.dtype))
+
+
+def test_post_mlp_gain_cache_and_saved_version(monkeypatch):
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_INVERT_POST_MLP", "1")
+    lm = _build_peft_tiny_model().bfloat16().get_base_model().model.language_model
+    layer = lm.layers[3]
+    w = layer.post_feedforward_layernorm.weight
+    for value, expected in ((-0.96, False), (-0.94, True), (float("inf"), False), (float("nan"), False), (0.0, True)):
+        w[0] = value
+        assert muse_glimmer._invert_post_mlp(w, w.dtype) is expected
+    x = torch.randn(1, 7, lm.config.hidden_size, dtype=w.dtype, requires_grad=True)
+    out = run_fused_decoder_layer(layer, x, None, _reference_attn_callable, TIER_FULL_SAVE)
+    w.add_(0.25)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        torch.autograd.grad(out.sum(), x)
+    replacement = torch.nn.Parameter(w.clone(), requires_grad=False)
+    replacement[0] = -1
+    layer.post_feedforward_layernorm.weight = replacement
+    out = run_fused_decoder_layer(layer, x, None, _reference_attn_callable, TIER_FULL_SAVE)
+    assert out.grad_fn.invert_post_ff is False
+    replacement.requires_grad_()
+    assert run_fused_decoder_layer(layer, x, None, _reference_attn_callable, TIER_FULL_SAVE) is None
+
+
+def test_tier_planner_credits_only_shared_interior_residuals():
+    sizes = {"tokens": 8, "hidden_size": 64, "q_dim": 32, "kv_dim": 8, "inter_dim": 128,
+             "n_q_heads": 4, "element_size": 2, "lora_rank": 4}
+    hidden = 8 * 64 * 2
+    # Three input/projection saves, three query-width tensors, two KV tensors, statistics and four LoRA ranks.
+    tier1 = 3 * hidden + 3 * 8 * 32 * 2 + 2 * 8 * 8 * 2 + 4 * 8 * (2 * 4 + 1 + 4) + 4 * 8 * 4 * 2
+
+    def plan(eligible, budget):
+        return resolve_layer_tiers(2, ["sliding_attention"] * 2, **sizes, available_bytes=budget,
+                                   invertible_post_mlp=frozenset(eligible))
+
+    assert plan((0,), 2 * tier1 - hidden) == [1, 1]
+    assert plan((0, 1), 2 * tier1 - hidden - 1) == [1, 2]
+    assert plan((1,), 2 * tier1 - hidden) == plan((), 2 * tier1 - hidden) == [1, 2]
+
+
 def test_resolve_layer_tiers_prioritizes_nope_and_respects_budget():
     layer_types = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"] * 13
     kwargs = {
@@ -142,6 +256,29 @@ def test_resolve_layer_tiers_prioritizes_nope_and_respects_budget():
     swa_tiers = [tiers_32k[i] for i, kind in enumerate(layer_types) if kind != "full_attention"]
     assert all(t <= TIER_ATTN_KEPT_DOWN_EXEMPT for t in nope_tiers)
     assert max(nope_tiers) <= max(swa_tiers)
+
+
+@pytest.mark.parametrize(("q_heads", "kv_heads", "head_dim"), [(32, 2, 128), (8, 8, 64)])
+def test_attention_tier_charges_saved_head_statistics(q_heads, kv_heads, head_dim):
+    tokens, hidden, rank = 16, 256, 8
+    q_dim, kv_dim = q_heads * head_dim, kv_heads * head_dim
+    # x, two residual projections, Q, K, V, O, gate, and four LoRA-A results.
+    bf16_bytes = 2 * tokens * (3 * hidden + 3 * q_dim + 2 * kv_dim + 4 * rank)
+    # Four residual norms, one query and one key norm per head, and attention LSE.
+    fp32_bytes = 4 * tokens * (4 + q_heads + kv_heads + q_heads)
+    config = {
+        "tokens": tokens,
+        "hidden_size": hidden,
+        "q_dim": q_dim,
+        "kv_dim": kv_dim,
+        "inter_dim": 512,
+        "n_q_heads": q_heads,
+        "element_size": 2,
+        "lora_rank": rank,
+    }
+    threshold = bf16_bytes + fp32_bytes
+    for budget, tier in ((threshold - 1, TIER_DOWN_EXEMPT_CKPT), (threshold, TIER_ATTN_KEPT_DOWN_EXEMPT)):
+        assert resolve_layer_tiers(1, ["full_attention"], available_bytes=budget, **config) == [tier]
 
 
 def test_distributed_sft_trainer_fused_head_matches_stock_on_tiny_muse_glimmer(tmp_path, monkeypatch):

@@ -18,6 +18,8 @@ from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from halo.env import env_flag, env_str
 from halo.kernels.fp32_matmul import mm_fp32
+from halo.kernels.fused_glu import GluCombine, _glu_forward
+from halo.kernels.fused_linear_ce import _chunk_rows
 from halo.kernels.masked_lora import (
     fused_masked_lora_a_fwd,
     fused_masked_lora_dx_add_,
@@ -28,6 +30,7 @@ from halo.kernels.muse_glimmer import (
     centered_rmsnorm_bwd_dx,
     centered_rmsnorm_fwd,
     centered_rmsnorm_recompute,
+    expand_swiglu_derivative_,
     fused_add_dropout_mm_,
     fused_attn_sigmoid_gate_bwd,
     fused_attn_sigmoid_gate_fwd,
@@ -42,21 +45,26 @@ from halo.kernels.muse_glimmer import (
     fused_qkv_qk_norm_scale_rope_fwd,
     fused_sandwich_bwd,
     fused_swiglu_packed_bwd_with_out,
+    replay_dropped_swiglu_,
     stateless_dropout,
     stateless_dropout_,
     warm_muse_glimmer_kernels,
 )
+from halo.kernels.uncentered_rmsnorm import frozen_uncentered_rmsnorm
 from halo.models.activation_offload import (
     TileOffloadSession,
     activation_offload_enabled,
     get_offload_pool,
 )
+from halo.models.attention.packed_position_ids import is_position_restart_disabled
 from halo.models.attention.selection import flash_attention_deterministic, flash_kernel, is_flash_attn_implementation
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.host_embedding import maybe_offload_frozen_embedding
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.models.vmm_compaction import has_preallocated_opt_slabs
 from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
@@ -81,7 +89,43 @@ _VISION_OFFLOAD_ATTR = "_halo_vision_offloaded_device"
 _VISION_HOOK_ATTR = "_halo_vision_restore_hook"
 _MIN_HEADROOM_BYTES = 12 * 1024**3
 _HEADROOM_FRACTION = 0.085
+_COMPACT_MIN_HEADROOM_BYTES = 4 * 1024**3
+_COMPACT_HEADROOM_FRACTION = 0.025
+_LARGE_VRAM_BYTES = 150 * 1024**3
 _MLP_TILE_TOKENS = 8192
+
+
+class _ForwardTransientArena:
+    """Single-slab Gen-0 transient arena reused across all decoder layers during forward and freed before CE.
+
+    Eliminates 52x per-layer ephemeral Default-Pool cavities (``h1``, ``qkvg``, ``gated_attn``, ``x_mid``, ``h2``,
+    ``swiglu_out``) inside PyTorch's ``expandable_segments`` allocator. No view of this slab is ever saved for backward.
+    """
+
+    def __init__(
+        self,
+        *,
+        tokens: int,
+        hidden: int,
+        q_cols: int,
+        qkvg_cols: int,
+        inter: int,
+        sw_rows: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        n_attn = tokens * (hidden + qkvg_cols)
+        n_mlp = 2 * tokens * hidden + sw_rows * inter
+        total_elems = max(n_attn, n_mlp)
+        self.slab = torch.empty((total_elems,), device=device, dtype=dtype)
+        self.nbytes = int(self.slab.numel() * self.slab.element_size())
+        self.h1 = self.slab[: tokens * hidden].view(tokens, hidden)
+        self.qkvg = self.slab[tokens * hidden : tokens * (hidden + qkvg_cols)].view(tokens, qkvg_cols)
+        self.gated_attn = self.slab[: tokens * q_cols].view(tokens, q_cols)
+        self.x_mid = self.slab[: tokens * hidden].view(tokens, hidden)
+        self.h2 = self.slab[tokens * hidden : 2 * tokens * hidden].view(tokens, hidden)
+        self.sw_rows = sw_rows
+        self.sw_buf = self.slab[2 * tokens * hidden : 2 * tokens * hidden + sw_rows * inter].view(sw_rows, inter)
 
 _flash_adapter_cache: dict[str, object] = {}
 _zero_scalar_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
@@ -187,6 +231,69 @@ class _DirectFlashAttn3:
         return self.forward(q, k, v, scaling, window_size)[0]
 
 
+class _DirectFlashAttn4:
+    """Direct ``flash_attn.cute.interface._flash_attn_fwd/_bwd`` adapter bypassing nested ``torch.autograd.grad``."""
+
+    def __init__(self, fwd_op, bwd_op) -> None:
+        self._fwd_op = fwd_op
+        self._bwd_op = bwd_op
+        self._fwd_params = set(inspect.signature(fwd_op).parameters)
+        bwd_params = list(inspect.signature(bwd_op).parameters)
+        self._bwd_params = set(bwd_params)
+        self._bwd_dout_first = bool(bwd_params and bwd_params[0] in ("dout", "do"))
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        scaling: float,
+        window_size: tuple[int, int],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        kwargs: dict[str, object] = {"softmax_scale": scaling, "causal": True}
+        if "return_lse" in self._fwd_params:
+            kwargs["return_lse"] = True
+        if "window_size" in self._fwd_params:
+            kwargs["window_size"] = window_size
+        elif "window_size_left" in self._fwd_params:
+            kwargs["window_size_left"] = window_size[0]
+            kwargs["window_size_right"] = window_size[1]
+        out, lse, *_ = self._fwd_op(q, k, v, **kwargs)
+        return out, lse
+
+    def backward(
+        self,
+        dout: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+        lse: torch.Tensor,
+        scaling: float,
+        window_size: tuple[int, int],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        kwargs: dict[str, object] = {"softmax_scale": scaling, "causal": True}
+        if "window_size" in self._bwd_params:
+            kwargs["window_size"] = window_size
+        elif "window_size_left" in self._bwd_params:
+            kwargs["window_size_left"] = window_size[0]
+            kwargs["window_size_right"] = window_size[1]
+        if "deterministic" in self._bwd_params:
+            kwargs["deterministic"] = flash_attention_deterministic()
+        dout_c = dout.contiguous()
+        res = (
+            self._bwd_op(dout_c, q, k, v, out, lse, **kwargs)
+            if self._bwd_dout_first
+            else self._bwd_op(q, k, v, out, dout_c, lse, **kwargs)
+        )
+        return res[0], res[1], res[2]
+
+    def __call__(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scaling: float, window_size: tuple[int, int]
+    ) -> torch.Tensor:
+        return self.forward(q, k, v, scaling, window_size)[0]
+
+
 def uses_muse_glimmer_fused_layer() -> bool:
     """Read per call so tests and A/B benchmarks toggle without reinstalling."""
     return env_flag("HALO_MUSE_GLIMMER_FUSED_LAYER", True)
@@ -195,6 +302,23 @@ def uses_muse_glimmer_fused_layer() -> bool:
 def _shared_lora_dropout_enabled() -> bool:
     """Share one stateless dropout mask across projections reading the same normalized input (Q/K/V and Gate/Up)."""
     return env_flag("HALO_MUSE_GLIMMER_SHARED_DROPOUT", True)
+
+
+def _invert_post_mlp(weight: torch.Tensor, dtype: torch.dtype, *, default: bool = False) -> bool:
+    if dtype not in _SUPPORTED_DTYPES or not env_flag("HALO_MUSE_GLIMMER_INVERT_POST_MLP", default):
+        return False
+    if weight.requires_grad or weight.is_meta or weight.is_inference() or weight.numel() == 0:
+        return False
+    key = (weight._version, weight.data_ptr(), weight.dtype, weight.device, weight.shape, weight.stride())
+    cached = getattr(weight, "_halo_post_mlp_gain_check", None)
+    if cached is None or cached[0] != key:
+        if weight.is_cuda and torch.cuda.is_current_stream_capturing():
+            return False
+        gain = 1.0 + weight.detach().float()
+        eligible = bool((torch.isfinite(gain) & (gain.abs() >= 0.05)).all().item())
+        cached = (key, eligible)
+        weight._halo_post_mlp_gain_check = cached
+    return cached[1]
 
 
 def _remat_tier_override() -> int | None:
@@ -426,6 +550,17 @@ def _resolve_flash_callable(attn_impl: str | None):
     cached = _flash_adapter_cache.get(attn_impl)
     if cached is not None:
         return cached
+    if attn_impl == "flash_attention_4":
+        try:
+            fa4_ci = importlib.import_module("flash_attn.cute.interface")
+            fwd_op = getattr(fa4_ci, "_flash_attn_fwd", None)
+            bwd_op = getattr(fa4_ci, "_flash_attn_bwd", None)
+            if fwd_op is not None and bwd_op is not None:
+                fn = _DirectFlashAttn4(fwd_op, bwd_op)
+                _flash_adapter_cache[attn_impl] = fn
+                return fn
+        except ImportError:
+            pass
     if attn_impl == "flash_attention_3":
         try:
             fai = importlib.import_module("flash_attn_interface")
@@ -534,9 +669,13 @@ def _bind_layer_or_reason(layer: nn.Module, x_dtype: torch.dtype) -> tuple[_Laye
             )
             and c_binding.w_qkvg.untyped_storage().data_ptr() == c_ptrs[0]
             and c_binding.w_gu.untyped_storage().data_ptr() == c_ptrs[1]
+            and c_binding.w_o is layer.self_attn.o_proj.base_layer.weight
+            and c_binding.w_down is layer.mlp.down_proj.base_layer.weight
             and c_binding.lora_q.a.data_ptr() == c_ptrs[2]
             and c_binding.lora_d.b.data_ptr() == c_ptrs[3]
             and not c_binding.w_in.requires_grad
+            and c_binding.w_post_ff is layer.post_feedforward_layernorm.weight
+            and not c_binding.w_post_ff.requires_grad
             and c_binding.lora_q.a.requires_grad
         ):
             return c_binding, None
@@ -663,6 +802,9 @@ def resolve_layer_tiers(
     available_bytes: int,
     lora_rank: int = 64,
     override: int | None = None,
+    invertible_post_mlp: frozenset[int] = frozenset(),
+    swa_fa_recompute: bool = False,
+    prefer_local_tier0: bool = False,
 ) -> list[int]:
     """Select per-layer rematerialization tier (0..3) maximizing FLOPs saved per activation byte within
     ``available_bytes``, prioritizing full-attention (NoPE) layers for attention retention."""
@@ -680,8 +822,12 @@ def resolve_layer_tiers(
     # Tier 0: Tier 1 + gate_up + 3*h_A (0% recompute).
     b3 = bytes_h
     b2 = 2 * bytes_h
-    b1 = 3 * bytes_h + 3 * bytes_q + 2 * bytes_kv + 4 * tokens * (n_q_heads + 4 + 2 * (kv_dim // 128)) + 4 * bytes_r
+    n_kv_heads = kv_dim * n_q_heads // q_dim
+    # Attention LSE and query rstd are per query head. Key rstd is per KV head.
+    stats_bytes = 4 * tokens * (2 * n_q_heads + n_kv_heads + 4)
+    b1 = 3 * bytes_h + 3 * bytes_q + 2 * bytes_kv + stats_bytes + 4 * bytes_r
     b0 = b1 + 2 * bytes_i + 3 * bytes_r
+    swa_attn_out_savings = (bytes_q + 4 * tokens * n_q_heads) if swa_fa_recompute else 0
 
     tiers = [TIER_FULL_CKPT] * num_layers
     used = num_layers * b3
@@ -700,13 +846,28 @@ def resolve_layer_tiers(
     full_indices = [i for i in range(num_layers) if layer_types[i] == "full_attention"]
     local_indices = [i for i in range(num_layers) if layer_types[i] != "full_attention"]
     for i in (*full_indices, *local_indices):
-        if tiers[i] == TIER_DOWN_EXEMPT_CKPT and used + delta_21 <= available_bytes:
+        # Every next fused layer saves its input. The final output has no guaranteed decoder owner.
+        inv_save = bytes_h if i + 1 < num_layers and i in invertible_post_mlp else 0
+        swa_save = swa_attn_out_savings if layer_types[i] != "full_attention" else 0
+        cost = delta_21 - inv_save - swa_save
+        if tiers[i] == TIER_DOWN_EXEMPT_CKPT and used + cost <= available_bytes:
             tiers[i] = TIER_ATTN_KEPT_DOWN_EXEMPT
-            used += delta_21
+            used += cost
 
     # Step 3: upgrade to Tier 0 (0% recomputation) while headroom remains.
+    # Under paired 3-tile Full / 2-tile SWA offload, keep the terminal layer resident first (peak backward reuse)
+    # and upgrade SWA layers before earlier Full layers (2 tile replays saved vs 1 per layer).
     delta_10 = b0 - b1
-    for i in (*full_indices, *local_indices):
+    if prefer_local_tier0 and num_layers > 0:
+        last = num_layers - 1
+        tier0_order = (
+            last,
+            *(i for i in local_indices if i != last),
+            *(i for i in full_indices if i != last),
+        )
+    else:
+        tier0_order = (*full_indices, *local_indices)
+    for i in tier0_order:
         if tiers[i] == TIER_ATTN_KEPT_DOWN_EXEMPT and used + delta_10 <= available_bytes:
             tiers[i] = TIER_FULL_SAVE
             used += delta_10
@@ -812,9 +973,10 @@ def _add_dropped_mm_(
     seed: int,
     *,
     base_row: int = 0,
+    scratch: torch.Tensor | None = None,
 ) -> None:
     """In-place ``dst += stateless_dropout(dh @ a_mat, drop_p, seed)`` via zero-allocation fused Triton kernel."""
-    fused_add_dropout_mm_(dst, dh, a_mat, drop_p, seed, base_row=base_row)
+    fused_add_dropout_mm_(dst, dh, a_mat, drop_p, seed, base_row=base_row, scratch=scratch)
 
 
 def _qkv_lora_forward(
@@ -825,9 +987,10 @@ def _qkv_lora_forward(
     *,
     seeds_qkv: tuple[int, int, int] = (0, 0, 0),
     inplace_h1: bool = False,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     lc = binding.lora_cache
-    qkvg = torch.mm(h1, binding.w_qkvg.t())
+    qkvg = torch.mm(h1, binding.w_qkvg.t(), out=out)
     if binding.drop_qkv <= 0.0 or (seeds_qkv[0] == seeds_qkv[1] == seeds_qkv[2]):
         h1_d = (
             stateless_dropout_(h1, binding.drop_qkv, seeds_qkv[0])
@@ -900,6 +1063,7 @@ def _gu_lora_and_swiglu_forward(
     seeds_gu: tuple[int, int] = (0, 0),
     base_row: int = 0,
     out: torch.Tensor | None = None,
+    sw_out: torch.Tensor | None = None,
     inplace_h2: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute ``gate_up`` (in-place updated with gate/up LoRA-B) and ``swiglu_out`` in one fused HBM pass."""
@@ -920,7 +1084,7 @@ def _gu_lora_and_swiglu_forward(
             h2, (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=base_row
         )
     swiglu_out = fused_lora_b_swiglu_fwd(
-        gate_up, h_g, lc.b_g, binding.lora_g.scaling, h_u, lc.b_u, binding.lora_u.scaling
+        gate_up, h_g, lc.b_g, binding.lora_g.scaling, h_u, lc.b_u, binding.lora_u.scaling, sw_out=sw_out
     )
     return gate_up, swiglu_out, h_g, h_u
 
@@ -936,13 +1100,15 @@ def _mlp_tiled_forward(
     offload_session: TileOffloadSession | None = None,
     layer_idx: int = -1,
     inplace_h2: bool = False,
+    sw_buf: torch.Tensor | None = None,
+    inplace_ydown_into_h2: bool = False,
 ) -> torch.Tensor:
     """Compute ``y_down [T, H]`` in token tiles so transient ``[tile, 2*I]`` gate/up buffers stay bounded at 16k-65k.
     An offload session stages each tile in the shared GPU ring. Host-backed tiles transfer to pinned memory
     and the backward pass reconstructs any remaining tiles from the input and its original dropout seeds."""
     tokens = h2.shape[0]
     lc = binding.lora_cache
-    y_down = torch.empty_like(h2)
+    y_down = h2 if inplace_ydown_into_h2 else torch.empty_like(h2)
     offload = offload_session is not None and offload_session.has_layer(layer_idx)
     tile_indices = offload_session.forward_tiles(layer_idx) if offload else range((tokens + tile - 1) // tile)
     for ti in tile_indices:
@@ -950,8 +1116,16 @@ def _mlp_tiled_forward(
         t1 = min(t0 + tile, tokens)
         rows = t1 - t0
         gu_dst = offload_session.acquire_fwd_slot(layer_idx, ti, rows) if offload else None
+        sw_dst = sw_buf[:rows] if (sw_buf is not None and sw_buf.shape[0] >= rows) else None
         gu_t, sw_t, hg_t, hu_t = _gu_lora_and_swiglu_forward(
-            h2[t0:t1], binding, inter, seeds_gu=seeds_gu, base_row=t0, out=gu_dst, inplace_h2=inplace_h2
+            h2[t0:t1],
+            binding,
+            inter,
+            seeds_gu=seeds_gu,
+            base_row=t0,
+            out=gu_dst,
+            sw_out=sw_dst,
+            inplace_h2=inplace_h2,
         )
         del hg_t, hu_t
         if offload:
@@ -1030,6 +1204,7 @@ def _mlp_tiled_backward(
             gu_t, d_sw_t, write_swiglu_inplace=True, drop_p=binding.drop_d, drop_seed=seed_d, base_row=t0
         )
         sw_t = d_sw_t
+        del d_sw_t
         if offload:
             offload_session.release_bwd_tile(layer_idx, ti)
         else:
@@ -1134,6 +1309,9 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         offload_session: TileOffloadSession | None = None,
         layer_idx: int = -1,
         save_x_mid: bool = False,
+        allow_invert_post_ff: bool | None = None,
+        fwd_arena: _ForwardTransientArena | None = None,
+        drop_attn_out: bool = False,
     ) -> torch.Tensor:
         batch, seq_len, hidden = x.shape
         tokens = batch * seq_len
@@ -1147,9 +1325,20 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         k_cols = binding.n_kv_heads * binding.head_dim
         inter = binding.inter_dim
         window_size = _layer_window_size(binding.sliding_window, seq_len)
+        empty = _empty_0(x.device, dt)
 
-        h1, rstd_in = centered_rmsnorm_fwd(x_2d, binding.w_in, binding.eps_in)
-        qkvg, h_q, h_k, h_v = _qkv_lora_forward(h1, binding, q_cols, k_cols, seeds_qkv=seeds_qkv, inplace_h1=True)
+        h1, rstd_in = centered_rmsnorm_fwd(
+            x_2d, binding.w_in, binding.eps_in, out=(fwd_arena.h1 if fwd_arena is not None else None)
+        )
+        qkvg, h_q, h_k, h_v = _qkv_lora_forward(
+            h1,
+            binding,
+            q_cols,
+            k_cols,
+            seeds_qkv=seeds_qkv,
+            inplace_h1=True,
+            out=(fwd_arena.qkvg if fwd_arena is not None else None),
+        )
         del h1
         q_rot, k_rot, v_out, q_rstd, k_rstd = fused_qkv_qk_norm_scale_rope_fwd(
             qkvg,
@@ -1165,13 +1354,19 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         )
 
         keep_attn = tier <= TIER_ATTN_KEPT_DOWN_EXEMPT
-        direct_fa3 = isinstance(attn_fn, _DirectFlashAttn3)
+        direct_fa3 = isinstance(attn_fn, (_DirectFlashAttn3, _DirectFlashAttn4))
+        drop_attn = drop_attn_out and keep_attn and direct_fa3 and (window_size != (-1, -1))
         extra_attn = ()
         if direct_fa3:
             attn_out, attn_lse = attn_fn.forward(q_rot, k_rot, v_out, binding.attn_scaling, window_size)
             attn_out_2d = attn_out.reshape(tokens, q_cols)
             if keep_attn:
-                extra_attn = (q_rot, k_rot, v_out, attn_out, attn_lse)
+                if drop_attn:
+                    extra_attn = (q_rot, k_rot, v_out, empty, empty)
+                    del attn_lse
+                    attn_lse = None
+                else:
+                    extra_attn = (q_rot, k_rot, v_out, attn_out, attn_lse)
             else:
                 del q_rot, k_rot, v_out, attn_lse
                 attn_lse = None
@@ -1190,10 +1385,13 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             del q_rot, k_rot, v_out
 
         gated_attn, gate_pre = fused_attn_sigmoid_gate_fwd(
-            attn_out_2d, qkvg[:, q_cols + 2 * k_cols :], save_gate=keep_attn
+            attn_out_2d,
+            qkvg[:, q_cols + 2 * k_cols :],
+            save_gate=keep_attn,
+            gated_out=(fwd_arena.gated_attn if fwd_arena is not None else None),
         )
         del qkvg
-        if not keep_attn:
+        if not keep_attn or drop_attn:
             del attn_out, attn_out_2d
 
         y_o = torch.mm(gated_attn, binding.w_o.t())
@@ -1202,21 +1400,58 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         fused_lora_b_add_(y_o, h_o, lc.b_o, binding.lora_o.scaling)
         del gated_attn
 
+        if allow_invert_post_ff is None:
+            invert_post_ff = keep_attn and _invert_post_mlp(binding.w_post_ff, dt, default=False)
+        else:
+            invert_post_ff = keep_attn and allow_invert_post_ff and _invert_post_mlp(binding.w_post_ff, dt, default=True)
+        keep_x_mid = tier == TIER_FULL_SAVE and save_x_mid and not invert_post_ff
+
         x_mid, h2, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fwd(
-            x_2d, y_o, binding.w_post_attn, binding.eps_post_attn, binding.w_pre_ff, binding.eps_pre_ff, write_x_mid=True
+            x_2d,
+            y_o,
+            binding.w_post_attn,
+            binding.eps_post_attn,
+            binding.w_pre_ff,
+            binding.eps_pre_ff,
+            write_x_mid=True,
+            x_mid_out=(fwd_arena.x_mid if (fwd_arena is not None and not keep_x_mid) else None),
+            h_next_out=(fwd_arena.h2 if fwd_arena is not None else None),
         )
         if not keep_attn:
             del y_o, h_o, h_q, h_k, h_v, q_rstd, k_rstd, rstd_in, rstd_post_attn, rstd_pre_ff
 
         if tier == TIER_FULL_SAVE or tokens <= mlp_tile:
-            gate_up, swiglu_out, h_g, h_u = _gu_lora_and_swiglu_forward(
-                h2, binding, inter, seeds_gu=seeds_gu, inplace_h2=True
-            )
-            del h2
-            y_down = torch.mm(swiglu_out, binding.w_down.t())
-            h_d = fused_drop_mm_fwd(swiglu_out, lc.a_d, binding.drop_d, seed_d, inplace_x=True)
-            fused_lora_b_add_(y_down, h_d, lc.b_d, binding.lora_d.scaling)
-            del swiglu_out
+            if fwd_arena is not None and tokens > fwd_arena.sw_rows:
+                # Stream SwiGLU -> down_proj in tile strips through the arena so 32k Tier-0 never allocates 1.25 GiB.
+                gate_up, h_g, h_u = _gu_lora_forward(h2, binding, inter, seeds_gu=seeds_gu, inplace_h2=True)
+                y_down = h2 if invert_post_ff else torch.empty_like(h2)
+                h_d = torch.empty((tokens, lc.a_d.shape[0]), device=x.device, dtype=dt)
+                tile_s = fwd_arena.sw_rows
+                for t0 in range(0, tokens, tile_s):
+                    t1 = min(t0 + tile_s, tokens)
+                    rows_t = t1 - t0
+                    sw_t = _glu_forward(
+                        gate_up[t0:t1, :inter], gate_up[t0:t1, inter:], GluCombine.silu(), out=fwd_arena.sw_buf[:rows_t]
+                    )
+                    yd_t = y_down[t0:t1]
+                    torch.mm(sw_t, binding.w_down.t(), out=yd_t)
+                    hd_t = fused_drop_mm_fwd(sw_t, lc.a_d, binding.drop_d, seed_d, base_row=t0, inplace_x=True)
+                    h_d[t0:t1].copy_(hd_t)
+                    fused_lora_b_add_(yd_t, hd_t, lc.b_d, binding.lora_d.scaling)
+                del h2
+            else:
+                sw_dst = (
+                    fwd_arena.sw_buf[:tokens] if (fwd_arena is not None and fwd_arena.sw_rows >= tokens) else None
+                )
+                gate_up, swiglu_out, h_g, h_u = _gu_lora_and_swiglu_forward(
+                    h2, binding, inter, seeds_gu=seeds_gu, sw_out=sw_dst, inplace_h2=True
+                )
+                y_down = h2 if invert_post_ff else torch.empty_like(h2)
+                del h2
+                torch.mm(swiglu_out, binding.w_down.t(), out=y_down)
+                h_d = fused_drop_mm_fwd(swiglu_out, lc.a_d, binding.drop_d, seed_d, inplace_x=True)
+                fused_lora_b_add_(y_down, h_d, lc.b_d, binding.lora_d.scaling)
+                del swiglu_out
         else:
             y_down = _mlp_tiled_forward(
                 h2,
@@ -1228,14 +1463,22 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 offload_session=offload_session,
                 layer_idx=layer_idx,
                 inplace_h2=True,
+                sw_buf=(fwd_arena.sw_buf if fwd_arena is not None else None),
+                inplace_ydown_into_h2=invert_post_ff,
             )
             del h2
             gate_up = h_g = h_u = h_d = None
 
         x_out, rstd_post_ff = fused_post_norm_res_fwd(x_mid, y_down, binding.w_post_ff, binding.eps_post_ff)
-        keep_x_mid = tier == TIER_FULL_SAVE and save_x_mid
+        ctx.invert_post_ff = invert_post_ff
+        ctx.drop_attn_out = drop_attn
         if not keep_x_mid:
             del x_mid
+        down_state = x_out if ctx.invert_post_ff else y_down
+        del y_down
+        if ctx.invert_post_ff:
+            # Autograd checks for in-place changes to the frozen gain before using it as a divisor.
+            extra_attn += (binding.w_post_ff,)
 
         ctx.binding = binding
         ctx.attn_fn = attn_fn
@@ -1250,7 +1493,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         ctx.window_size = window_size
         ctx.has_rope = cos is not None and sin is not None
 
-        empty = _empty_0(x.device, dt)
         cos_s = cos if ctx.has_rope else empty
         sin_s = sin if ctx.has_rope else empty
 
@@ -1260,7 +1502,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 x_2d,
                 a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
                 cos_s, sin_s,
-                y_o, gate_pre, y_down, gate_up, x_mid_s,
+                y_o, gate_pre, down_state, gate_up, x_mid_s,
                 rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
                 h_q, h_k, h_v, h_o, h_g, h_u, h_d,
                 *extra_attn,
@@ -1271,7 +1513,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 x_2d,
                 a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
                 cos_s, sin_s,
-                y_o, gate_pre, y_down,
+                y_o, gate_pre, down_state,
                 rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
                 h_q, h_k, h_v, h_o,
                 *extra_attn,
@@ -1282,10 +1524,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 x_2d,
                 a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
                 cos_s, sin_s,
-                y_down, rstd_post_ff,
+                down_state, rstd_post_ff,
             )
         else:
-            del gate_up, h_g, h_u, h_d, y_down, rstd_post_ff
+            del gate_up, h_g, h_u, h_d, down_state, rstd_post_ff
             ctx.save_for_backward(
                 x_2d,
                 a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d,
@@ -1310,6 +1552,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         k_cols = binding.n_kv_heads * binding.head_dim
         inter = binding.inter_dim
         saved = ctx.saved_tensors
+        post_ff_weight = binding.w_post_ff
+        if ctx.invert_post_ff:
+            post_ff_weight = saved[-1]
+            saved = saved[:-1]
         x_2d = saved[0]
         a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d = saved[1:15]
         cos_s, sin_s = saved[15], saved[16]
@@ -1324,7 +1570,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
 
         if tier == TIER_FULL_SAVE:
             (
-                y_o, gate_pre, y_down, gate_up, x_mid_s,
+                y_o, gate_pre, down_state, gate_up, x_mid_s,
                 rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
                 h_q, h_k, h_v, h_o, h_g, h_u, h_d,
                 q_leaf, k_leaf, v_leaf, attn_out, attn_lse,
@@ -1337,7 +1583,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 )
         elif tier == TIER_ATTN_KEPT_DOWN_EXEMPT:
             (
-                y_o, gate_pre, y_down,
+                y_o, gate_pre, down_state,
                 rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
                 h_q, h_k, h_v, h_o,
                 q_leaf, k_leaf, v_leaf, attn_out, attn_lse,
@@ -1401,9 +1647,18 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 del swiglu_re
                 _, rstd_post_ff = centered_rmsnorm_fwd(y_down, binding.w_post_ff, binding.eps_post_ff)
 
+            down_state = y_down
+            del y_down
+
+        # Local tensor names now cover every remaining reader. Retained traversals keep the context's saves.
+        del saved
+        ctx.maybe_clear_saved_tensors()
+
         # --- 1 & 2. Post-FF RMSNorm + down_proj + SwiGLU + gate/up backward ---
-        d_y_down = centered_rmsnorm_bwd_dx(dx_out, y_down, binding.w_post_ff, rstd_post_ff)
-        del y_down, rstd_post_ff
+        d_y_down = centered_rmsnorm_bwd_dx(
+            dx_out, down_state, post_ff_weight, rstd_post_ff, residual=x_mid if ctx.invert_post_ff else None
+        )
+        del down_state, rstd_post_ff
 
         if use_tiled_mlp:
             d_h2, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d = _mlp_tiled_backward(
@@ -1414,32 +1669,81 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
             del d_y_down, h2
         else:
-            d_swiglu = torch.mm(d_y_down, binding.w_down)
-            d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
-            _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
-            # Overwrites d_swiglu in-place with recomputed (optionally Philox-dropped) swiglu_out!
-            d_gate_up = fused_swiglu_packed_bwd_with_out(
-                gate_up, d_swiglu, write_swiglu_inplace=True, drop_p=binding.drop_d, drop_seed=seed_d
+            pack_derivatives = tier == TIER_FULL_SAVE and tokens > mlp_tile and (
+                not gate_up.is_cuda
+                or tokens >= 32768
+                or torch.cuda.get_device_properties(gate_up.device).total_memory < _LARGE_VRAM_BYTES
             )
-            swiglu_out = d_swiglu
+            if pack_derivatives:
+                d_gate_up = gate_up.new_empty((tokens, 2 * inter))
+                d_swiglu = d_gate_up.view(-1)[: tokens * inter].view(tokens, inter)
+                replay_dropped_swiglu_(gate_up, d_swiglu, binding.drop_d, seed_d, mlp_tile)
+                d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
+                d_a_d = _mm_to_dtype(d_h_d.t(), d_swiglu, a_d.dtype)
+                torch.mm(d_y_down, binding.w_down, out=d_swiglu)
+                d_swiglu_scratch = d_gate_up.view(-1)[tokens * inter :].view(tokens, inter)
+                _add_dropped_mm_(
+                    d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d, scratch=d_swiglu_scratch
+                )
+                expand_swiglu_derivative_(gate_up, d_gate_up, mlp_tile)
+            else:
+                d_swiglu = torch.mm(d_y_down, binding.w_down)
+                d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
+                _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
+                d_gate_up = fused_swiglu_packed_bwd_with_out(
+                    gate_up, d_swiglu, write_swiglu_inplace=True, drop_p=binding.drop_d, drop_seed=seed_d
+                )
+                if h_d is None:
+                    h_d = torch.mm(d_swiglu, lc.a_d.t())
+                d_a_d = _mm_to_dtype(d_h_d.t(), d_swiglu, a_d.dtype)
             del gate_up
-
-            if h_d is None:
-                h_d = torch.mm(swiglu_out, lc.a_d.t())
             d_b_d = _scaled_mm_grad(d_y_down.t(), h_d, binding.lora_d.scaling, b_d.dtype)
-            d_a_d = _mm_to_dtype(d_h_d.t(), swiglu_out, a_d.dtype)
-            del d_y_down, d_h_d, swiglu_out, h_d
+            del d_y_down, d_h_d, d_swiglu, h_d
 
             d_h2 = torch.mm(d_gate_up, binding.w_gu)
-            d_b_g = _scaled_mm_grad(d_gate_up[:, :inter].t(), h_g, binding.lora_g.scaling, b_g.dtype)
-            d_b_u = _scaled_mm_grad(d_gate_up[:, inter:].t(), h_u, binding.lora_u.scaling, b_u.dtype)
+            r_g = lc.a_g.shape[0]
+            r_u = lc.a_u.shape[0]
+            use_bmm_gu = (
+                d_gate_up.is_cuda
+                and r_g == r_u
+                and d_gate_up.stride(1) == 1
+                and b_g.dtype == dt
+                and b_u.dtype == dt
+            )
+            if use_bmm_gu:
+                dy_t = d_gate_up.as_strided((2, inter, tokens), (inter, 1, d_gate_up.stride(0)))
+                h_pair = torch.stack((h_g, h_u), dim=0)
+                db_pair = torch.bmm(dy_t, h_pair)
+                d_b_g = db_pair[0]
+                d_b_u = db_pair[1]
+                if binding.lora_g.scaling != 1.0:
+                    d_b_g = d_b_g * binding.lora_g.scaling
+                if binding.lora_u.scaling != 1.0:
+                    d_b_u = d_b_u * binding.lora_u.scaling
+                del h_pair, db_pair
+            else:
+                d_b_g = _scaled_mm_grad(d_gate_up[:, :inter].t(), h_g, binding.lora_g.scaling, b_g.dtype)
+                d_b_u = _scaled_mm_grad(d_gate_up[:, inter:].t(), h_u, binding.lora_u.scaling, b_u.dtype)
             shared_gu = (binding.drop_gu <= 0.0) or (seed_g == seed_u)
             if shared_gu:
-                r_g = lc.a_g.shape[0]
-                r_u = lc.a_u.shape[0]
-                dh_gu = torch.empty((tokens, r_g + r_u), device=x_2d.device, dtype=dt)
-                _scaled_mm_into(d_gate_up[:, :inter], lc.b_g, binding.lora_g.scaling, dh_gu[:, :r_g])
-                _scaled_mm_into(d_gate_up[:, inter:], lc.b_u, binding.lora_u.scaling, dh_gu[:, r_g:])
+                if use_bmm_gu:
+                    dy_n = d_gate_up.as_strided((2, tokens, inter), (inter, d_gate_up.stride(0), 1))
+                    b_pair = torch.stack((lc.b_g, lc.b_u), dim=0)
+                    dh_pair = torch.bmm(dy_n, b_pair)
+                    if binding.lora_g.scaling == binding.lora_u.scaling:
+                        if binding.lora_g.scaling != 1.0:
+                            dh_pair.mul_(binding.lora_g.scaling)
+                    else:
+                        if binding.lora_g.scaling != 1.0:
+                            dh_pair[0].mul_(binding.lora_g.scaling)
+                        if binding.lora_u.scaling != 1.0:
+                            dh_pair[1].mul_(binding.lora_u.scaling)
+                    dh_gu = dh_pair.transpose(0, 1).contiguous().view(tokens, r_g + r_u)
+                    del b_pair, dh_pair
+                else:
+                    dh_gu = torch.empty((tokens, r_g + r_u), device=x_2d.device, dtype=dt)
+                    _scaled_mm_into(d_gate_up[:, :inter], lc.b_g, binding.lora_g.scaling, dh_gu[:, :r_g])
+                    _scaled_mm_into(d_gate_up[:, inter:], lc.b_u, binding.lora_u.scaling, dh_gu[:, r_g:])
                 _add_dropped_mm_(d_h2, dh_gu, lc.a_gu_cat, binding.drop_gu, seed_g)
                 if h2 is None:
                     h2_drop = centered_rmsnorm_recompute(
@@ -1490,6 +1794,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         del d_h2, x_mid, y_o, rstd_pre_ff, rstd_post_attn
 
         # --- 4. o_proj + sigmoid-gate backward ---
+        if ctx.drop_attn_out:
+            attn_out, attn_lse = ctx.attn_fn.forward(
+                q_leaf, k_leaf, v_leaf, binding.attn_scaling, ctx.window_size
+            )
         d_gated = torch.mm(d_y_o, binding.w_o)
         d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
         _add_dropped_mm_(d_gated, d_h_o, lc.a_o, binding.drop_o, seed_o)
@@ -1505,7 +1813,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             drop_seed=seed_o,
         )
         gated_recomp = d_gated
-        del gate_pre
+        del gate_pre, d_gated
         d_b_o = _scaled_mm_grad(d_y_o.t(), h_o, binding.lora_o.scaling, b_o.dtype)
         d_a_o = _mm_to_dtype(d_h_o.t(), gated_recomp, a_o.dtype)
         del d_y_o, d_h_o, gated_recomp, h_o
@@ -1610,7 +1918,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         return (
             dx_in,
             d_a_q, d_b_q, d_a_k, d_b_k, d_a_v, d_b_v, d_a_o, d_b_o, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d,
-            None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None, None, None, None,
         )
 
 
@@ -1680,7 +1988,7 @@ def _is_unpadded_contiguous_batch(
     if position_ids is not None:
         if position_ids.ndim != 2 or position_ids.shape[1] != seq_len:
             return False, "non-2d or mismatched position_ids"
-        check_pos = not single_doc_proved and seq_len > 1
+        check_pos = not single_doc_proved and not is_position_restart_disabled() and seq_len > 1
     if check_mask and check_pos:
         ok = bool((attention_mask.all() & (position_ids[:, 1:] == position_ids[:, :-1] + 1).all()).item())
         if not ok:
@@ -1704,15 +2012,20 @@ def _available_activation_bytes(
     inter_dim: int,
     vocab_size: int,
     element_size: int,
+    compact_margin: bool = False,
 ) -> int:
     if device.type != "cuda":
         return 1 << 60
     total = torch.cuda.get_device_properties(device).total_memory
     allocated = torch.cuda.memory_allocated(device)
-    ce_scratch = min(tokens, 4096) * vocab_size * element_size + 2 * tokens * hidden_size * element_size
+    ce_rows = _chunk_rows(tokens, vocab_size, total_tokens=tokens, device=device)
+    ce_scratch = ce_rows * vocab_size * element_size + 2 * tokens * hidden_size * element_size
     attn_bwd_scratch = tokens * (5 * q_dim + 2 * kv_dim) * element_size
     mlp_tile_scratch = min(tokens, _MLP_TILE_TOKENS) * 5 * inter_dim * element_size
-    base_margin = max(_MIN_HEADROOM_BYTES, int(total * _HEADROOM_FRACTION))
+    if compact_margin:
+        base_margin = max(_COMPACT_MIN_HEADROOM_BYTES, int(total * _COMPACT_HEADROOM_FRACTION))
+    else:
+        base_margin = max(_MIN_HEADROOM_BYTES, int(total * _HEADROOM_FRACTION))
     headroom = base_margin + ce_scratch + attn_bwd_scratch + mlp_tile_scratch
     return max(0, total - allocated - headroom)
 
@@ -1805,12 +2118,24 @@ def _build_composite_model_forward(original):
             media = pixel_values if pixel_values is not None else pixel_values_videos
             _restore_vision_submodules(self, media.device)
         elif uses_muse_glimmer_fused_layer() and mm_encoder_outputs is None:
+            freed_static = False
             if self.training:
-                _offload_unused_vision_submodules(self)
+                had_vis = getattr(self, _VISION_OFFLOAD_ATTR, None) is not None
+                if _offload_unused_vision_submodules(self) and not had_vis:
+                    freed_static = True
             if inputs_embeds is None and input_ids is not None:
+                embed_layer = self.get_input_embeddings()
+                if self.training and input_ids.is_cuda:
+                    n_tok = int(input_ids.numel())
+                    large_vram = torch.cuda.get_device_properties(input_ids.device).total_memory >= _LARGE_VRAM_BYTES
+                    if n_tok >= 32768 or (n_tok >= 16384 and not large_vram):
+                        had_emb = hasattr(embed_layer, "_halo_host_embedding_state")
+                        if maybe_offload_frozen_embedding(embed_layer) and not had_emb:
+                            freed_static = True
+                if freed_static and input_ids.is_cuda:
+                    torch.cuda.empty_cache()
                 # Avoid upstream boolean-index assignment (syncing nonzero on CUDA) on text-only rows.
                 multimodal_mask = (input_ids == self.config.image_token_id) | (input_ids == self.config.video_token_id)
-                embed_layer = self.get_input_embeddings()
                 inputs_embeds = embed_layer(input_ids.masked_fill(multimodal_mask, 0))
                 input_ids = None
                 lm = getattr(self, "language_model", None)
@@ -1825,6 +2150,8 @@ def _build_composite_model_forward(original):
                 ):
                     lm._halo_frozen_input_embeds = inputs_embeds
                     frozen_embeds_owner = lm
+            elif freed_static and inputs_embeds is not None and inputs_embeds.is_cuda:
+                torch.cuda.empty_cache()
         try:
             return original(
                 self,
@@ -1977,7 +2304,33 @@ def _build_text_model_forward(original):
         tokens = batch * seq_len
         q_dim = b0.n_q_heads * b0.head_dim
         kv_dim = b0.n_kv_heads * b0.head_dim
+        qkvg_dim = q_dim + 2 * kv_dim + q_dim
         lora_rank = max(b0.lora_q.a.shape[0], b0.lora_g.a.shape[0])
+
+        use_fwd_arena = (
+            hidden_states.is_cuda
+            and tokens >= 16384
+            and env_flag("HALO_MUSE_GLIMMER_FWD_ARENA", True)
+        )
+        fwd_arena = (
+            _ForwardTransientArena(
+                tokens=tokens,
+                hidden=hidden,
+                q_cols=q_dim,
+                qkvg_cols=qkvg_dim,
+                inter=b0.inter_dim,
+                sw_rows=(tokens if tokens <= 16384 else _MLP_TILE_TOKENS),
+                device=hidden_states.device,
+                dtype=hidden_states.dtype,
+            )
+            if use_fwd_arena
+            else None
+        )
+        compact_margin = (
+            use_fwd_arena
+            and hidden_states.is_cuda
+            and has_preallocated_opt_slabs(hidden_states.device.index)
+        )
         avail_bytes = _available_activation_bytes(
             hidden_states.device,
             tokens=tokens,
@@ -1987,22 +2340,53 @@ def _build_text_model_forward(original):
             inter_dim=b0.inter_dim,
             vocab_size=int(getattr(self.config, "vocab_size", 202048)),
             element_size=hidden_states.element_size(),
+            compact_margin=compact_margin,
         )
+        layer_types = self.config.layer_types[: len(layers)]
+        override = _remat_tier_override()
+        blackwell = hidden_states.is_cuda and torch.cuda.get_device_capability(hidden_states.device)[0] == 10
+        prefer_local_tier0 = blackwell and tokens == 4 * _MLP_TILE_TOKENS
+
+        def plan_for_bytes(
+            available: int,
+            inv_layers: frozenset[int],
+            *,
+            swa_recomp: bool = False,
+            prefer_local: bool = False,
+        ) -> list[int]:
+            return resolve_layer_tiers(
+                len(layers), layer_types, tokens=tokens, hidden_size=hidden, q_dim=q_dim, kv_dim=kv_dim,
+                inter_dim=b0.inter_dim, n_q_heads=b0.n_q_heads, element_size=hidden_states.element_size(),
+                available_bytes=max(0, available), lora_rank=lora_rank,
+                override=override, invertible_post_mlp=inv_layers,
+                swa_fa_recompute=swa_recomp, prefer_local_tier0=prefer_local,
+            )
+
+        # Exact-first overflow gating: keep 0% residual inversion & 0% SWA replay whenever 52/52 Tier-0 fits natively.
+        tiers_exact = plan_for_bytes(avail_bytes, frozenset())
+        swa_fa_recompute = False
+        if all(t == TIER_FULL_SAVE for t in tiers_exact):
+            invertible_post_mlp: frozenset[int] = frozenset()
+            tiers = tiers_exact
+        else:
+            invertible_post_mlp = frozenset(
+                i
+                for i, binding in enumerate(bindings[:-1])
+                if _invert_post_mlp(binding.w_post_ff, hidden_states.dtype, default=True)
+            )
+            swa_fa_recompute = (
+                isinstance(attn_fn, (_DirectFlashAttn3, _DirectFlashAttn4))
+                and tokens >= 16384
+                and env_flag("HALO_MUSE_GLIMMER_SWA_FA_RECOMPUTE", True)
+            )
+            tiers = plan_for_bytes(
+                avail_bytes,
+                invertible_post_mlp,
+                swa_recomp=swa_fa_recompute,
+                prefer_local=prefer_local_tier0,
+            )
+
         plan_avail_bytes = avail_bytes
-        tiers = resolve_layer_tiers(
-            len(layers),
-            self.config.layer_types[: len(layers)],
-            tokens=tokens,
-            hidden_size=hidden,
-            q_dim=q_dim,
-            kv_dim=kv_dim,
-            inter_dim=b0.inter_dim,
-            n_q_heads=b0.n_q_heads,
-            element_size=hidden_states.element_size(),
-            available_bytes=avail_bytes,
-            lora_rank=lora_rank,
-            override=_remat_tier_override(),
-        )
         offload_session: TileOffloadSession | None = None
         if (
             activation_offload_enabled()
@@ -2012,24 +2396,16 @@ def _build_text_model_forward(original):
         ):
             pool = get_offload_pool(hidden_states.device)
             offload_tiers = tiers
-            offload_avail = avail_bytes
+            slot_bytes = _MLP_TILE_TOKENS * (2 * b0.inter_dim) * hidden_states.element_size()
+            remaining = avail_bytes
             # A reusable stage is already included in the allocator's live byte count.
             if not pool.has_gpu_stage(_MLP_TILE_TOKENS, 2 * b0.inter_dim, hidden_states.dtype):
-                stage_bytes = 2 * _MLP_TILE_TOKENS * (2 * b0.inter_dim) * hidden_states.element_size()
-                offload_avail = max(0, avail_bytes - stage_bytes)
-                offload_tiers = resolve_layer_tiers(
-                    len(layers),
-                    self.config.layer_types[: len(layers)],
-                    tokens=tokens,
-                    hidden_size=hidden,
-                    q_dim=q_dim,
-                    kv_dim=kv_dim,
-                    inter_dim=b0.inter_dim,
-                    n_q_heads=b0.n_q_heads,
-                    element_size=hidden_states.element_size(),
-                    available_bytes=offload_avail,
-                    lora_rank=lora_rank,
-                    override=_remat_tier_override(),
+                remaining -= 2 * slot_bytes
+                offload_tiers = plan_for_bytes(
+                    remaining,
+                    invertible_post_mlp,
+                    swa_recomp=swa_fa_recompute,
+                    prefer_local=prefer_local_tier0,
                 )
             # Prioritize Tier-1 layers (already keep attention+down), then Tier-2, then Tier-3.
             offload_candidates = [
@@ -2040,7 +2416,23 @@ def _build_text_model_forward(original):
             if offload_candidates:
                 # On datacenter Blackwell the projections outrun the host link during long tiled MLPs.
                 # With four full tiles, successive pairs of writers leave time for each outgoing copy.
-                blackwell = torch.cuda.get_device_capability(hidden_states.device)[0] == 10
+                paired = blackwell and tokens == 4 * _MLP_TILE_TOKENS
+                three_tile_layers: frozenset[int] = frozenset()
+                if paired and override is None:
+                    # The third forward slot must fit alongside all retained activations.
+                    after_slot = remaining - slot_bytes
+                    minimum = len(layers) * tokens * hidden * hidden_states.element_size()
+                    if (
+                        after_slot >= minimum
+                        and plan_for_bytes(
+                            after_slot,
+                            invertible_post_mlp,
+                            swa_recomp=swa_fa_recompute,
+                            prefer_local=prefer_local_tier0,
+                        )
+                        == offload_tiers
+                    ):
+                        three_tile_layers = frozenset(i for i in offload_candidates if layer_types[i] == "full_attention")
                 offload_session = TileOffloadSession(
                     pool,
                     offload_candidates,
@@ -2051,13 +2443,19 @@ def _build_text_model_forward(original):
                     keep_terminal_tiles=True,
                     host_tail_only=blackwell and tokens > 3 * _MLP_TILE_TOKENS,
                     replay_before_streamed=blackwell and tokens == 2 * _MLP_TILE_TOKENS,
-                    pair_forward_tiles=blackwell and tokens == 4 * _MLP_TILE_TOKENS,
+                    pair_forward_tiles=paired,
+                    three_tile_layers=three_tile_layers,
                 )
                 if offload_session.active_layers:
                     tiers = offload_tiers
-                    plan_avail_bytes = offload_avail
+                    plan_avail_bytes = max(0, remaining)
                 else:
                     offload_session = None
+
+        if offload_session is None and hidden_states.is_cuda and all(t == TIER_FULL_SAVE for t in tiers):
+            pool = get_offload_pool(hidden_states.device)
+            if pool.has_gpu_stage(_MLP_TILE_TOKENS, 2 * b0.inter_dim, hidden_states.dtype):
+                pool.release_gpu_stage()
 
         x_mid_flags = resolve_x_mid_retention(
             tiers,
@@ -2073,13 +2471,14 @@ def _build_text_model_forward(original):
         )
         n_offload = len(offload_session.active_layers) if offload_session is not None else 0
         n_x_mid = sum(x_mid_flags)
-        shape_key = (batch, seq_len, tuple(tiers), n_offload, n_x_mid)
+        n_swa_recomp = sum(1 for i, t in enumerate(tiers) if swa_fa_recompute and t <= TIER_ATTN_KEPT_DOWN_EXEMPT and layer_types[i] != "full_attention")
+        shape_key = (batch, seq_len, tuple(tiers), n_offload, n_x_mid, n_swa_recomp)
         if getattr(self, "_halo_logged_plan", None) != shape_key:
             self._halo_logged_plan = shape_key
             counts = {t: tiers.count(t) for t in sorted(set(tiers))}
             logger.info(
                 "Muse Glimmer fused path active: shape=%dx%d, avail=%.2f GiB, lora_drop=%.3f, tiers=%s, "
-                "offload_gu=%d, keep_x_mid=%d",
+                "offload_gu=%d, keep_x_mid=%d, swa_recomp=%d, arena=%d",
                 batch,
                 seq_len,
                 avail_bytes / 1024**3,
@@ -2087,6 +2486,8 @@ def _build_text_model_forward(original):
                 counts,
                 n_offload,
                 n_x_mid,
+                n_swa_recomp,
+                int(fwd_arena is not None),
             )
 
         any_drop = any(
@@ -2115,12 +2516,19 @@ def _build_text_model_forward(original):
                 offload_session,
                 i,
                 x_mid_flags[i],
+                i in invertible_post_mlp,
+                fwd_arena,
+                swa_fa_recompute and (layer_types[i] != "full_attention"),
             )
 
+        del fwd_arena
         if offload_session is not None:
             offload_session.start_backward_prefetch()
 
-        hidden_states = self.norm(hidden_states)
+        if hidden_states.is_cuda and not _has_hooks(self.norm):
+            hidden_states = frozen_uncentered_rmsnorm(hidden_states, self.norm, trusted_uncentered=True)
+        else:
+            hidden_states = self.norm(hidden_states)
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
 
     setattr(fused_text_model_forward, _FORWARD_ATTR, True)
@@ -2159,6 +2567,11 @@ def _warm_muse_glimmer(model: nn.Module) -> None:
         gate_mod.out_features,
         lora_rank=lora_rank,
     )
+    final_norm = getattr(backbone, "norm", None)
+    if final_norm is not None and not _has_hooks(final_norm):
+        dummy_x = torch.zeros((1, 1, layer0.hidden_size), device=w_q.device, dtype=w_q.dtype)
+        frozen_uncentered_rmsnorm(dummy_x, final_norm, trusted_uncentered=True)
+        del dummy_x
     if not _shared_lora_dropout_enabled():
         lora_drop = getattr(attn.q_proj, "lora_dropout", None)
         has_dropout: bool | None = None
@@ -2175,6 +2588,11 @@ def _warm_muse_glimmer(model: nn.Module) -> None:
             lora_rank=lora_rank,
             has_dropout=has_dropout,
         )
+    # Scale-1 Eager Domino Pack: pack all decoder layers once before Step 1 and flush warmup/load cavities.
+    if get_global_world_size() == 1:
+        for layer in layers:
+            _bind_layer_or_reason(layer, w_q.dtype)
+        torch.cuda.empty_cache()
 
 
 def apply_muse_glimmer_patches() -> None:

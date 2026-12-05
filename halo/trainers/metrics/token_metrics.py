@@ -142,8 +142,10 @@ class TokenMetricsMixin:
         if input_ids is None:
             return None
         attention_mask = inputs.get("attention_mask")
-        valid = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
         position_ids = inputs.get("position_ids")
+        if attention_mask is None and (position_ids is None or position_ids.shape != input_ids.shape):
+            return torch.full((input_ids.shape[0],), input_ids.shape[1], dtype=torch.long)
+        valid = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
         if position_ids is None or position_ids.shape != input_ids.shape:
             return valid.sum(dim=1)
         # A document starts where the positions reset and at every row's first valid token, so rows
@@ -183,6 +185,8 @@ class TokenMetricsMixin:
         flops = self._attention_layout.flops_for_documents(lengths, own_tokens)
         step = torch.stack((flops, (lengths > 0).sum().to(flops)))
         prev = getattr(self, "_local_attention_work_accum", None)
+        if prev is not None and prev.device != step.device:
+            prev = prev.to(step.device)
         self._local_attention_work_accum = step if prev is None else prev + step
 
     def drain_step_work(self) -> tuple[float, int, float]:

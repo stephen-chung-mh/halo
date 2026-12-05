@@ -12,8 +12,6 @@ from halo.kernels.masked_lora import (
     fused_rmsnorm_masked_lora_da,
 )
 
-pytestmark = pytest.mark.cpu
-
 
 @pytest.mark.parametrize("n_proj", [1, 2, 3])
 @pytest.mark.parametrize("drop_p", [0.0, 0.25])

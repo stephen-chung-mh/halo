@@ -221,9 +221,12 @@ def _kernel_args(combine: GluCombine) -> dict:
     }
 
 
-def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+def _glu_forward(
+    gate: torch.Tensor, up: torch.Tensor, combine: GluCombine, *, out: torch.Tensor | None = None
+) -> torch.Tensor:
     n_rows, width = gate.shape
-    out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
+    if out is None:
+        out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
     _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
     return out
