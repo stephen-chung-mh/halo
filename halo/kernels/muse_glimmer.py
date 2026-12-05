@@ -1403,55 +1403,39 @@ def replay_dropped_swiglu_(
             stateless_dropout_(out[span], drop_p, seed, base_row=start)
 
 
-@triton.jit
-def _expand_swiglu_subtrees(
-    gate_up_ptr, work_ptr, rows, width, stride_gu, first_root,
-    ROOT_GROUP: tl.constexpr, LEVELS: tl.constexpr, COLS: tl.constexpr,
-):
-    root = first_root + tl.program_id(0).to(tl.int64)
-    lane = tl.arange(0, 1 << LEVELS)
-    # A subtree level of size k begins at global row root*k and local lane k.
-    group_width = tl.full((1 << LEVELS,), 1, tl.int32)
-    for level in tl.static_range(1, LEVELS):
-        group_width = tl.where(lane >= (1 << level), 1 << level, group_width)
-    row = (root - 1) * group_width + lane
-    col = tl.program_id(1).to(tl.int64) * COLS + tl.arange(0, COLS)
-    mask = ((row < rows) & ((lane != 0) | ROOT_GROUP))[:, None] & (col < width)[None, :]
-    src = row[:, None] * width + col[None, :]
-    dst = (2 * row[:, None]) * width + col[None, :]
-    dy = tl.load(work_ptr + src, mask, other=0.0).to(tl.float32)
-    # Outputs 2*r and 2*r+1 may replace inputs held by other warps of this subtree.
-    tl.debug_barrier()
-    gu = gate_up_ptr + row[:, None] * stride_gu + col[None, :]
-    gate = tl.load(gu, mask, other=0.0).to(tl.float32)
-    up = tl.load(gu + width, mask, other=0.0).to(tl.float32)
-    sig = tl.sigmoid(gate)
-    tl.store(work_ptr + dst, dy * up * sig * (1.0 + gate * (1.0 - sig)), mask)
-    tl.store(work_ptr + dst + width, dy * (gate * sig), mask)
-
-
-def _swiglu_expansion_groups(rows: int):
-    # In descending depth order, partition the row tree into disjoint subtrees in each launch.
-    levels = max(1, (rows - 1).bit_length())
-    while levels:
-        count = min(5, levels)
-        levels -= count
-        yield 1 << levels, count
-
-
 def expand_swiglu_derivative_(gate_up: torch.Tensor, packed: torch.Tensor, tile_rows: int) -> None:
-    """Expand a contiguous [T, I] derivative in the prefix of packed into [T, 2*I], preserving gate_up."""
+    """Expand a contiguous [T, I] derivative in the prefix of packed into [T, 2*I], preserving gate_up.
+
+    Processes descending disjoint halves [start, end) -> [2*start, 2*end) (so 2*start >= end for every
+    multi-row launch, and end == 1 runs a single row with same-thread register ordering), avoiding any
+    cross-warp in-place global aliasing without intra-CTA barriers."""
     rows, two_i = packed.shape
     width = two_i // 2
-    if packed.is_cuda:
-        for first_root, levels in _swiglu_expansion_groups(rows):
-            _expand_swiglu_subtrees[(first_root, triton.cdiv(width, 128))](
-                gate_up, packed, rows, width, gate_up.stride(0), first_root,
-                ROOT_GROUP=first_root == 1, LEVELS=levels, COLS=128,
-                num_warps=4,
-            )
-        return
     dy = packed.view(-1)[: rows * width].view(rows, width)
+    if packed.is_cuda:
+        end = rows
+        while end:
+            start = (end + 1) // 2 if end > 1 else 0
+            span_rows = end - start
+            _swiglu_packed_bwd_with_out_kernel[(span_rows, triton.cdiv(width, _ELEM_BLOCK))](
+                gate_up[start:end],
+                dy[start:end],
+                packed[start:end],
+                gate_up.stride(0),
+                width,
+                packed.stride(0),
+                width,
+                0,
+                0,
+                1.0,
+                0,
+                WRITE_SWIGLU_INPLACE=False,
+                HAS_DROPOUT=False,
+                BLOCK=_ELEM_BLOCK,
+                num_warps=8,
+            )
+            end = start
+        return
     end = rows
     while end:
         start = max((end + 1) // 2 if end > 1 else 0, end - tile_rows)
