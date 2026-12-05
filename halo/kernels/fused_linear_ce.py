@@ -237,15 +237,15 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         chunk = _chunk_rows(n_active, vocab_size)
         loss_sum = torch.zeros((), device=device, dtype=torch.float32)
         correct_sum = torch.zeros((), device=device, dtype=torch.int64)
-        grad_hidden = hidden_states.new_zeros(hidden_states.shape) if need_x_grad else None
         dw_eff = torch.zeros_like(w_eff, dtype=torch.float32) if need_w_grad else None
         db_eff = torch.zeros_like(b_eff, dtype=torch.float32) if need_b_grad else None
 
         use_triton = hidden_states.is_cuda
         flat_grad_workspace = None
-        if (
+        grad_hidden = None
+        use_grad_workspace = (
             use_triton
-            and grad_hidden is not None
+            and need_x_grad
             and not need_w_grad
             and not need_b_grad
             and (active_indices is None or active_indices_strictly_increasing)
@@ -253,8 +253,19 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
             and hidden_states.dtype == w_eff.dtype
             and vocab_size >= hidden_dim
             and (not torch.is_autocast_enabled(device.type) or torch.get_autocast_dtype(device.type) == w_eff.dtype)
-        ):
-            flat_grad_workspace = grad_hidden.view(-1, hidden_dim)
+        )
+        # The dense expansion must fit in the expired logits. Aligned rows preserve GEMM pointer alignment.
+        compact_rows = (
+            use_grad_workspace
+            and hidden_states.numel() <= min(n_active, chunk) * vocab_size
+            and hidden_dim * hidden_states.element_size() % 256 == 0
+        )
+        if compact_rows:
+            flat_grad_workspace = hidden_states.new_empty((n_active, hidden_dim))
+        elif need_x_grad:
+            grad_hidden = hidden_states.new_zeros(hidden_states.shape)
+            if use_grad_workspace:
+                flat_grad_workspace = grad_hidden.view(-1, hidden_dim)
         dirty_rows = 0
         has_bias = b_eff is not None
         has_scale = logit_scale is not None
@@ -271,8 +282,9 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
             if flat_grad_workspace is None:
                 x_c = flat_hidden.index_select(0, positions)
             else:
-                # At least m targets remain, so earlier sorted positions precede these last m rows.
-                x_c = torch.index_select(flat_hidden, 0, positions, out=flat_grad_workspace[-m:])
+                # The dense fallback can borrow its last m rows while at least m sorted targets remain.
+                chunk_grad = flat_grad_workspace[start:end] if compact_rows else flat_grad_workspace[-m:]
+                x_c = torch.index_select(flat_hidden, 0, positions, out=chunk_grad)
             if hidden_scale is not None:
                 x_c = x_c * hidden_scale
             if x_c.dtype != w_eff.dtype:
@@ -320,7 +332,10 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
             if return_acc:
                 correct_sum += correct_c.sum()
             if flat_grad_workspace is not None:
-                dx_c = torch.mm(dz_c, w_eff, out=flat_grad_workspace[-m:])
+                dx_c = torch.mm(dz_c, w_eff, out=chunk_grad)
+                if compact_rows:
+                    del logits_c, dz_c, dx_c, chunk_grad
+                    continue
                 dirty_rows = max(m, dirty_rows)
                 # The final physical row has no target. R remaining targets leave at least R+1 rows past this chunk.
                 if n_active - end < dirty_rows - 1:
@@ -346,7 +361,11 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
                     db_eff += dz_c.float().sum(dim=0)
             del logits_c, dz_c
 
-        if dirty_rows:
+        if compact_rows:
+            grad_hidden = hidden_states.new_zeros(hidden_states.shape)
+            grad_hidden.view(-1, hidden_dim).index_copy_(0, full_idx, flat_grad_workspace)
+            del flat_grad_workspace
+        elif dirty_rows:
             flat_grad_workspace[-dirty_rows:].zero_()
         loss = loss_sum * inv_denom
         token_acc = (correct_sum.float() / float(n_active)) if return_acc else torch.zeros((), device=device)
