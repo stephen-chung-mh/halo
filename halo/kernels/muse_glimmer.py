@@ -139,12 +139,14 @@ def _centered_rmsnorm_bwd_dx_1pass(
     residual_ptr,
     dy_add_ptr,
     dx_ptr,
+    h_drop_ptr,
     stride_dy,
     stride_x,
     stride_add,
     stride_residual,
     stride_dy_add,
     stride_dx,
+    stride_h_drop,
     hidden,
     dy_base_row,
     dy_thresh_u16,
@@ -154,6 +156,7 @@ def _centered_rmsnorm_bwd_dx_1pass(
     FROM_RESIDUAL: tl.constexpr,
     HAS_DY_ADD: tl.constexpr,
     DY_ADD_DROP: tl.constexpr,
+    WRITE_H_DROP: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -162,20 +165,27 @@ def _centered_rmsnorm_bwd_dx_1pass(
     mask = cols < hidden
     rstd = tl.load(rstd_ptr + row)
     dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
+    if DY_ADD_DROP:
+        keep = fmix32_pair_keep_row(
+            dy_base_row + row, 0, hidden, dy_drop_seed.to(tl.uint32), dy_thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+        )
     if HAS_DY_ADD:
         da = tl.load(dy_add_ptr + row * stride_dy_add + cols, mask=mask, other=0.0).to(tl.float32)
         if DY_ADD_DROP:
-            keep = fmix32_pair_keep_row(
-                dy_base_row + row, 0, hidden, dy_drop_seed.to(tl.uint32), dy_thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
-            )
             da = tl.where(keep, da * dy_drop_scale, 0.0)
         dy = (dy + da).to(dy_ptr.dtype.element_ty).to(tl.float32)
     x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    dy_w = dy * (1.0 + w)
+    gain = 1.0 + w
+    if WRITE_H_DROP:
+        h_dt = ((x * rstd) * gain).to(h_drop_ptr.dtype.element_ty)
+        if DY_ADD_DROP:
+            h_dt = tl.where(keep, h_dt.to(tl.float32) * dy_drop_scale, 0.0).to(h_drop_ptr.dtype.element_ty)
+        tl.store(h_drop_ptr + row * stride_h_drop + cols, h_dt, mask=mask)
+    dy_w = dy * gain
     if FROM_RESIDUAL:
         mid = tl.load(residual_ptr + row * stride_residual + cols, mask=mask, other=0.0).to(tl.float32)
-        u = (x - mid) / tl.where(mask, 1.0 + w, 1.0)
+        u = (x - mid) / tl.where(mask, gain, 1.0)
         u = u * tl.rsqrt(tl.maximum(tl.sum(u * u, axis=0) / hidden, 1.0))
         dx = rstd * (dy_w - u * (tl.sum(dy_w * u, axis=0) / hidden))
     else:
@@ -273,7 +283,7 @@ def _post_norm_res_pre_norm_fwd_1pass(
             tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _sandwich_bwd_1pass(
     dh2_ptr,
     dx_res_ptr,
@@ -285,10 +295,19 @@ def _sandwich_bwd_1pass(
     rstd_post_ptr,
     dx_mid_out_ptr,
     dy_o_out_ptr,
+    h_pre_drop_ptr,
     stride_dh2,
     stride_row,
+    stride_h_pre,
     hidden,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
     FROM_RESIDUAL: tl.constexpr,
+    WRITE_H_PRE_DROP: tl.constexpr,
+    HAS_DROP_PRE: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Fused backward for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` (supports inverted residual)."""
@@ -301,11 +320,20 @@ def _sandwich_bwd_1pass(
     dh2 = tl.load(dh2_ptr + row * stride_dh2 + cols, mask=mask, other=0.0).to(tl.float32)
     x_mid = tl.load(x_mid_ptr + off, mask=mask, other=0.0).to(tl.float32)
     w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    dh2_w = dh2 * (1.0 + w_pre)
+    gain_pre = 1.0 + w_pre
+    out_dt = dx_mid_out_ptr.dtype.element_ty
+    if WRITE_H_PRE_DROP:
+        h_pre_dt = ((x_mid * rstd_pre) * gain_pre).to(h_pre_drop_ptr.dtype.element_ty)
+        if HAS_DROP_PRE:
+            keep = fmix32_pair_keep_row(
+                base_row + row, 0, hidden, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+            )
+            h_pre_dt = tl.where(keep, h_pre_dt.to(tl.float32) * drop_scale, 0.0).to(h_pre_drop_ptr.dtype.element_ty)
+        tl.store(h_pre_drop_ptr + row * stride_h_pre + cols, h_pre_dt, mask=mask)
+    dh2_w = dh2 * gain_pre
     coeff_pre = rstd_pre * rstd_pre * rstd_pre * (tl.sum(dh2_w * x_mid, axis=0) / hidden)
     dx_from_h2 = dh2_w * rstd_pre - x_mid * coeff_pre
 
-    out_dt = dx_mid_out_ptr.dtype.element_ty
     dx_res = tl.load(dx_res_ptr + off, mask=mask, other=0.0)
     dx_mid_dt = dx_res + dx_from_h2.to(out_dt)
     tl.store(dx_mid_out_ptr + off, dx_mid_dt, mask=mask)
@@ -429,11 +457,13 @@ def centered_rmsnorm_bwd_dx(
     dy_add_drop_p: float = 0.0,
     dy_add_seed: int = 0,
     dy_add_base_row: int = 0,
+    h_drop_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Centered RMSNorm input gradient, optionally fusing ``dy += stateless_dropout(dy_add)``."""
+    """Centered RMSNorm input gradient, optionally fusing ``dy += stateless_dropout(dy_add)`` and emitting dropped ``h``."""
     rows, hidden = x.shape
     has_dy_add = dy_add is not None
-    dy_add_drop = has_dy_add and dy_add_drop_p > 0.0
+    write_h_drop = h_drop_out is not None
+    dy_add_drop = (has_dy_add or write_h_drop) and dy_add_drop_p > 0.0
     if x.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
         if residual is not None:
             x, dy, residual = x.contiguous(), dy.contiguous(), residual.contiguous()
@@ -442,6 +472,7 @@ def centered_rmsnorm_bwd_dx(
         add_arg = add_to if has_add else x
         residual_arg = residual if residual is not None else x
         dy_add_arg = dy_add if has_dy_add else x
+        h_drop_arg = h_drop_out if write_h_drop else x
         _centered_rmsnorm_bwd_dx_1pass[(rows,)](
             dy,
             x,
@@ -451,12 +482,14 @@ def centered_rmsnorm_bwd_dx(
             residual_arg,
             dy_add_arg,
             dx,
+            h_drop_arg,
             dy.stride(0),
             x.stride(0),
             add_arg.stride(0),
             residual_arg.stride(0),
             dy_add_arg.stride(0),
             dx.stride(0),
+            h_drop_arg.stride(0),
             hidden,
             int(dy_add_base_row),
             drop_threshold_u16(dy_add_drop_p) if dy_add_drop else 0,
@@ -466,6 +499,7 @@ def centered_rmsnorm_bwd_dx(
             FROM_RESIDUAL=residual is not None,
             HAS_DY_ADD=has_dy_add,
             DY_ADD_DROP=dy_add_drop,
+            WRITE_H_DROP=write_h_drop,
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=(16 if (hidden > 4096 and (residual is not None or has_dy_add)) else 8),
@@ -478,6 +512,12 @@ def centered_rmsnorm_bwd_dx(
     xf = x.float()
     scale = 1.0 + weight.float()
     dy_w = dy_eff.float() * scale
+    if write_h_drop:
+        h_val = ((xf * rstd.unsqueeze(-1)) * scale).to(h_drop_out.dtype)
+        if dy_add_drop_p > 0.0:
+            stateless_dropout(h_val, dy_add_drop_p, dy_add_seed, base_row=dy_add_base_row, out=h_drop_out)
+        else:
+            h_drop_out.copy_(h_val)
     if residual is not None:
         u = (xf - residual.float()) / scale
         u = u * u.square().mean(-1, keepdim=True).clamp_min(1.0).rsqrt()
@@ -655,13 +695,20 @@ def fused_sandwich_bwd(
     rstd_post: torch.Tensor,
     *,
     from_residual: bool = False,
+    h_pre_drop_out: torch.Tensor | None = None,
+    drop_p: float = 0.0,
+    drop_seed: int = 0,
+    base_row: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(dx_mid, dy_o)`` for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` in one pass.
 
     When ``from_residual=True``, ``y_o`` carries the pre-addition residual ``x_in`` and the post-norm
     derivative is recovered from ``(x_mid - x_in) / (1 + w_post)`` without storing ``y_o``.
+    When ``h_pre_drop_out`` is given (may alias ``dh2`` in place), also emits dropped ``pre_norm(x_mid)``.
     """
     rows, hidden = y_o.shape
+    write_h_pre = h_pre_drop_out is not None
+    has_drop_pre = write_h_pre and drop_p > 0.0
     if y_o.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
         dh2_c = dh2 if dh2.stride(1) == 1 else dh2.contiguous()
         dx_res_c = dx_res.contiguous()
@@ -669,6 +716,7 @@ def fused_sandwich_bwd(
         y_o_c = y_o.contiguous()
         dx_mid = torch.empty_like(y_o_c)
         dy_o = torch.empty_like(y_o_c)
+        h_pre_arg = h_pre_drop_out if write_h_pre else y_o_c
         _sandwich_bwd_1pass[(rows,)](
             dh2_c,
             dx_res_c,
@@ -680,15 +728,34 @@ def fused_sandwich_bwd(
             rstd_post,
             dx_mid,
             dy_o,
+            h_pre_arg,
             dh2_c.stride(0),
             y_o_c.stride(0),
+            h_pre_arg.stride(0),
             hidden,
+            int(base_row),
+            drop_threshold_u16(drop_p) if has_drop_pre else 0,
+            float(1.0 / (1.0 - drop_p)) if has_drop_pre else 1.0,
+            int(drop_seed) & 0x7FFFFFFF,
             FROM_RESIDUAL=from_residual,
+            WRITE_H_PRE_DROP=write_h_pre,
+            HAS_DROP_PRE=has_drop_pre,
+            EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=(16 if hidden > 4096 else 8),
         )
         return dx_mid, dy_o
-    dx_mid = centered_rmsnorm_bwd_dx(dh2, x_mid, w_pre, rstd_pre, add_to=dx_res)
+    dx_mid = centered_rmsnorm_bwd_dx(
+        dh2,
+        x_mid,
+        w_pre,
+        rstd_pre,
+        add_to=dx_res,
+        dy_add_drop_p=(drop_p if write_h_pre else 0.0),
+        dy_add_seed=drop_seed,
+        dy_add_base_row=base_row,
+        h_drop_out=h_pre_drop_out,
+    )
     if from_residual:
         dy_o = centered_rmsnorm_bwd_dx(dx_mid, x_mid, w_post, rstd_post, residual=y_o)
     else:
@@ -1752,7 +1819,9 @@ def warm_muse_glimmer_kernels(
     fused_post_norm_res_pre_norm_fwd(x, y, w, 1e-6, w, 1e-6, write_x_mid=False)
     fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2)
     fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2, drop_p=0.05, drop_seed=1)
+    centered_rmsnorm_bwd_dx(h_next, x, w, r1, add_to=x_out, dy_add=y, dy_add_drop_p=0.05, dy_add_seed=1, h_drop_out=y)
     fused_sandwich_bwd(h_next, x_out, x_mid, y, w, r2, w, r1)
+    fused_sandwich_bwd(h_next, x_out, x_mid, y, w, r2, w, r1, h_pre_drop_out=h_next, drop_p=0.05, drop_seed=1)
 
     q_cols = n_q_heads * head_dim
     k_cols = n_kv_heads * head_dim

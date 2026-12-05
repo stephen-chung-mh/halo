@@ -2700,6 +2700,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
 
         keep_graph = torch._C._autograd._get_current_graph_task_keep_graph()
         can_inplace_gu = _inplace_gate_up_enabled() and not keep_graph
+        deferred_dh_gu: tuple[torch.Tensor, int] | None = None
         if use_tiled_mlp:
             d_h2, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d = _mlp_tiled_backward(
                 h2, d_y_down, binding, inter, mlp_tile,
@@ -2836,19 +2837,25 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                         dh_gu = torch.empty((tokens, r_g + r_u), device=x_2d.device, dtype=dt)
                         _scaled_mm_into(d_gate_up[:, :inter], lc.b_g, binding.lora_g.scaling, dh_gu[:, :r_g])
                         _scaled_mm_into(d_gate_up[:, inter:], lc.b_u, binding.lora_u.scaling, dh_gu[:, r_g:])
+                del d_gate_up, h_g, h_u
                 _add_dropped_mm_(d_h2, dh_gu, lc.a_gu_cat, binding.drop_gu, seed_g)
-                if h2 is None:
-                    h2_drop = centered_rmsnorm_recompute(
-                        x_mid, binding.w_pre_ff, rstd_pre_ff, drop_p=binding.drop_gu, drop_seed=seed_g
-                    )
+                if h2 is None and d_h2.is_cuda and not _is_blackwell(d_h2.device):
+                    # Hopper: emit dropped h2 in-place over d_h2 inside fused_sandwich_bwd (-52 launches, 0 alloc).
+                    deferred_dh_gu = (dh_gu, r_g)
+                    del h2
                 else:
-                    stateless_dropout_(h2, binding.drop_gu, seed_g)
-                    h2_drop = h2
-                da_gu_dt = a_g.dtype if a_g.dtype == a_u.dtype else torch.float32
-                d_a_gu = _mm_to_dtype(dh_gu.t(), h2_drop, da_gu_dt)
-                d_a_g = d_a_gu[:r_g] if d_a_gu.dtype == a_g.dtype else d_a_gu[:r_g].to(a_g.dtype)
-                d_a_u = d_a_gu[r_g:] if d_a_gu.dtype == a_u.dtype else d_a_gu[r_g:].to(a_u.dtype)
-                del d_gate_up, dh_gu, h2_drop, h2, h_g, h_u
+                    if h2 is None:
+                        h2_drop = centered_rmsnorm_recompute(
+                            x_mid, binding.w_pre_ff, rstd_pre_ff, drop_p=binding.drop_gu, drop_seed=seed_g
+                        )
+                    else:
+                        stateless_dropout_(h2, binding.drop_gu, seed_g)
+                        h2_drop = h2
+                    da_gu_dt = a_g.dtype if a_g.dtype == a_u.dtype else torch.float32
+                    d_a_gu = _mm_to_dtype(dh_gu.t(), h2_drop, da_gu_dt)
+                    d_a_g = d_a_gu[:r_g] if d_a_gu.dtype == a_g.dtype else d_a_gu[:r_g].to(a_g.dtype)
+                    d_a_u = d_a_gu[r_g:] if d_a_gu.dtype == a_u.dtype else d_a_gu[r_g:].to(a_u.dtype)
+                    del dh_gu, h2_drop, h2
             else:
                 d_h_g = torch.mm(d_gate_up[:, :inter], lc.b_g)
                 d_h_u = torch.mm(d_gate_up[:, inter:], lc.b_u)
@@ -2880,9 +2887,30 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 del d_gate_up, d_h_g, d_h_u, h2, h_g, h_u
 
         # --- 3. Sandwich norm backward (pre_ff_norm + res + post_attn_norm) ---
-        d_x_mid, d_y_o = fused_sandwich_bwd(
-            d_h2, dx_out, x_mid, y_o, binding.w_pre_ff, rstd_pre_ff, binding.w_post_attn, rstd_post_attn
-        )
+        if deferred_dh_gu is not None:
+            dh_gu_def, r_g_def = deferred_dh_gu
+            d_x_mid, d_y_o = fused_sandwich_bwd(
+                d_h2,
+                dx_out,
+                x_mid,
+                y_o,
+                binding.w_pre_ff,
+                rstd_pre_ff,
+                binding.w_post_attn,
+                rstd_post_attn,
+                h_pre_drop_out=d_h2,
+                drop_p=binding.drop_gu,
+                drop_seed=seed_g,
+            )
+            da_gu_dt = a_g.dtype if a_g.dtype == a_u.dtype else torch.float32
+            d_a_gu = _mm_to_dtype(dh_gu_def.t(), d_h2, da_gu_dt)
+            d_a_g = d_a_gu[:r_g_def] if d_a_gu.dtype == a_g.dtype else d_a_gu[:r_g_def].to(a_g.dtype)
+            d_a_u = d_a_gu[r_g_def:] if d_a_gu.dtype == a_u.dtype else d_a_gu[r_g_def:].to(a_u.dtype)
+            del dh_gu_def, deferred_dh_gu
+        else:
+            d_x_mid, d_y_o = fused_sandwich_bwd(
+                d_h2, dx_out, x_mid, y_o, binding.w_pre_ff, rstd_pre_ff, binding.w_post_attn, rstd_post_attn
+            )
         del d_h2, x_mid, y_o, rstd_pre_ff, rstd_post_attn
 
         # --- 4. o_proj + sigmoid-gate backward ---
@@ -3038,46 +3066,81 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                     binding.lora_v.scaling,
                     dh_qkv[:, r_q + r_k :],
                 )
-            h1_drop = centered_rmsnorm_recompute(
-                x_2d, binding.w_in, rstd_in, drop_p=binding.drop_qkv, drop_seed=seed_q
-            )
             da_qkv_dt = a_q.dtype if (a_q.dtype == a_k.dtype == a_v.dtype) else torch.float32
-            d_a_qkv = _mm_to_dtype(dh_qkv.t(), h1_drop, da_qkv_dt)
-            d_a_q = d_a_qkv[:r_q] if d_a_qkv.dtype == a_q.dtype else d_a_qkv[:r_q].to(a_q.dtype)
-            d_a_k = (
-                d_a_qkv[r_q : r_q + r_k]
-                if d_a_qkv.dtype == a_k.dtype
-                else d_a_qkv[r_q : r_q + r_k].to(a_k.dtype)
+            use_fused_h1_drop = (
+                ctx.needs_input_grad[0]
+                and d_qkvg.is_cuda
+                and binding.drop_qkv > 0.0
+                and dh_qkv.shape[1] not in (64, 128)
+                and (_is_blackwell(d_qkvg.device) or tokens == 2048)
             )
-            d_a_v = d_a_qkv[r_q + r_k :] if d_a_qkv.dtype == a_v.dtype else d_a_qkv[r_q + r_k :].to(a_v.dtype)
-            del h1_drop
-            if ctx.needs_input_grad[0]:
+            if use_fused_h1_drop:
+                # Reuse dy_add's paired-lane dropout keep mask to emit h1_drop in-place over tmp_h1 (0 bit diffs, -51 launches).
                 d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
-                if (
-                    d_h1.is_cuda
-                    and (_is_blackwell(d_h1.device) or tokens >= 2048)
-                    and binding.drop_qkv > 0.0
-                    and dh_qkv.shape[1] not in (64, 128)
-                ):
-                    # Fuse QKV LoRA-A dropout-add directly into input_layernorm backward (0 bit diffs, -51 launches).
-                    tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
-                    dx_in = centered_rmsnorm_bwd_dx(
-                        d_h1,
-                        x_2d,
-                        binding.w_in,
-                        rstd_in,
-                        add_to=d_x_mid,
-                        dy_add=tmp_h1,
-                        dy_add_drop_p=binding.drop_qkv,
-                        dy_add_seed=seed_q,
-                    ).view(batch, seq_len, hidden)
-                    del tmp_h1
-                else:
-                    _add_dropped_mm_(d_h1, dh_qkv, lc.a_qkv_cat, binding.drop_qkv, seed_q)
-                    dx_in = centered_rmsnorm_bwd_dx(d_h1, x_2d, binding.w_in, rstd_in, add_to=d_x_mid).view(
-                        batch, seq_len, hidden
-                    )
-            del d_qkvg, dh_qkv, d_x_mid, rstd_in
+                del d_qkvg
+                tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
+                dx_in = centered_rmsnorm_bwd_dx(
+                    d_h1,
+                    x_2d,
+                    binding.w_in,
+                    rstd_in,
+                    add_to=d_x_mid,
+                    dy_add=tmp_h1,
+                    dy_add_drop_p=binding.drop_qkv,
+                    dy_add_seed=seed_q,
+                    h_drop_out=tmp_h1,
+                ).view(batch, seq_len, hidden)
+                del d_h1
+                d_a_qkv = _mm_to_dtype(dh_qkv.t(), tmp_h1, da_qkv_dt)
+                del tmp_h1
+                d_a_q = d_a_qkv[:r_q] if d_a_qkv.dtype == a_q.dtype else d_a_qkv[:r_q].to(a_q.dtype)
+                d_a_k = (
+                    d_a_qkv[r_q : r_q + r_k]
+                    if d_a_qkv.dtype == a_k.dtype
+                    else d_a_qkv[r_q : r_q + r_k].to(a_k.dtype)
+                )
+                d_a_v = d_a_qkv[r_q + r_k :] if d_a_qkv.dtype == a_v.dtype else d_a_qkv[r_q + r_k :].to(a_v.dtype)
+                del dh_qkv, d_x_mid, rstd_in
+            else:
+                h1_drop = centered_rmsnorm_recompute(
+                    x_2d, binding.w_in, rstd_in, drop_p=binding.drop_qkv, drop_seed=seed_q
+                )
+                d_a_qkv = _mm_to_dtype(dh_qkv.t(), h1_drop, da_qkv_dt)
+                d_a_q = d_a_qkv[:r_q] if d_a_qkv.dtype == a_q.dtype else d_a_qkv[:r_q].to(a_q.dtype)
+                d_a_k = (
+                    d_a_qkv[r_q : r_q + r_k]
+                    if d_a_qkv.dtype == a_k.dtype
+                    else d_a_qkv[r_q : r_q + r_k].to(a_k.dtype)
+                )
+                d_a_v = d_a_qkv[r_q + r_k :] if d_a_qkv.dtype == a_v.dtype else d_a_qkv[r_q + r_k :].to(a_v.dtype)
+                del h1_drop
+                if ctx.needs_input_grad[0]:
+                    d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
+                    if (
+                        d_h1.is_cuda
+                        and (_is_blackwell(d_h1.device) or tokens >= 2048)
+                        and binding.drop_qkv > 0.0
+                        and dh_qkv.shape[1] not in (64, 128)
+                    ):
+                        # Fuse QKV LoRA-A dropout-add directly into input_layernorm backward (0 bit diffs, -51 launches).
+                        tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
+                        dx_in = centered_rmsnorm_bwd_dx(
+                            d_h1,
+                            x_2d,
+                            binding.w_in,
+                            rstd_in,
+                            add_to=d_x_mid,
+                            dy_add=tmp_h1,
+                            dy_add_drop_p=binding.drop_qkv,
+                            dy_add_seed=seed_q,
+                        ).view(batch, seq_len, hidden)
+                        del tmp_h1
+                    else:
+                        _add_dropped_mm_(d_h1, dh_qkv, lc.a_qkv_cat, binding.drop_qkv, seed_q)
+                        dx_in = centered_rmsnorm_bwd_dx(d_h1, x_2d, binding.w_in, rstd_in, add_to=d_x_mid).view(
+                            batch, seq_len, hidden
+                        )
+                del d_qkvg, dh_qkv, d_x_mid, rstd_in
         else:
             d_h_q = torch.mm(d_qkvg[:, :q_cols], lc.b_q)
             if use_bmm_kv_dh:

@@ -1076,5 +1076,44 @@ def test_strided_stateless_dropout_add_parity():
             torch.testing.assert_close(dst_s_buf[:, width:], sentinel, atol=0.0, rtol=0.0)
 
 
+def test_inplace_backward_dual_output_h1_and_h2_drop_parity():
+    torch.manual_seed(123)
+    rows, hidden, pad = 12, 64, 16
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    y = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    dy = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    da = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    add_t = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    w1 = torch.randn(hidden, dtype=torch.bfloat16) * 0.1
+    w2 = torch.randn(hidden, dtype=torch.bfloat16) * 0.1
+    r1 = torch.rand(rows, dtype=torch.float32) + 0.5
+    r2 = torch.rand(rows, dtype=torch.float32) + 0.5
+
+    # H1: centered_rmsnorm_bwd_dx emitting h1_drop in-place over dy_add
+    h1_ref = muse_glimmer.centered_rmsnorm_recompute(x, w1, r1, drop_p=0.05, drop_seed=55)
+    dx_ref = muse_glimmer.centered_rmsnorm_bwd_dx(
+        dy, x, w1, r1, add_to=add_t, dy_add=da, dy_add_drop_p=0.05, dy_add_seed=55
+    )
+    da_ip = da.clone()
+    dx_ip = muse_glimmer.centered_rmsnorm_bwd_dx(
+        dy, x, w1, r1, add_to=add_t, dy_add=da_ip, dy_add_drop_p=0.05, dy_add_seed=55, h_drop_out=da_ip
+    )
+    torch.testing.assert_close(dx_ip, dx_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(da_ip, h1_ref, atol=0.0, rtol=0.0)
+
+    # H2: fused_sandwich_bwd emitting h2_drop in-place over strided dh2 while preserving border sentinel
+    dh2_aug = torch.randn(rows, hidden + pad, dtype=torch.bfloat16)
+    dh2_aug[:, :hidden].copy_(dy)
+    sentinel = dh2_aug[:, hidden:].clone()
+    dxm_ref, dyo_ref = muse_glimmer.fused_sandwich_bwd(dy, add_t, x, y, w1, r1, w2, r2)
+    dxm_ip, dyo_ip = muse_glimmer.fused_sandwich_bwd(
+        dh2_aug[:, :hidden], add_t, x, y, w1, r1, w2, r2, h_pre_drop_out=dh2_aug[:, :hidden], drop_p=0.05, drop_seed=55
+    )
+    torch.testing.assert_close(dxm_ip, dxm_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(dyo_ip, dyo_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(dh2_aug[:, :hidden], h1_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(dh2_aug[:, hidden:], sentinel, atol=0.0, rtol=0.0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
