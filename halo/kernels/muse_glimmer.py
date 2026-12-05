@@ -234,7 +234,6 @@ def _sandwich_bwd_1pass(
     stride_row,
     hidden,
     FROM_RESIDUAL: tl.constexpr,
-    PRE_ADD_FP32: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Fused backward for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` (supports inverted residual)."""
@@ -252,12 +251,8 @@ def _sandwich_bwd_1pass(
     dx_from_h2 = dh2_w * rstd_pre - x_mid * coeff_pre
 
     out_dt = dx_mid_out_ptr.dtype.element_ty
-    if PRE_ADD_FP32:
-        dx_res = tl.load(dx_res_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        dx_mid_dt = (dx_res + dx_from_h2).to(out_dt)
-    else:
-        dx_res = tl.load(dx_res_ptr + off, mask=mask, other=0.0)
-        dx_mid_dt = dx_res + dx_from_h2.to(out_dt)
+    dx_res = tl.load(dx_res_ptr + off, mask=mask, other=0.0)
+    dx_mid_dt = dx_res + dx_from_h2.to(out_dt)
     tl.store(dx_mid_out_ptr + off, dx_mid_dt, mask=mask)
 
     dx_mid = dx_mid_dt.to(tl.float32)
@@ -526,7 +521,6 @@ def fused_sandwich_bwd(
     rstd_post: torch.Tensor,
     *,
     from_residual: bool = False,
-    pre_add_fp32: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(dx_mid, dy_o)`` for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` in one pass.
 
@@ -555,7 +549,6 @@ def fused_sandwich_bwd(
             y_o_c.stride(0),
             hidden,
             FROM_RESIDUAL=from_residual,
-            PRE_ADD_FP32=pre_add_fp32,
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
@@ -1533,8 +1526,6 @@ def warm_muse_glimmer_kernels(
     fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2)
     fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2, drop_p=0.05, drop_seed=1)
     fused_sandwich_bwd(h_next, x_out, x_mid, y, w, r2, w, r1)
-    fused_sandwich_bwd(h_next, x_out, x_mid, y, w, r2, w, r1, pre_add_fp32=True)
-    fused_sandwich_bwd(h_next, x_out, x_mid, x, w, r2, w, r1, from_residual=True, pre_add_fp32=True)
 
     q_cols = n_q_heads * head_dim
     k_cols = n_kv_heads * head_dim

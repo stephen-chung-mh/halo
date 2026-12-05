@@ -31,6 +31,7 @@ from halo.models.families.muse_glimmer import (
     resolve_layer_tiers,
     resolve_x_mid_retention,
     run_fused_decoder_layer,
+    used_tier_bytes,
 )
 from halo.models.segment_markers import single_row_varlen_kwargs
 from halo.trainers.sft import DistributedSFTTrainer
@@ -769,6 +770,62 @@ def test_gate_up_forward_w_aug_matches_reference_across_all_tiers(monkeypatch, l
         )
         assert arena.h2.shape == (15, hidden) and arena.h2_aug.shape == (15, hidden + binding.lora_cache.gu_aug_cols)
         assert arena.y_down.shape == (15, hidden)
+
+
+def test_stateless_dropout_strided_out_preserves_padding_sentinel():
+    torch.manual_seed(5)
+    x = torch.randn(4, 16)
+    buf = torch.full((4, 17), 999.0)
+    out = stateless_dropout(x, 0.1, 7, base_row=3, out=buf[:, :16])
+    ref = stateless_dropout(x, 0.1, 7, base_row=3)
+    torch.testing.assert_close(out, ref, atol=0.0, rtol=0.0)
+    assert torch.all(buf[:, 16] == 999.0)
+
+
+def test_three_level_pareto_x_mid_and_b_gu_scaled_view():
+    layer_types = ["full_attention" if i % 4 == 3 else "sliding_attention" for i in range(52)]
+    kwargs = {
+        "tokens": 16384,
+        "hidden_size": 6656,
+        "q_dim": 4096,
+        "kv_dim": 256,
+        "inter_dim": 19968,
+        "n_q_heads": 32,
+        "element_size": 2,
+        "lora_rank": 64,
+    }
+    avail = int(114.9 * 1024**3)
+    tiers_exact = resolve_layer_tiers(52, layer_types, available_bytes=avail, **kwargs)
+    assert any(t != TIER_FULL_SAVE for t in tiers_exact)
+
+    inv_all = frozenset(range(51))
+    tiers_inv = resolve_layer_tiers(
+        52, layer_types, available_bytes=avail, invertible_post_mlp=inv_all, swa_fa_recompute=False, **kwargs
+    )
+    assert all(t == TIER_FULL_SAVE for t in tiers_inv)
+    used_inv = used_tier_bytes(tiers_inv, layer_types, invertible_post_mlp=inv_all, swa_fa_recompute=False, **kwargs)
+    assert used_inv < avail
+
+    x_mid_flags = resolve_x_mid_retention(
+        tiers_inv,
+        available_bytes=avail,
+        layer_types=layer_types,
+        invertible_post_mlp=inv_all,
+        swa_fa_recompute=False,
+        **kwargs,
+    )
+    assert sum(x_mid_flags) >= 40
+
+    inter, hidden, r = 12, 8, 4
+    w_aug = torch.zeros(2 * inter, hidden + 2 * r)
+    b_g = torch.randn(inter, r)
+    b_u = torch.randn(inter, r)
+    s_g, s_u = 2.0, 1.5
+    w_aug[:inter, hidden : hidden + r].copy_(b_g * s_g)
+    w_aug[inter:, hidden + r :].copy_(b_u * s_u)
+    rs = w_aug.stride(0)
+    view = w_aug.as_strided((2, inter, r), (inter * rs + r, rs, 1), storage_offset=w_aug.storage_offset() + hidden)
+    torch.testing.assert_close(view, torch.stack((b_g * s_g, b_u * s_u), dim=0), atol=0.0, rtol=0.0)
 
 
 if __name__ == "__main__":

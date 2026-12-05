@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import types
+from collections import OrderedDict
 from collections.abc import Callable
 
 import torch
@@ -92,12 +93,14 @@ def _attach_fast_module_train(target: nn.Module) -> bool:
     """Attach a live non-recursive ``train()`` fast path to ``target`` with deferred writes and full fallback.
 
     Preserves all PyTorch semantics: per-call type validation (detects late class edits to ``train``, ``children``,
-    ``named_children``, ``__setattr__``, or ``training`` descriptors), plain-dict ``_modules`` checks, hash-free
-    traversal, and zero partial mutations before delegating to ``type(target).train(target, mode)`` on any override."""
+    ``named_children``, ``__setattr__``, or ``training`` descriptors), plain-dict/OrderedDict ``_modules`` checks,
+    hash-free traversal, and zero partial mutations before delegating to ``type(target).train(target, mode)`` on
+    any ``train``/iterator override."""
     base_train = nn.Module.train
     base_children = nn.Module.children
     base_named_children = nn.Module.named_children
     base_setattr = nn.Module.__setattr__
+    plain_dict_types = (dict, OrderedDict)
     if type(target).train is not base_train:
         return False
     if "train" in target.__dict__ or getattr(target, "_halo_fast_train_installed", False):
@@ -112,24 +115,27 @@ def _attach_fast_module_train(target: nn.Module) -> bool:
             tcls.train is not base_train
             or tcls.children is not base_children
             or tcls.named_children is not base_named_children
-            or tcls.__setattr__ is not base_setattr
             or "children" in td
             or "named_children" in td
             or "training" not in td
-            or any("training" in c.__dict__ for c in tcls.__mro__)
         ):
             return tcls.train(target, mode)
         tmods = td.get("_modules")
-        if type(tmods) is not dict:
+        if type(tmods) not in plain_dict_types:
             return tcls.train(target, mode)
         to_flip: list[dict] = []
-        if td["training"] is not mode:
+        setattr_nodes: list[nn.Module] = []
+        if tcls.__setattr__ is not base_setattr or any("training" in c.__dict__ for c in tcls.__mro__):
+            setattr_nodes.append(target)
+        elif td["training"] is not mode:
             to_flip.append(td)
         stack = list(tmods.values())
         pop = stack.pop
         extend = stack.extend
         append_flip = to_flip.append
-        ok_types: set[type] = set()
+        append_setattr = setattr_nodes.append
+        fast_types: set[type] = set()
+        setattr_types: set[type] = set()
         while stack:
             m = pop()
             if m is None:
@@ -138,26 +144,35 @@ def _attach_fast_module_train(target: nn.Module) -> bool:
             d = m.__dict__
             if "train" in d or "children" in d or "named_children" in d or "training" not in d:
                 return tcls.train(target, mode)
-            if cls not in ok_types:
+            if cls in fast_types:
+                if d["training"] is not mode:
+                    append_flip(d)
+            elif cls in setattr_types:
+                append_setattr(m)
+            else:
                 if (
                     cls.train is not base_train
                     or cls.children is not base_children
                     or cls.named_children is not base_named_children
-                    or cls.__setattr__ is not base_setattr
-                    or any("training" in c.__dict__ for c in cls.__mro__)
                 ):
                     return tcls.train(target, mode)
-                ok_types.add(cls)
+                if cls.__setattr__ is base_setattr and not any("training" in c.__dict__ for c in cls.__mro__):
+                    fast_types.add(cls)
+                    if d["training"] is not mode:
+                        append_flip(d)
+                else:
+                    setattr_types.add(cls)
+                    append_setattr(m)
             mods = d.get("_modules")
             if mods is not None:
-                if type(mods) is not dict:
+                if type(mods) not in plain_dict_types:
                     return tcls.train(target, mode)
                 if mods:
                     extend(mods.values())
-            if d["training"] is not mode:
-                append_flip(d)
         for d in to_flip:
             d["training"] = mode
+        for m in setattr_nodes:
+            m.training = mode
         return target
 
     target.train = fast_train  # type: ignore[method-assign]
@@ -326,7 +341,7 @@ class GradientClippingMixin:
                 continue
             seen.add(mid)
             mods = m.__dict__.get("_modules")
-            if type(mods) is not dict:
+            if type(mods) not in (dict, OrderedDict):
                 continue
             if isinstance(m, nn.ModuleList | nn.ModuleDict | nn.Sequential) and len(mods) >= 8:
                 _attach_fast_module_train(m)

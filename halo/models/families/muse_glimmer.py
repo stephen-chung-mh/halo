@@ -38,7 +38,6 @@ from halo.kernels.masked_lora import (
     warm_masked_lora_kernels,
 )
 from halo.kernels.muse_glimmer import (
-    _MAX_SINGLE_PASS_HIDDEN,
     centered_rmsnorm_bwd_dx,
     centered_rmsnorm_fwd,
     centered_rmsnorm_recompute,
@@ -371,11 +370,6 @@ def uses_muse_glimmer_fused_layer() -> bool:
 def partial_resident_tiles_enabled() -> bool:
     """Route spare activation budget on capacity overflow to individual replayed Tier-1 MLP tiles."""
     return env_flag("HALO_MUSE_GLIMMER_PARTIAL_TILES", True)
-
-
-def interlayer_fusion_enabled() -> bool:
-    """Fuse layer i post-FF norm + residual with layer i+1 input RMSNorm across consecutive Tier 0/1 layers."""
-    return env_flag("HALO_MUSE_GLIMMER_INTERLAYER_FUSION", False)
 
 
 def _swa_host_first_enabled() -> bool:
@@ -1627,20 +1621,21 @@ def _mlp_tiled_backward(
                 and lc.b_u.dtype == dt
             ):
                 dy_n = d_gu_t.as_strided((2, rows, inter), (inter, d_gu_t.stride(0), 1))
+                dh_gu_t = torch.empty((rows, r_g + r_u), device=h2.device, dtype=dt)
+                dh_view = dh_gu_t.as_strided((2, rows, r_g), (r_g, r_g + r_u, 1))
                 if lc.b_gu_scaled_view is not None:
-                    dh_pair = torch.bmm(dy_n, lc.b_gu_scaled_view)
+                    torch.bmm(dy_n, lc.b_gu_scaled_view, out=dh_view)
                 else:
-                    dh_pair = torch.bmm(dy_n, torch.stack((lc.b_g, lc.b_u), dim=0))
+                    torch.bmm(dy_n, torch.stack((lc.b_g, lc.b_u), dim=0), out=dh_view)
                     if s_g == s_u:
                         if s_g != 1.0:
-                            dh_pair.mul_(s_g)
+                            dh_gu_t.mul_(s_g)
                     else:
                         if s_g != 1.0:
-                            dh_pair[0].mul_(s_g)
+                            dh_gu_t[:, :r_g].mul_(s_g)
                         if s_u != 1.0:
-                            dh_pair[1].mul_(s_u)
-                dh_gu_t = dh_pair.transpose(0, 1).contiguous().view(rows, r_g + r_u)
-                del dh_pair
+                            dh_gu_t[:, r_g:].mul_(s_u)
+                del dh_view
             else:
                 dh_gu_t = torch.empty((rows, r_g + r_u), device=h2.device, dtype=dt)
                 _scaled_mm_into(d_gu_t[:, :inter], lc.b_g, s_g, dh_gu_t[:, :r_g])
@@ -1738,11 +1733,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         fwd_arena: _ForwardTransientArena | None = None,
         drop_attn_out: bool = False,
         resident_tiles: tuple[int, ...] = (),
-        h1_in: torch.Tensor | None = None,
-        rstd_in_pre: torch.Tensor | None = None,
-        next_w_in: torch.Tensor | None = None,
-        next_eps_in: float = 0.0,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         batch, seq_len, hidden = x.shape
         tokens = batch * seq_len
         dt = x.dtype
@@ -1757,21 +1748,16 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         window_size = _layer_window_size(binding.sliding_window, seq_len)
         empty = _empty_0(x.device, dt)
 
-        has_h1_in = h1_in is not None and rstd_in_pre is not None and tier <= TIER_ATTN_KEPT_DOWN_EXEMPT
-        if has_h1_in:
-            h1 = h1_in
-            rstd_in = rstd_in_pre
-        else:
-            h1, rstd_in = centered_rmsnorm_fwd(
-                x_2d, binding.w_in, binding.eps_in, out=(fwd_arena.h1 if fwd_arena is not None else None)
-            )
+        h1, rstd_in = centered_rmsnorm_fwd(
+            x_2d, binding.w_in, binding.eps_in, out=(fwd_arena.h1 if fwd_arena is not None else None)
+        )
         qkvg, h_q, h_k, h_v = _qkv_lora_forward(
             h1,
             binding,
             q_cols,
             k_cols,
             seeds_qkv=seeds_qkv,
-            inplace_h1=not has_h1_in,
+            inplace_h1=True,
             out=(fwd_arena.qkvg if fwd_arena is not None else None),
         )
         del h1
@@ -1963,32 +1949,9 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             del h2, h2_in
             gate_up = h_g = h_u = h_d = None
 
-        fuse_next = (
-            next_w_in is not None
-            and not next_w_in.requires_grad
-            and tier <= TIER_ATTN_KEPT_DOWN_EXEMPT
-        )
-        if fuse_next:
-            can_alias_h1 = fwd_arena is not None and x_2d.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN
-            h1_next_out = fwd_arena.h1.detach() if can_alias_h1 else None
-            x_out, h1_next, rstd_post_ff, rstd_in_next = fused_post_norm_res_pre_norm_fwd(
-                x_mid,
-                y_down,
-                binding.w_post_ff,
-                binding.eps_post_ff,
-                next_w_in,
-                next_eps_in,
-                write_x_mid=True,
-                h_next_out=h1_next_out,
-            )
-        else:
-            x_out, rstd_post_ff = fused_post_norm_res_fwd(x_mid, y_down, binding.w_post_ff, binding.eps_post_ff)
-            h1_next = None
-            rstd_in_next = None
+        x_out, rstd_post_ff = fused_post_norm_res_fwd(x_mid, y_down, binding.w_post_ff, binding.eps_post_ff)
         ctx.invert_post_ff = invert_post_ff
         ctx.drop_attn_out = drop_attn
-        ctx.has_h1_in = has_h1_in
-        ctx.fused_next = fuse_next
         if not keep_x_mid:
             del x_mid
         down_state = x_out if ctx.invert_post_ff else y_down
@@ -1996,13 +1959,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         if ctx.invert_post_ff:
             # Autograd checks for in-place changes to the frozen gain before using it as a divisor.
             extra_attn += (binding.w_post_ff,)
-        if fuse_next:
-            assert next_w_in is not None and rstd_in_next is not None
-            extra_attn += (
-                (next_w_in, rstd_in_next)
-                if ctx.invert_post_ff
-                else (x_out, next_w_in, rstd_in_next)
-            )
 
         ctx.binding = binding
         ctx.attn_fn = attn_fn
@@ -2060,22 +2016,11 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 cos_s, sin_s,
             )
 
-        if fuse_next:
-            assert h1_next is not None and rstd_in_next is not None
-            ctx.set_materialize_grads(False)
-            ctx.mark_non_differentiable(rstd_in_next)
-            return x_out.view(batch, seq_len, hidden), h1_next, rstd_in_next
         return x_out.view(batch, seq_len, hidden)
 
     @staticmethod
     @once_differentiable
-    def backward(
-        ctx,
-        grad_out: torch.Tensor | None,
-        grad_h1_next: torch.Tensor | None = None,
-        _grad_rstd: torch.Tensor | None = None,
-    ):
-        del _grad_rstd
+    def backward(ctx, grad_out: torch.Tensor):
         binding: _LayerBinding = ctx.binding
         lc = binding.lora_cache
         tier: int = ctx.tier
@@ -2089,16 +2034,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         k_cols = binding.n_kv_heads * binding.head_dim
         inter = binding.inter_dim
         saved = ctx.saved_tensors
-        x_out_saved = None
-        next_w_in_saved = None
-        rstd_in_next = None
-        if ctx.fused_next:
-            rstd_in_next = saved[-1]
-            next_w_in_saved = saved[-2]
-            saved = saved[:-2]
-            if not ctx.invert_post_ff:
-                x_out_saved = saved[-1]
-                saved = saved[:-1]
         post_ff_weight = binding.w_post_ff
         if ctx.invert_post_ff:
             post_ff_weight = saved[-1]
@@ -2109,11 +2044,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         cos = cos_s if ctx.has_rope else None
         sin = sin_s if ctx.has_rope else None
         dt = x_2d.dtype
-        dx_out = (
-            grad_out.reshape(tokens, hidden).contiguous()
-            if grad_out is not None
-            else torch.zeros((tokens, hidden), device=x_2d.device, dtype=dt)
-        )
+        dx_out = grad_out.reshape(tokens, hidden).contiguous()
         use_tiled_mlp = tier >= TIER_ATTN_KEPT_DOWN_EXEMPT and tokens > mlp_tile
         direct_fa3: bool = ctx.direct_fa3
         attn_lse = None
@@ -2209,28 +2140,11 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         del saved
         ctx.maybe_clear_saved_tensors()
 
-        # --- 1 & 2. Post-FF RMSNorm (+ optional fused next-layer input_layernorm) + MLP backward ---
-        if ctx.fused_next and grad_h1_next is not None:
-            assert next_w_in_saved is not None and rstd_in_next is not None
-            x_out_ref = down_state if ctx.invert_post_ff else x_out_saved
-            dx_out, d_y_down = fused_sandwich_bwd(
-                grad_h1_next.reshape(tokens, hidden).contiguous(),
-                dx_out,
-                x_out_ref,
-                x_mid if ctx.invert_post_ff else down_state,
-                next_w_in_saved,
-                rstd_in_next,
-                post_ff_weight,
-                rstd_post_ff,
-                from_residual=ctx.invert_post_ff,
-                pre_add_fp32=True,
-            )
-            del x_out_ref
-        else:
-            d_y_down = centered_rmsnorm_bwd_dx(
-                dx_out, down_state, post_ff_weight, rstd_post_ff, residual=x_mid if ctx.invert_post_ff else None
-            )
-        del down_state, rstd_post_ff, x_out_saved, next_w_in_saved, rstd_in_next, grad_h1_next, grad_out
+        # --- 1 & 2. Post-FF RMSNorm + MLP backward ---
+        d_y_down = centered_rmsnorm_bwd_dx(
+            dx_out, down_state, post_ff_weight, rstd_post_ff, residual=x_mid if ctx.invert_post_ff else None
+        )
+        del down_state, rstd_post_ff, grad_out
 
         keep_graph = torch._C._autograd._get_current_graph_task_keep_graph()
         can_inplace_gu = _inplace_gate_up_enabled() and not keep_graph
@@ -2294,7 +2208,17 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
             if use_bmm_gu:
                 dy_t = d_gate_up.as_strided((2, inter, tokens), (inter, 1, d_gate_up.stride(0)))
-                h_pair = torch.stack((h_g, h_u), dim=0)
+                if (
+                    h_g.untyped_storage().data_ptr() == h_u.untyped_storage().data_ptr()
+                    and h_u.storage_offset() == h_g.storage_offset() + r_g
+                    and h_g.stride(0) == h_u.stride(0)
+                    and h_g.stride(0) >= 2 * r_g
+                    and h_g.stride(1) == 1
+                    and h_u.stride(1) == 1
+                ):
+                    h_pair = h_g.as_strided((2, tokens, r_g), (r_g, h_g.stride(0), 1))
+                else:
+                    h_pair = torch.stack((h_g, h_u), dim=0)
                 db_pair = torch.bmm(dy_t, h_pair)
                 if binding.lora_g.scaling == binding.lora_u.scaling:
                     if binding.lora_g.scaling != 1.0:
@@ -2314,22 +2238,23 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             if shared_gu:
                 if use_bmm_gu:
                     dy_n = d_gate_up.as_strided((2, tokens, inter), (inter, d_gate_up.stride(0), 1))
+                    dh_gu = torch.empty((tokens, r_g + r_u), device=x_2d.device, dtype=dt)
+                    dh_view = dh_gu.as_strided((2, tokens, r_g), (r_g, r_g + r_u, 1))
                     if lc.b_gu_scaled_view is not None:
-                        dh_pair = torch.bmm(dy_n, lc.b_gu_scaled_view)
+                        torch.bmm(dy_n, lc.b_gu_scaled_view, out=dh_view)
                     else:
                         b_pair = torch.stack((lc.b_g, lc.b_u), dim=0)
-                        dh_pair = torch.bmm(dy_n, b_pair)
+                        torch.bmm(dy_n, b_pair, out=dh_view)
                         del b_pair
                         if binding.lora_g.scaling == binding.lora_u.scaling:
                             if binding.lora_g.scaling != 1.0:
-                                dh_pair.mul_(binding.lora_g.scaling)
+                                dh_gu.mul_(binding.lora_g.scaling)
                         else:
                             if binding.lora_g.scaling != 1.0:
-                                dh_pair[0].mul_(binding.lora_g.scaling)
+                                dh_gu[:, :r_g].mul_(binding.lora_g.scaling)
                             if binding.lora_u.scaling != 1.0:
-                                dh_pair[1].mul_(binding.lora_u.scaling)
-                    dh_gu = dh_pair.transpose(0, 1).contiguous().view(tokens, r_g + r_u)
-                    del dh_pair
+                                dh_gu[:, r_g:].mul_(binding.lora_u.scaling)
+                    del dh_view
                 else:
                     dh_gu = torch.empty((tokens, r_g + r_u), device=x_2d.device, dtype=dt)
                     _scaled_mm_into(d_gate_up[:, :inter], lc.b_g, binding.lora_g.scaling, dh_gu[:, :r_g])
@@ -2449,7 +2374,19 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         if use_bmm_kv_db:
             kv_off = d_qkvg.storage_offset() + q_cols
             kv_t = d_qkvg.as_strided((2, k_cols, tokens), (k_cols, 1, d_qkvg.stride(0)), storage_offset=kv_off)
-            db_kv = torch.bmm(kv_t, torch.stack((h_k, h_v), dim=0))
+            if (
+                h_k.untyped_storage().data_ptr() == h_v.untyped_storage().data_ptr()
+                and h_v.storage_offset() == h_k.storage_offset() + r_k
+                and h_k.stride(0) == h_v.stride(0)
+                and h_k.stride(0) >= 2 * r_k
+                and h_k.stride(1) == 1
+                and h_v.stride(1) == 1
+            ):
+                h_kv_pair = h_k.as_strided((2, tokens, r_k), (r_k, h_k.stride(0), 1))
+            else:
+                h_kv_pair = torch.stack((h_k, h_v), dim=0)
+            db_kv = torch.bmm(kv_t, h_kv_pair)
+            del h_kv_pair
             if binding.lora_k.scaling == binding.lora_v.scaling:
                 if binding.lora_k.scaling != 1.0:
                     db_kv.mul_(binding.lora_k.scaling)
@@ -2476,25 +2413,23 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             and lc.b_v.dtype == dt
         )
         dx_in = None
-        d_h1_in = None
         if shared_qkv:
             dh_qkv = torch.empty((tokens, r_q + r_k + r_v), device=x_2d.device, dtype=dt)
             _scaled_mm_into(d_qkvg[:, :q_cols], lc.b_q, binding.lora_q.scaling, dh_qkv[:, :r_q])
             if use_bmm_kv_dh:
                 kv_off = d_qkvg.storage_offset() + q_cols
                 kv_n = d_qkvg.as_strided((2, tokens, k_cols), (k_cols, d_qkvg.stride(0), 1), storage_offset=kv_off)
-                dh_kv = torch.bmm(kv_n, torch.stack((lc.b_k, lc.b_v), dim=0))
+                dh_kv_view = dh_qkv.as_strided((2, tokens, r_k), (r_k, dh_qkv.stride(0), 1), storage_offset=r_q)
+                torch.bmm(kv_n, torch.stack((lc.b_k, lc.b_v), dim=0), out=dh_kv_view)
+                del dh_kv_view
                 if binding.lora_k.scaling == binding.lora_v.scaling:
                     if binding.lora_k.scaling != 1.0:
-                        dh_kv.mul_(binding.lora_k.scaling)
+                        dh_qkv[:, r_q:].mul_(binding.lora_k.scaling)
                 else:
                     if binding.lora_k.scaling != 1.0:
-                        dh_kv[0].mul_(binding.lora_k.scaling)
+                        dh_qkv[:, r_q : r_q + r_k].mul_(binding.lora_k.scaling)
                     if binding.lora_v.scaling != 1.0:
-                        dh_kv[1].mul_(binding.lora_v.scaling)
-                dh_qkv[:, r_q : r_q + r_k].copy_(dh_kv[0])
-                dh_qkv[:, r_q + r_k :].copy_(dh_kv[1])
-                del dh_kv
+                        dh_qkv[:, r_q + r_k :].mul_(binding.lora_v.scaling)
             else:
                 _scaled_mm_into(
                     d_qkvg[:, q_cols : q_cols + k_cols], lc.b_k, binding.lora_k.scaling, dh_qkv[:, r_q : r_q + r_k]
@@ -2518,14 +2453,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
             d_a_v = d_a_qkv[r_q + r_k :] if d_a_qkv.dtype == a_v.dtype else d_a_qkv[r_q + r_k :].to(a_v.dtype)
             del h1_drop
-            if ctx.has_h1_in:
-                if ctx.needs_input_grad[0]:
-                    dx_in = d_x_mid.view(batch, seq_len, hidden)
-                if ctx.needs_input_grad[29]:
-                    d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
-                    _add_dropped_mm_(d_h1, dh_qkv, lc.a_qkv_cat, binding.drop_qkv, seed_q)
-                    d_h1_in = d_h1
-            elif ctx.needs_input_grad[0]:
+            if ctx.needs_input_grad[0]:
                 d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
                 _add_dropped_mm_(d_h1, dh_qkv, lc.a_qkv_cat, binding.drop_qkv, seed_q)
                 dx_in = centered_rmsnorm_bwd_dx(d_h1, x_2d, binding.w_in, rstd_in, add_to=d_x_mid).view(
@@ -2555,21 +2483,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 seeds=seeds_qkv,
                 out_dtypes=(a_q.dtype, a_k.dtype, a_v.dtype),
             )
-            if ctx.has_h1_in:
-                if ctx.needs_input_grad[0]:
-                    dx_in = d_x_mid.view(batch, seq_len, hidden)
-                if ctx.needs_input_grad[29]:
-                    d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
-                    fused_masked_lora_dx_add_(
-                        d_h1,
-                        (d_h_q, d_h_k, d_h_v),
-                        (lc.a_q, lc.a_k, lc.a_v),
-                        s_qkv,
-                        drop_p=binding.drop_qkv,
-                        seeds=seeds_qkv,
-                    )
-                    d_h1_in = d_h1
-            elif ctx.needs_input_grad[0]:
+            if ctx.needs_input_grad[0]:
                 d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
                 fused_masked_lora_dx_add_(
                     d_h1, (d_h_q, d_h_k, d_h_v), (lc.a_q, lc.a_k, lc.a_v), s_qkv, drop_p=binding.drop_qkv, seeds=seeds_qkv
@@ -2583,7 +2497,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             dx_in,
             d_a_q, d_b_q, d_a_k, d_b_k, d_a_v, d_b_v, d_a_o, d_b_o, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d,
             None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-            d_h1_in, None, None, None,
         )
 
 
@@ -3211,23 +3124,13 @@ def _build_text_model_forward(original):
         n_x_mid = sum(x_mid_flags)
         n_swa_recomp = sum(1 for i, t in enumerate(tiers) if swa_fa_recompute and t <= TIER_ATTN_KEPT_DOWN_EXEMPT and layer_types[i] != "full_attention")
         n_partial = sum(len(ts) for ts in partial_resident)
-        use_interlayer = interlayer_fusion_enabled() and len(bindings) > 1
-        n_interlayer = (
-            sum(
-                1
-                for i in range(len(bindings) - 1)
-                if tiers[i] <= TIER_ATTN_KEPT_DOWN_EXEMPT and tiers[i + 1] <= TIER_ATTN_KEPT_DOWN_EXEMPT
-            )
-            if use_interlayer
-            else 0
-        )
-        shape_key = (batch, seq_len, tuple(tiers), n_offload, n_x_mid, n_swa_recomp, n_partial, n_interlayer)
+        shape_key = (batch, seq_len, tuple(tiers), n_offload, n_x_mid, n_swa_recomp, n_partial)
         if getattr(self, "_halo_logged_plan", None) != shape_key:
             self._halo_logged_plan = shape_key
             counts = {t: tiers.count(t) for t in sorted(set(tiers))}
             logger.info(
                 "Muse Glimmer fused path active: shape=%dx%d, avail=%.2f GiB, lora_drop=%.3f, tiers=%s, "
-                "offload_gu=%d, partial_tiles=%d, keep_x_mid=%d, swa_recomp=%d, interlayer=%d, arena=%d",
+                "offload_gu=%d, partial_tiles=%d, keep_x_mid=%d, swa_recomp=%d, arena=%d",
                 batch,
                 seq_len,
                 avail_bytes / 1024**3,
@@ -3237,7 +3140,6 @@ def _build_text_model_forward(original):
                 n_partial,
                 n_x_mid,
                 n_swa_recomp,
-                n_interlayer,
                 int(fwd_arena is not None),
             )
 
@@ -3246,18 +3148,9 @@ def _build_text_model_forward(original):
         )
         seeds = _sample_layer_dropout_seeds(len(bindings), any_drop)
         rope_thetas = self.config.layer_rope_theta
-        h1_in: torch.Tensor | None = None
-        rstd_in_pre: torch.Tensor | None = None
         for i, binding in enumerate(bindings):
             use_rope = bool(rope_thetas[i])
-            fuse_next = (
-                use_interlayer
-                and i + 1 < len(bindings)
-                and tiers[i] <= TIER_ATTN_KEPT_DOWN_EXEMPT
-                and tiers[i + 1] <= TIER_ATTN_KEPT_DOWN_EXEMPT
-            )
-            next_b = bindings[i + 1] if fuse_next else None
-            out = _MuseGlimmerFusedLayerFn.apply(
+            hidden_states = _MuseGlimmerFusedLayerFn.apply(
                 hidden_states,
                 binding.lora_q.a, binding.lora_q.b,
                 binding.lora_k.a, binding.lora_k.b,
@@ -3280,19 +3173,9 @@ def _build_text_model_forward(original):
                 fwd_arena,
                 swa_fa_recompute and (layer_types[i] != "full_attention"),
                 partial_resident[i],
-                h1_in,
-                rstd_in_pre,
-                next_b.w_in if next_b is not None else None,
-                next_b.eps_in if next_b is not None else 0.0,
             )
-            if fuse_next:
-                hidden_states, h1_in, rstd_in_pre = out
-            else:
-                hidden_states = out
-                h1_in = None
-                rstd_in_pre = None
 
-        del h1_in, rstd_in_pre, fwd_arena
+        del fwd_arena
         if offload_session is not None:
             offload_session.start_backward_prefetch()
 
