@@ -214,6 +214,37 @@ def test_fast_module_train_preserves_pytorch_semantics():
     with pytest.raises(ValueError, match="boolean"):
         net.train(1)  # type: ignore[arg-type]
 
+    # Outer wrapper with custom train() still runs its hook while inner ModuleList container gets fast_train.
+    outer_calls: list[bool] = []
+
+    class _Outer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2) for _ in range(10)])
+
+        def train(self, mode: bool = True):
+            outer_calls.append(mode)
+            return super().train(mode)
+
+    outer = _Outer()
+    _Trainer(outer)
+    assert getattr(outer.layers, "_halo_fast_train_installed", False)
+    assert not getattr(outer, "_halo_fast_train_installed", False)
+    outer.layers[9].eval()
+    outer.train(True)
+    assert outer_calls == [True] and outer.layers[9].training
+
+    # Late class-level monkey-patch to train() on a child class is respected immediately.
+    class _Late(torch.nn.Module):
+        pass
+
+    late_calls: list[bool] = []
+    late_mod = _Late().eval()
+    outer.layers.append(late_mod)
+    _Late.train = lambda self, mode=True: (late_calls.append(mode), torch.nn.Module.train(self, mode))[1]
+    outer.train(True)
+    assert late_calls == [True] and late_mod.training
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
