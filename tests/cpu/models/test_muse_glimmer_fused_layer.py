@@ -891,13 +891,48 @@ def test_dual_output_post_norm_res_pre_norm_and_arena_h2_drop_layout():
     torch.testing.assert_close(r2_dual, r2_ref, atol=0.0, rtol=0.0)
     torch.testing.assert_close(drop_out, drop_ref, atol=0.0, rtol=0.0)
 
-    # Verify h2_drop_full sits strictly past sw_buf[:mlp_tile] at 16k-equivalent geometry (inter == 3 * hidden).
+    # Verify h2_drop_full sits strictly past sw_buf[:mlp_tile] at 16k-equivalent geometry (inter == 3 * hidden),
+    # and o_drop_buf is disjoint from gated_aug when W_o_aug and W_gu_aug borders are active.
     arena = muse_glimmer._ForwardTransientArena(
-        tokens=16, hidden=8, q_cols=8, qkvg_cols=16, inter=24, sw_rows=16, device=torch.device("cpu"), dtype=torch.bfloat16
+        tokens=16,
+        hidden=8,
+        q_cols=6,
+        qkvg_cols=16,
+        inter=24,
+        sw_rows=16,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gu_aug_cols=4,
+        o_aug_cols=2,
     )
     assert arena.h2_drop_full is not None and arena.h2_drop_full.shape == (16, 8)
     sw_tile_end = arena.sw_buf.storage_offset() + 8 * 24
     assert arena.h2_drop_full.storage_offset() >= sw_tile_end
+    assert arena.o_drop_buf is not None and arena.o_drop_buf.shape == (16, 6)
+    assert arena.o_drop_buf.storage_offset() >= arena.gated_aug.storage_offset() + arena.gated_aug.numel()
+
+
+def test_strided_sandwich_bwd_and_dual_h2_drop_with_w_aug():
+    torch.manual_seed(17)
+    rows, hidden, pad = 12, 64, 16
+    dh2_aug = torch.randn(rows, hidden + pad, dtype=torch.bfloat16)
+    dh2_strided = dh2_aug[:, :hidden]
+    assert not dh2_strided.is_contiguous()
+    dx_res = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    x_mid = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    y_o = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    w_pre = torch.randn(hidden, dtype=torch.bfloat16) * 0.1
+    w_post = torch.randn(hidden, dtype=torch.bfloat16) * 0.1
+    rstd_pre = torch.rand(rows, dtype=torch.float32) + 0.5
+    rstd_post = torch.rand(rows, dtype=torch.float32) + 0.5
+    dx_ref, dyo_ref = muse_glimmer.fused_sandwich_bwd(
+        dh2_strided.contiguous(), dx_res, x_mid, y_o, w_pre, rstd_pre, w_post, rstd_post
+    )
+    dx_str, dyo_str = muse_glimmer.fused_sandwich_bwd(
+        dh2_strided, dx_res, x_mid, y_o, w_pre, rstd_pre, w_post, rstd_post
+    )
+    torch.testing.assert_close(dx_str, dx_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(dyo_str, dyo_ref, atol=0.0, rtol=0.0)
 
 
 if __name__ == "__main__":

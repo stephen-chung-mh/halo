@@ -276,6 +276,7 @@ def _sandwich_bwd_1pass(
     rstd_post_ptr,
     dx_mid_out_ptr,
     dy_o_out_ptr,
+    stride_dh2,
     stride_row,
     hidden,
     FROM_RESIDUAL: tl.constexpr,
@@ -288,7 +289,7 @@ def _sandwich_bwd_1pass(
     off = row * stride_row + cols
 
     rstd_pre = tl.load(rstd_pre_ptr + row)
-    dh2 = tl.load(dh2_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    dh2 = tl.load(dh2_ptr + row * stride_dh2 + cols, mask=mask, other=0.0).to(tl.float32)
     x_mid = tl.load(x_mid_ptr + off, mask=mask, other=0.0).to(tl.float32)
     w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     dh2_w = dh2 * (1.0 + w_pre)
@@ -648,7 +649,7 @@ def fused_sandwich_bwd(
     """
     rows, hidden = y_o.shape
     if y_o.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
-        dh2_c = dh2.contiguous()
+        dh2_c = dh2 if dh2.stride(1) == 1 else dh2.contiguous()
         dx_res_c = dx_res.contiguous()
         x_mid_c = x_mid.contiguous()
         y_o_c = y_o.contiguous()
@@ -665,6 +666,7 @@ def fused_sandwich_bwd(
             rstd_post,
             dx_mid,
             dy_o,
+            dh2_c.stride(0),
             y_o_c.stride(0),
             hidden,
             FROM_RESIDUAL=from_residual,

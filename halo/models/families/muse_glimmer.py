@@ -149,6 +149,11 @@ class _ForwardTransientArena:
         gated_start = qkvg_end if gated_after_qkvg else 0
         self.gated_aug = self.slab[gated_start : gated_start + o_elems].view(tokens, q_cols + o_aug_cols)
         self.gated_attn = self.gated_aug[:, :q_cols] if o_aug_cols > 0 else self.gated_aug
+        self.o_drop_buf = (
+            self.slab[tokens * hidden : tokens * hidden + tokens * q_cols].view(tokens, q_cols)
+            if (not gated_after_qkvg and tokens * hidden + tokens * q_cols <= total_elems)
+            else None
+        )
         self.x_mid = self.slab[: tokens * hidden].view(tokens, hidden)
         self.gu_aug_cols = gu_aug_cols
         self.h2_aug = self.slab[tokens * hidden : tokens * hidden + h2_elems].view(tokens, hidden + gu_aug_cols)
@@ -207,21 +212,21 @@ def _ensure_lora_optim_hook() -> None:
 
 
 def _use_gu_w_aug(device: torch.device) -> bool:
-    """Enable forward ``W_aug = [W_base, B_block_diag]`` on ``gate_up`` for Blackwell (sm >= 100) GPUs."""
+    """Enable bordered ``W_aug = [W_base, B_block_diag]`` on ``gate_up`` for Hopper/Blackwell (sm >= 90)."""
     if _force_w_aug_override is not None:
         return _force_w_aug_override
     if device.type != "cuda" or not env_flag("HALO_MUSE_GLIMMER_GU_W_AUG", True):
         return False
-    return torch.cuda.get_device_capability(device)[0] >= 10
+    return torch.cuda.get_device_capability(device)[0] >= 9
 
 
 def _use_o_w_aug(device: torch.device) -> bool:
-    """Enable forward ``W_aug = [W_o, s*B_o]`` bordered contraction on ``o_proj`` for Blackwell (sm >= 100) GPUs."""
+    """Enable bordered ``W_aug = [W_o, s*B_o]`` contraction on ``o_proj`` for Hopper/Blackwell (sm >= 90)."""
     if _force_w_aug_override is not None:
         return _force_w_aug_override
     if device.type != "cuda" or not env_flag("HALO_MUSE_GLIMMER_O_W_AUG", True):
         return False
-    return torch.cuda.get_device_capability(device)[0] >= 10
+    return torch.cuda.get_device_capability(device)[0] >= 9
 
 
 def _clone_shared_packed_state_dict(_module: nn.Module, destination: dict, prefix: str, _local_metadata: dict) -> dict:
@@ -1621,21 +1626,27 @@ def _gu_lora_forward(
         r_g = lc.a_g.shape[0]
         h2_view = h2[:, :hidden]
         if binding.drop_gu <= 0.0 or (seeds_gu[0] == seeds_gu[1]):
-            drop_slice = (
-                h2_drop_buf[: h2.shape[0]]
-                if (h2_drop_buf is not None and h2_drop_buf.shape[0] >= h2.shape[0])
-                else None
-            )
-            fused_drop_mm_fwd(
-                h2_view,
-                lc.a_gu_cat,
-                binding.drop_gu,
-                seeds_gu[0],
-                base_row=base_row,
-                inplace_x=False,
-                out=h2[:, hidden:],
-                drop_buf=drop_slice,
-            )
+            if h2_dropped is not None:
+                if not h2_dropped.is_cuda and h2_dropped.dtype == torch.bfloat16:
+                    h2[:, hidden:].copy_(torch.mm(h2_dropped.float(), lc.a_gu_cat.float().t()).to(h2.dtype))
+                else:
+                    torch.mm(h2_dropped, lc.a_gu_cat.t(), out=h2[:, hidden:])
+            else:
+                drop_slice = (
+                    h2_drop_buf[: h2.shape[0]]
+                    if (h2_drop_buf is not None and h2_drop_buf.shape[0] >= h2.shape[0])
+                    else None
+                )
+                fused_drop_mm_fwd(
+                    h2_view,
+                    lc.a_gu_cat,
+                    binding.drop_gu,
+                    seeds_gu[0],
+                    base_row=base_row,
+                    inplace_x=False,
+                    out=h2[:, hidden:],
+                    drop_buf=drop_slice,
+                )
             gate_up = torch.mm(h2, lc.w_gu_aug.t(), out=out)
             if need_h:
                 h_gu_copy = h2[:, hidden:].clone()
@@ -1700,6 +1711,7 @@ def _gu_lora_and_swiglu_forward(
             base_row=base_row,
             out=out,
             h2_drop_buf=h2_drop_buf,
+            h2_dropped=h2_dropped,
             need_h=need_h,
         )
         if gate_up.is_cuda:
@@ -2245,7 +2257,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             attn_out_2d = attn_out.reshape(tokens, q_cols)
             del q_rot, k_rot, v_out
 
-        use_o_aug = lc.w_o_aug is not None and tokens >= 2048
+        is_blackwell = x_2d.is_cuda and _is_blackwell(x_2d.device)
+        use_o_aug = lc.w_o_aug is not None and (tokens >= 2048 or not is_blackwell)
         if use_o_aug:
             if fwd_arena is not None and fwd_arena.o_aug_cols == lc.o_aug_cols:
                 gated_aug = fwd_arena.gated_aug
@@ -2267,8 +2280,15 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             del attn_out, attn_out_2d
 
         if use_o_aug:
+            o_drop_buf = fwd_arena.o_drop_buf if (fwd_arena is not None and not is_blackwell) else None
             fused_drop_mm_fwd(
-                gated_attn, lc.a_o, binding.drop_o, seed_o, inplace_x=False, out=gated_aug[:, q_cols:]
+                gated_attn,
+                lc.a_o,
+                binding.drop_o,
+                seed_o,
+                inplace_x=False,
+                out=gated_aug[:, q_cols:],
+                drop_buf=o_drop_buf,
             )
             y_o = torch.mm(gated_aug, lc.w_o_aug.t())
             h_o = gated_aug[:, q_cols:].clone()
@@ -2309,7 +2329,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             and fwd_arena.h2_drop_full is not None
             and binding.drop_gu > 0.0
             and seed_g == seed_u
-            and not use_gu_aug
+            and (not use_gu_aug or not is_blackwell)
             and (
                 tier == TIER_FULL_SAVE
                 or tokens <= mlp_tile
@@ -2679,7 +2699,21 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             d_b_d = _scaled_mm_grad(d_y_down.t(), h_d, binding.lora_d.scaling, b_d.dtype)
             del d_y_down, d_h_d, d_swiglu, h_d
 
-            d_h2 = torch.mm(d_gate_up, binding.w_gu)
+            shared_gu = (binding.drop_gu <= 0.0) or (seed_g == seed_u)
+            use_gu_adjoint = (
+                shared_gu
+                and lc.w_gu_aug is not None
+                and (d_gate_up.is_cuda or _force_w_aug_override is True)
+                and tokens <= 4096
+            )
+            if use_gu_adjoint:
+                d_h2_aug = torch.mm(d_gate_up, lc.w_gu_aug)
+                d_h2 = d_h2_aug[:, :hidden]
+                dh_gu = d_h2_aug[:, hidden:]
+                del d_h2_aug
+            else:
+                d_h2 = torch.mm(d_gate_up, binding.w_gu)
+                dh_gu = None
             r_g = lc.a_g.shape[0]
             r_u = lc.a_u.shape[0]
             use_bmm_gu = (
@@ -2722,36 +2756,36 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             else:
                 d_b_g = _scaled_mm_grad(d_gate_up[:, :inter].t(), h_g, binding.lora_g.scaling, b_g.dtype)
                 d_b_u = _scaled_mm_grad(d_gate_up[:, inter:].t(), h_u, binding.lora_u.scaling, b_u.dtype)
-            shared_gu = (binding.drop_gu <= 0.0) or (seed_g == seed_u)
             if shared_gu:
-                if use_bmm_gu:
-                    dy_n = d_gate_up.as_strided((2, tokens, inter), (inter, d_gate_up.stride(0), 1))
-                    dh_gu = torch.empty((tokens, r_g + r_u), device=x_2d.device, dtype=dt)
-                    dh_view = dh_gu.as_strided((2, tokens, r_g), (r_g, r_g + r_u, 1))
-                    if lc.b_gu_scaled_view is not None:
-                        torch.bmm(dy_n, lc.b_gu_scaled_view, out=dh_view)
-                    elif binding.lora_g.scaling == binding.lora_u.scaling:
-                        torch.baddbmm(
-                            _zero_1x1x1(x_2d.device, dt),
-                            dy_n,
-                            torch.stack((lc.b_g, lc.b_u), dim=0),
-                            beta=0.0,
-                            alpha=binding.lora_g.scaling,
-                            out=dh_view,
-                        )
+                if dh_gu is None:
+                    if use_bmm_gu:
+                        dy_n = d_gate_up.as_strided((2, tokens, inter), (inter, d_gate_up.stride(0), 1))
+                        dh_gu = torch.empty((tokens, r_g + r_u), device=x_2d.device, dtype=dt)
+                        dh_view = dh_gu.as_strided((2, tokens, r_g), (r_g, r_g + r_u, 1))
+                        if lc.b_gu_scaled_view is not None:
+                            torch.bmm(dy_n, lc.b_gu_scaled_view, out=dh_view)
+                        elif binding.lora_g.scaling == binding.lora_u.scaling:
+                            torch.baddbmm(
+                                _zero_1x1x1(x_2d.device, dt),
+                                dy_n,
+                                torch.stack((lc.b_g, lc.b_u), dim=0),
+                                beta=0.0,
+                                alpha=binding.lora_g.scaling,
+                                out=dh_view,
+                            )
+                        else:
+                            b_pair = torch.stack((lc.b_g, lc.b_u), dim=0)
+                            torch.bmm(dy_n, b_pair, out=dh_view)
+                            del b_pair
+                            if binding.lora_g.scaling != 1.0:
+                                dh_gu[:, :r_g].mul_(binding.lora_g.scaling)
+                            if binding.lora_u.scaling != 1.0:
+                                dh_gu[:, r_g:].mul_(binding.lora_u.scaling)
+                        del dh_view
                     else:
-                        b_pair = torch.stack((lc.b_g, lc.b_u), dim=0)
-                        torch.bmm(dy_n, b_pair, out=dh_view)
-                        del b_pair
-                        if binding.lora_g.scaling != 1.0:
-                            dh_gu[:, :r_g].mul_(binding.lora_g.scaling)
-                        if binding.lora_u.scaling != 1.0:
-                            dh_gu[:, r_g:].mul_(binding.lora_u.scaling)
-                    del dh_view
-                else:
-                    dh_gu = torch.empty((tokens, r_g + r_u), device=x_2d.device, dtype=dt)
-                    _scaled_mm_into(d_gate_up[:, :inter], lc.b_g, binding.lora_g.scaling, dh_gu[:, :r_g])
-                    _scaled_mm_into(d_gate_up[:, inter:], lc.b_u, binding.lora_u.scaling, dh_gu[:, r_g:])
+                        dh_gu = torch.empty((tokens, r_g + r_u), device=x_2d.device, dtype=dt)
+                        _scaled_mm_into(d_gate_up[:, :inter], lc.b_g, binding.lora_g.scaling, dh_gu[:, :r_g])
+                        _scaled_mm_into(d_gate_up[:, inter:], lc.b_u, binding.lora_u.scaling, dh_gu[:, r_g:])
                 _add_dropped_mm_(d_h2, dh_gu, lc.a_gu_cat, binding.drop_gu, seed_g)
                 if h2 is None:
                     h2_drop = centered_rmsnorm_recompute(
@@ -2806,8 +2840,19 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             attn_out, attn_lse = ctx.attn_fn.forward(
                 q_leaf, k_leaf, v_leaf, binding.attn_scaling, ctx.window_size
             )
-        d_gated = torch.mm(d_y_o, binding.w_o)
-        d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
+        use_o_adjoint = (
+            lc.w_o_aug is not None
+            and (d_y_o.is_cuda or _force_w_aug_override is True)
+            and (tokens <= 4096 or not (d_y_o.is_cuda and _is_blackwell(d_y_o.device)))
+        )
+        if use_o_adjoint:
+            d_gated_aug = torch.mm(d_y_o, lc.w_o_aug)
+            d_gated = d_gated_aug[:, :q_cols]
+            d_h_o = d_gated_aug[:, q_cols:]
+            del d_gated_aug
+        else:
+            d_gated = torch.mm(d_y_o, binding.w_o)
+            d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
         _add_dropped_mm_(d_gated, d_h_o, lc.a_o, binding.drop_o, seed_o)
 
         d_qkvg = torch.empty((tokens, q_cols + 2 * k_cols + q_cols), device=x_2d.device, dtype=dt)
