@@ -15,13 +15,15 @@ from halo.env import env_flag, env_str
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 # Regime-adaptive wave-aligned chunk logit budgets at V=202k:
-# - Capacity regime (T > 16k on >=150 GiB, or T > 8k on <150 GiB): 1152 rows (~444 MiB, fits persistent 624 MiB slot).
+# - Capacity regime (T > 16k on <150 GiB, or T > 8k on <150 GiB): 1152 rows (~444 MiB).
+# - B200 32k capacity (T > 16k on >=150 GiB): 1536 rows (6x256 2-CTA wave-aligned, ~592 MiB < 624 MiB slot).
 # - Mid-high capacity (8k < T <= 16k on >=150 GiB): 2560 rows (~987 MiB, 5 exact chunks for 12.8k active tokens).
-# - Non-capacity (T <= 8k): 3584 rows on >=150 GiB (single chunk for 1k/2k/4k, 98.5% B200 wave eff) or 2048 on <150 GiB.
+# - Non-capacity (T <= 8k): 3584 rows on >=150 GiB or 2560 on <150 GiB (20x128, 98.5% Hopper SM wave efficiency).
 _CHUNK_ELEMENTS_BUDGET = 1152 * 204800
+_CHUNK_ELEMENTS_32K_B200 = 1536 * 204800
 _CHUNK_ELEMENTS_MID_B200 = 2560 * 204800
 _CHUNK_ELEMENTS_FAST_B200 = 3584 * 204800
-_CHUNK_ELEMENTS_FAST_H200 = 2048 * 204800
+_CHUNK_ELEMENTS_FAST_H200 = 2560 * 204800
 _LARGE_VRAM_BYTES = 150 * (1024**3)
 _MIN_CHUNK_ROWS = 512
 _MAX_CHUNK_ROWS = 4096
@@ -82,10 +84,16 @@ def _chunk_rows(
     if device is not None and device.type == "cuda":
         t_ref = n_active if total_tokens is None else total_tokens
         large_vram = _device_total_memory(device) >= _LARGE_VRAM_BYTES
+        wave_chunks = env_flag("HALO_FUSED_CE_WAVE_CHUNKS", True)
         if t_ref <= 8192:
-            budget = _CHUNK_ELEMENTS_FAST_B200 if large_vram else _CHUNK_ELEMENTS_FAST_H200
+            if large_vram:
+                budget = _CHUNK_ELEMENTS_FAST_B200
+            else:
+                budget = _CHUNK_ELEMENTS_FAST_H200 if wave_chunks else (2048 * 204800)
         elif t_ref <= 16384 and large_vram:
             budget = _CHUNK_ELEMENTS_MID_B200
+        elif large_vram and wave_chunks:
+            budget = _CHUNK_ELEMENTS_32K_B200
     by_budget = max(_MIN_CHUNK_ROWS, budget // max(vocab_size, 1))
     # Snap down to a 128-row Tensor-Core tile multiple when above _MIN_CHUNK_ROWS.
     if by_budget >= 128:
@@ -364,6 +372,10 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
 
         use_fast_ptx = _supports_fast_ptx(device)
         inv_denom_arg = inv_denom if has_inv_denom_ptr else w_eff
+        use_logits_buf = use_triton and (
+            not torch.is_autocast_enabled(device.type) or torch.get_autocast_dtype(device.type) == w_eff.dtype
+        )
+        logits_buf = w_eff.new_empty((min(n_active, chunk), vocab_size)) if use_logits_buf else None
         for start in range(0, n_active, chunk):
             end = min(start + chunk, n_active)
             positions = full_idx[start:end]
@@ -379,7 +391,10 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
             if x_c.dtype != w_eff.dtype:
                 x_c = x_c.to(w_eff.dtype)
             y_c = shift_labels.index_select(0, active_idx[start:end])
-            logits_c = torch.matmul(x_c, w_eff.t())
+            if logits_buf is not None:
+                logits_c = torch.matmul(x_c, w_eff.t(), out=logits_buf[:m])
+            else:
+                logits_c = torch.matmul(x_c, w_eff.t())
             if not need_w_grad:
                 del x_c
             if use_triton:
@@ -453,6 +468,7 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
                     db_eff += dz_c.float().sum(dim=0)
             del logits_c, dz_c
 
+        del logits_buf
         if compact_rows:
             grad_hidden = hidden_states.new_zeros(hidden_states.shape)
             grad_hidden.view(-1, hidden_dim).index_copy_(0, full_idx, flat_grad_workspace)

@@ -272,6 +272,7 @@ class TileOffloadSession:
         replay_before_streamed: bool = False,
         pair_forward_tiles: bool = False,
         three_tile_layers: frozenset[int] = frozenset(),
+        swa_host_first: bool = False,
     ) -> None:
         self.pool = pool
         self.device = pool.device
@@ -281,6 +282,7 @@ class TileOffloadSession:
         self.dtype = dtype
         self.n_tiles = math.ceil(tokens / tile_rows)
         self._pair_forward_tiles = pair_forward_tiles and self.n_tiles == 4
+        self._swa_host_first = swa_host_first and self._pair_forward_tiles
         if self._pair_forward_tiles:
             # Tiles 1 and 3 can use host backing. Each pair of writers shares an outgoing staging address.
             self._host_tiles = range(1, 4, 2)
@@ -343,7 +345,8 @@ class TileOffloadSession:
             if extra > 0:
                 # Rotate only when every layer has two slabs and at least one can use a third.
                 self._next_writer_slot = 0
-                self._layer_host_tiles = dict.fromkeys(offloaded_layers, (0, 2))
+                base_pair = (0, 1) if self._swa_host_first else (0, 2)
+                self._layer_host_tiles = dict.fromkeys(offloaded_layers, base_pair)
                 for rank, layer in enumerate(extra_layers):
                     self._layer_host_tiles[layer] = (0, 1, 3) if rank < extra else (0, 1)
             else:
@@ -545,12 +548,12 @@ class TileOffloadSession:
                 torch.cuda.current_stream(self.device).wait_event(ready)
         return self._gpu_stage[tile_idx & 1][:rows]
 
-    def release_bwd_tile(self, layer_idx: int, tile_idx: int) -> None:
+    def release_bwd_tile(self, layer_idx: int, tile_idx: int, *, next_slot_free: bool = False) -> None:
         """Record consumption of ``gpu_stage[slot]`` and prefetch the next tile in backward order."""
         slot = tile_idx & 1
         if self.device.type == "cuda":
             self._gpu_consumed[slot].record(torch.cuda.current_stream(self.device))
-        self._prefetch_next_for_slot(layer_idx, tile_idx)
+        self._prefetch_next_for_slot(layer_idx, tile_idx, skip_same_layer=next_slot_free)
 
     def prefetch_after_resident_tile(self, layer_idx: int, tile_idx: int) -> None:
         """Prefetch the next host-backed tile for ``tile_idx & 1`` after a device-resident partial tile."""
@@ -558,9 +561,9 @@ class TileOffloadSession:
             self.release_layer(self._resident_layer)
         self._prefetch_next_for_slot(layer_idx, tile_idx)
 
-    def _prefetch_next_for_slot(self, layer_idx: int, tile_idx: int) -> None:
+    def _prefetch_next_for_slot(self, layer_idx: int, tile_idx: int, *, skip_same_layer: bool = False) -> None:
         """Prefetch either ``tile_idx + 2`` in this layer or ``tile_idx & 1`` in the next backward layer."""
-        if tile_idx + 2 < self.n_tiles:
+        if not skip_same_layer and tile_idx + 2 < self.n_tiles:
             self._enqueue_h2d(layer_idx, tile_idx + 2)
             return
         try:

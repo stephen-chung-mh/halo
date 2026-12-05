@@ -1470,15 +1470,16 @@ def fused_swiglu_packed_bwd_with_out(
     d_swiglu: torch.Tensor,
     *,
     write_swiglu_inplace: bool = True,
+    inplace_gate_up: bool = False,
     drop_p: float = 0.0,
     drop_seed: int = 0,
     base_row: int = 0,
 ) -> torch.Tensor:
-    """Computes ``d_gate_up [T, 2*I]`` from packed ``gate_up`` and optionally overwrites ``d_swiglu`` in place with
-    recomputed ``silu(gate) * up`` (optionally ``fmix32``-dropped)."""
+    """Computes ``d_gate_up [T, 2*I]`` from packed ``gate_up`` (optionally overwriting ``gate_up`` in place) and
+    optionally overwrites ``d_swiglu`` in place with recomputed ``silu(gate) * up`` (optionally ``fmix32``-dropped)."""
     rows, two_i = gate_up.shape
     inter = two_i // 2
-    d_gate_up = torch.empty_like(gate_up)
+    d_gate_up = gate_up if inplace_gate_up else torch.empty_like(gate_up)
     has_drop = write_swiglu_inplace and drop_p > 0.0
     if gate_up.is_cuda:
         grid = (rows, triton.cdiv(inter, _ELEM_BLOCK))
@@ -1505,10 +1506,13 @@ def fused_swiglu_packed_bwd_with_out(
     dy = d_swiglu.float()
     sig = torch.sigmoid(g)
     silu_g = g * sig
-    d_gate_up[:, :inter] = (dy * u * sig * (1.0 + g * (1.0 - sig))).to(gate_up.dtype)
-    d_gate_up[:, inter:] = (dy * silu_g).to(gate_up.dtype)
-    if write_swiglu_inplace:
-        d_swiglu.copy_((silu_g * u).to(d_swiglu.dtype))
+    sw = (silu_g * u).to(d_swiglu.dtype) if write_swiglu_inplace else None
+    dg = (dy * u * sig * (1.0 + g * (1.0 - sig))).to(gate_up.dtype)
+    du = (dy * silu_g).to(gate_up.dtype)
+    d_gate_up[:, :inter] = dg
+    d_gate_up[:, inter:] = du
+    if sw is not None:
+        d_swiglu.copy_(sw)
         if has_drop:
             stateless_dropout_(d_swiglu, drop_p, drop_seed, base_row=base_row)
     return d_gate_up
