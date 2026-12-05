@@ -16,11 +16,11 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 # Regime-adaptive wave-aligned chunk logit budgets at V=202k:
 # - Capacity regime (T > 16k on <150 GiB, or T > 8k on <150 GiB): 1152 rows (~444 MiB).
-# - B200 32k capacity (T > 16k on >=150 GiB): 1536 rows (6x256 2-CTA wave-aligned, ~592 MiB < 624 MiB slot).
+# - B200 32k capacity (T > 16k on >=150 GiB): 2560 rows (10x256 2-CTA wave-aligned, ~987 MiB after fwd_arena release).
 # - Mid-high capacity (8k < T <= 16k on >=150 GiB): 2560 rows (~987 MiB, 5 exact chunks for 12.8k active tokens).
 # - Non-capacity (T <= 8k): 3584 rows on >=150 GiB or 2560 on <150 GiB (20x128, 98.5% Hopper SM wave efficiency).
 _CHUNK_ELEMENTS_BUDGET = 1152 * 204800
-_CHUNK_ELEMENTS_32K_B200 = 1536 * 204800
+_CHUNK_ELEMENTS_32K_B200 = 2560 * 204800
 _CHUNK_ELEMENTS_MID_B200 = 2560 * 204800
 _CHUNK_ELEMENTS_FAST_B200 = 3584 * 204800
 _CHUNK_ELEMENTS_FAST_H200 = 2560 * 204800

@@ -263,8 +263,8 @@ def test_resolve_layer_tiers_prioritizes_nope_and_respects_budget():
 def test_attention_tier_charges_saved_head_statistics(q_heads, kv_heads, head_dim):
     tokens, hidden, rank = 16, 256, 8
     q_dim, kv_dim = q_heads * head_dim, kv_heads * head_dim
-    # x, two residual projections, Q, K, V, O, gate, and four LoRA-A results.
-    bf16_bytes = 2 * tokens * (3 * hidden + 3 * q_dim + 2 * kv_dim + 4 * rank)
+    # x, two residual projections, Q, K, V, O, gate, and seven LoRA-A results.
+    bf16_bytes = 2 * tokens * (3 * hidden + 3 * q_dim + 2 * kv_dim + 7 * rank)
     # Four residual norms, one query and one key norm per head, and attention LSE.
     fp32_bytes = 4 * tokens * (4 + q_heads + kv_heads + q_heads)
     config = {
