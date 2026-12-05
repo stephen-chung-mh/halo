@@ -181,6 +181,7 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         ignore_index: int,
         return_acc: bool,
         active_indices: torch.Tensor | None,
+        active_indices_strictly_increasing: bool,
     ):
         batch, seq_len, hidden_dim = hidden_states.shape
         device = hidden_states.device
@@ -241,6 +242,20 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         db_eff = torch.zeros_like(b_eff, dtype=torch.float32) if need_b_grad else None
 
         use_triton = hidden_states.is_cuda
+        flat_grad_workspace = None
+        if (
+            use_triton
+            and grad_hidden is not None
+            and not need_w_grad
+            and not need_b_grad
+            and (active_indices is None or active_indices_strictly_increasing)
+            and hidden_scale is None
+            and hidden_states.dtype == w_eff.dtype
+            and vocab_size >= hidden_dim
+            and (not torch.is_autocast_enabled(device.type) or torch.get_autocast_dtype(device.type) == w_eff.dtype)
+        ):
+            flat_grad_workspace = grad_hidden.view(-1, hidden_dim)
+        dirty_rows = 0
         has_bias = b_eff is not None
         has_scale = logit_scale is not None
         has_cap = softcap is not None
@@ -252,13 +267,17 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         for start in range(0, n_active, chunk):
             end = min(start + chunk, n_active)
             positions = full_idx[start:end]
-            x_c = flat_hidden.index_select(0, positions)
+            m = end - start
+            if flat_grad_workspace is None:
+                x_c = flat_hidden.index_select(0, positions)
+            else:
+                # At least m targets remain, so earlier sorted positions precede these last m rows.
+                x_c = torch.index_select(flat_hidden, 0, positions, out=flat_grad_workspace[-m:])
             if hidden_scale is not None:
                 x_c = x_c * hidden_scale
             if x_c.dtype != w_eff.dtype:
                 x_c = x_c.to(w_eff.dtype)
             y_c = shift_labels.index_select(0, active_idx[start:end])
-            m = end - start
             logits_c = torch.matmul(x_c, w_eff.t())
             if not need_w_grad:
                 del x_c
@@ -300,6 +319,20 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
             loss_sum += losses_c.sum()
             if return_acc:
                 correct_sum += correct_c.sum()
+            if flat_grad_workspace is not None:
+                dx_c = torch.mm(dz_c, w_eff, out=flat_grad_workspace[-m:])
+                dirty_rows = max(m, dirty_rows)
+                # The final physical row has no target. R remaining targets leave at least R+1 rows past this chunk.
+                if n_active - end < dirty_rows - 1:
+                    # The GEMM has finished reading the logits, whose storage can now hold the overlapping source.
+                    dx_c = logits_c.view(-1)[: dx_c.numel()].view_as(dx_c).copy_(dx_c)
+                    flat_grad_workspace[-dirty_rows:].zero_()
+                    dirty_rows = 0
+                del logits_c, dz_c
+                dest = flat_grad_workspace[:-dirty_rows] if dirty_rows else flat_grad_workspace
+                dest.index_copy_(0, positions, dx_c)
+                del dx_c
+                continue
             if compute_grad:
                 if need_x_grad:
                     dx_c = torch.matmul(dz_c, w_eff)
@@ -313,6 +346,8 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
                     db_eff += dz_c.float().sum(dim=0)
             del logits_c, dz_c
 
+        if dirty_rows:
+            flat_grad_workspace[-dirty_rows:].zero_()
         loss = loss_sum * inv_denom
         token_acc = (correct_sum.float() / float(n_active)) if return_acc else torch.zeros((), device=device)
 
@@ -348,12 +383,13 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         if not ctx.has_grad:
             need_x, need_w, need_b = getattr(ctx, "needs", (False, False, False))
             if not (need_x or need_w or need_b):
-                return (None,) * 12
+                return (None,) * 13
             shapes, dtypes, dev = ctx.input_shapes, ctx.input_dtypes, ctx.input_device
             return (
                 torch.zeros(shapes[0], device=dev, dtype=dtypes[0]) if need_x else None,
                 torch.zeros(shapes[1], device=dev, dtype=dtypes[1]) if need_w else None,
                 torch.zeros(shapes[2], device=dev, dtype=dtypes[2]) if need_b else None,
+                None,
                 None,
                 None,
                 None,
@@ -372,7 +408,7 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         gx = scale(grad_hidden, grad_loss.to(grad_hidden.dtype)) if need_x else None
         gw = scale(grad_weight, grad_loss.to(grad_weight.dtype)) if need_w else None
         gb = scale(grad_bias, grad_loss.to(grad_bias.dtype)) if need_b else None
-        return gx, gw, gb, None, None, None, None, None, None, None, None, None
+        return gx, gw, gb, None, None, None, None, None, None, None, None, None, None
 
 
 def fused_linear_cross_entropy(
@@ -389,8 +425,12 @@ def fused_linear_cross_entropy(
     ignore_index: int = LABEL_IGNORE_INDEX,
     return_token_accuracy: bool = True,
     active_indices: torch.Tensor | None = None,
+    active_indices_strictly_increasing: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Causal next-token cross-entropy over active positions without materializing ``[B, S, V]`` logits."""
+    """Causal next-token cross-entropy over active positions without materializing ``[B, S, V]`` logits.
+
+    Set ``active_indices_strictly_increasing`` when the supplied indices are known to be sorted and unique.
+    """
     denom = num_items_in_batch if isinstance(num_items_in_batch, torch.Tensor) else (
         None if num_items_in_batch is None else float(num_items_in_batch)
     )
@@ -407,6 +447,7 @@ def fused_linear_cross_entropy(
         ignore_index,
         return_token_accuracy,
         active_indices,
+        active_indices_strictly_increasing,
     )
 
 

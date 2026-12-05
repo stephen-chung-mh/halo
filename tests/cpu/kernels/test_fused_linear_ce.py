@@ -167,5 +167,48 @@ def test_multiple_tiles_and_repeated_first_derivatives(monkeypatch):
             torch.testing.assert_close(x, y, atol=1e-6, rtol=1e-5)
 
 
+@pytest.mark.parametrize(
+    ("active", "reverse", "expected_writes"),
+    [(10, False, 4), (9, False, 3), (8, False, 3), (1, False, 1), (10, True, 0)],
+)
+def test_frozen_head_gradient_workspace_scatter(monkeypatch, active, reverse, expected_writes):
+    class Rows:
+        def __getitem__(self, grid):
+            def run(logits, bias, targets, losses, correct, *args, **kwargs):
+                logits.copy_(targets[:, None].expand_as(logits))
+                losses.fill_(1)
+                correct.zero_()
+
+            return run
+
+    monkeypatch.setattr(fused_linear_ce, "_MAX_CHUNK_ROWS", 3)
+    monkeypatch.setattr(fused_linear_ce, "_softcapped_ce_inplace_bwd_kernel", Rows())
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda tensor: True))
+    hidden = torch.ones(2, 6, 3, requires_grad=True)
+    weight = torch.arange(15, dtype=torch.float32).view(5, 3)
+    labels = torch.arange(12).view(2, 6) % 4 + 1
+    indices = torch.arange(10 - active, 10)
+    expected = torch.zeros_like(hidden).view(-1, 3)
+    physical = indices + indices // 5
+    expected[physical] = labels[:, 1:].reshape(-1)[indices, None] * weight.sum(0)
+    if reverse:
+        indices = indices.flip(0)
+    writes = []
+    mm = torch.mm
+
+    def observed_mm(left, right, *, out):
+        writes.append(out.shape)
+        return mm(left, right, out=out)
+
+    monkeypatch.setattr(torch, "mm", observed_mm)
+    loss, _ = fused_linear_cross_entropy(
+        hidden, weight, labels, active_indices=indices, active_indices_strictly_increasing=not reverse
+    )
+    assert len(writes) == expected_writes
+    for coefficient in (1.0, -0.5):
+        (grad,) = torch.autograd.grad(loss * coefficient, hidden, retain_graph=coefficient == 1)
+        assert torch.equal(grad.view(-1, 3), expected * coefficient)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -336,6 +336,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             softcap=head_proj.transform.softcap,
             return_token_accuracy=True,
             active_indices=active_indices,
+            active_indices_strictly_increasing=True,
         )
         if self.model_accepts_loss_kwargs and num_items_in_batch is not None and self.args.average_tokens_across_devices:
             if self.args.n_gpu > 1:
