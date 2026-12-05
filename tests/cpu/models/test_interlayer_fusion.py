@@ -128,10 +128,11 @@ def test_interlayer_fusion_supports_distinct_retained_cotangents():
     for i, b in enumerate(bindings):
         fuse_next = i + 1 < len(bindings)
         nb = bindings[i + 1] if fuse_next else None
+        seeds = (11 + i, 11 + i, 11 + i, 22 + i, 33 + i, 33 + i, 44 + i)
         out = _MuseGlimmerFusedLayerFn.apply(
             h, b.lora_q.a, b.lora_q.b, b.lora_k.a, b.lora_k.b, b.lora_v.a, b.lora_v.b, b.lora_o.a, b.lora_o.b,
             b.lora_g.a, b.lora_g.b, b.lora_u.a, b.lora_u.b, b.lora_d.a, b.lora_d.b,
-            None, None, b, _reference_attn_callable, TIER_FULL_SAVE, 8, (7, 7, 7, 8, 9, 9, 10),
+            None, None, b, _reference_attn_callable, TIER_FULL_SAVE, 8, seeds,
             None, i, False, False, None, False, (), h1_in, rstd_in, nb.w_in if nb else None, nb.eps_in if nb else 0.0,
         )
         if fuse_next:

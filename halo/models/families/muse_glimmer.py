@@ -1228,12 +1228,13 @@ def _sample_layer_dropout_seeds(
 
 
 def _scaled_mm_grad(lhs: torch.Tensor, rhs: torch.Tensor, scaling: float, out_dtype: torch.dtype) -> torch.Tensor:
+    cpu_bf16 = not lhs.is_cuda and lhs.dtype == torch.bfloat16
     if scaling == 1.0:
-        g = torch.mm(lhs, rhs)
+        g = torch.mm(lhs.float(), rhs.float()) if cpu_bf16 else torch.mm(lhs, rhs)
         return g if g.dtype == out_dtype else g.to(out_dtype)
     if lhs.is_cuda and lhs.dtype == out_dtype:
         return torch.addmm(_zero_1x1(lhs.device, out_dtype), lhs, rhs, beta=0.0, alpha=scaling)
-    g = torch.mm(lhs, rhs)
+    g = torch.mm(lhs.float(), rhs.float()) if cpu_bf16 else torch.mm(lhs, rhs)
     if g.dtype == torch.float32:
         g.mul_(scaling)
         return g if g.dtype == out_dtype else g.to(out_dtype)

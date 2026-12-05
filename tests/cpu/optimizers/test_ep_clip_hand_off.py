@@ -149,7 +149,7 @@ def test_local_deferred_clip_matches_clip_then_step_for_adamw_bf16():
             self.accelerator = SimpleNamespace(
                 clip_grad_norm_=lambda ps, mn, nt=2: fallback_calls.append((len(list(ps)), mn, nt)) or torch.tensor(0.0)
             )
-            self._install_local_deferred_clip()
+            self._install_single_gpu_clip()
 
     trainer = _LocalTrainer()
     norm = trainer.accelerator.clip_grad_norm_(params, MAX_NORM)
@@ -205,6 +205,7 @@ def test_fast_module_train_preserves_pytorch_semantics():
             return super().train(mode)
 
     shared = _Custom().eval()
+    custom_calls.clear()
     net.c1 = shared
     net.c2 = shared
     net.train(True)

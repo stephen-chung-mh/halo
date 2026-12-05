@@ -12,7 +12,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from trl import SFTConfig
 
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels.muse_glimmer import (
+from halo.kernels.lora_epilogues import (
     fused_add_dropout_mm_,
     fused_drop_mm_fwd,
     fused_lora_b_add_,
