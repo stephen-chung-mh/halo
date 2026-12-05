@@ -4,6 +4,7 @@ metrics, folded across the world once per log."""
 import functools
 import inspect
 import logging
+import math
 from collections.abc import Mapping
 from functools import cached_property
 from types import SimpleNamespace
@@ -201,6 +202,19 @@ def _resolve_auto_microbatch_size(inputs: dict, max_tokens: int) -> int | None:
             return None
     micro_bs = max(1, max_tokens // seq_len)
     return micro_bs if micro_bs < batch else None
+
+
+def _balanced_microbatch_spans(batch: int, micro_bs: int) -> list[tuple[int, int]]:
+    """Partition ``batch`` into the minimum number of chunks ``<= micro_bs`` in large-first balanced order."""
+    n_micro = math.ceil(batch / micro_bs)
+    base, rem = divmod(batch, n_micro)
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    for idx in range(n_micro):
+        sz = base + (1 if idx < rem else 0)
+        spans.append((pos, pos + sz))
+        pos += sz
+    return spans
 
 
 def _slice_batch_inputs(inputs: dict, start: int, end: int) -> dict:
@@ -636,8 +650,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         total_loss: torch.Tensor | None = None
         self._auto_microbatch_active = True
         try:
-            for start in range(0, batch, micro_bs):
-                micro_inputs = _slice_batch_inputs(inputs, start, min(start + micro_bs, batch))
+            for start, end in _balanced_microbatch_spans(batch, micro_bs):
+                micro_inputs = _slice_batch_inputs(inputs, start, end)
                 if slice_on_cpu:
                     micro_inputs = self._prepare_inputs(micro_inputs)
                 with self.compute_loss_context_manager():

@@ -550,19 +550,28 @@ class TileOffloadSession:
         slot = tile_idx & 1
         if self.device.type == "cuda":
             self._gpu_consumed[slot].record(torch.cuda.current_stream(self.device))
-        # Prefetch next tile for this slot: either tile_idx + 2 in same layer, or tile (slot) in next backward layer.
+        self._prefetch_next_for_slot(layer_idx, tile_idx)
+
+    def prefetch_after_resident_tile(self, layer_idx: int, tile_idx: int) -> None:
+        """Prefetch the next host-backed tile for ``tile_idx & 1`` after a device-resident partial tile."""
+        if self._resident_layer is not None and layer_idx < self._resident_layer:
+            self.release_layer(self._resident_layer)
+        self._prefetch_next_for_slot(layer_idx, tile_idx)
+
+    def _prefetch_next_for_slot(self, layer_idx: int, tile_idx: int) -> None:
+        """Prefetch either ``tile_idx + 2`` in this layer or ``tile_idx & 1`` in the next backward layer."""
         if tile_idx + 2 < self.n_tiles:
             self._enqueue_h2d(layer_idx, tile_idx + 2)
-        else:
-            try:
-                pos = self._bwd_order.index(layer_idx)
-            except ValueError:
-                return
-            if pos + 1 < len(self._bwd_order):
-                next_layer = self._bwd_order[pos + 1]
-                next_tile = slot
-                if next_tile < self.n_tiles:
-                    self._enqueue_h2d(next_layer, next_tile)
+            return
+        try:
+            pos = self._bwd_order.index(layer_idx)
+        except ValueError:
+            return
+        if pos + 1 < len(self._bwd_order):
+            next_layer = self._bwd_order[pos + 1]
+            next_tile = tile_idx & 1
+            if next_tile < self.n_tiles:
+                self._enqueue_h2d(next_layer, next_tile)
 
     def release_layer(self, layer_idx: int) -> None:
         """Return a layer's pinned host slabs to the pool once its backward has consumed all tiles.
