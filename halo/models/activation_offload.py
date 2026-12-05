@@ -535,15 +535,18 @@ class TileOffloadSession:
         if self.n_tiles > 1:
             self._enqueue_h2d(first_layer, 1)
 
-    def acquire_bwd_tile(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
-        """Wait for H2D readiness of ``(layer_idx, tile_idx)`` and return the GPU staging slice."""
+    def prefetch_bwd_tile(self, layer_idx: int, tile_idx: int) -> None:
+        """Queue the requested tile, including a first read after a partial backward."""
         if self._resident_layer is not None and layer_idx < self._resident_layer:
             # A partial backward can start below the resident layer. A later traversal recomputes it.
             self.release_layer(self._resident_layer)
-        key = (layer_idx, tile_idx)
         self._enqueue_h2d(layer_idx, tile_idx)
+
+    def acquire_bwd_tile(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
+        """Wait for H2D readiness of ``(layer_idx, tile_idx)`` and return the GPU staging slice."""
+        self.prefetch_bwd_tile(layer_idx, tile_idx)
         if self.device.type == "cuda":
-            ready = self._h2d_events.get(key)
+            ready = self._h2d_events.get((layer_idx, tile_idx))
             if ready is not None:
                 torch.cuda.current_stream(self.device).wait_event(ready)
         return self._gpu_stage[tile_idx & 1][:rows]

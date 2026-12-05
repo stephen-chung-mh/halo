@@ -1977,7 +1977,7 @@ def _mlp_tiled_backward(
             del res_t
             hg_t = hu_t = None
         elif restore:
-            gu_t = offload_session.acquire_bwd_tile(layer_idx, ti, rows)
+            offload_session.prefetch_bwd_tile(layer_idx, ti)
             hg_t = hu_t = None
         else:
             dest = offload_session.acquire_replay_slot(layer_idx, ti, rows) if offload else None
@@ -1987,6 +1987,9 @@ def _mlp_tiled_backward(
         d_sw_t = torch.mm(dyd_t, binding.w_down)
         d_hd_t = _scaled_mm_grad(dyd_t, lc.b_d, s_d, dt)
         _add_dropped_mm_(d_sw_t, d_hd_t, lc.a_d, binding.drop_d, seed_d, base_row=t0)
+        if restore:
+            # The down-projection derivatives above can overlap the gate/up restore.
+            gu_t = offload_session.acquire_bwd_tile(layer_idx, ti, rows)
         if gu_t.dtype == torch.uint8:
             d_gu_t = fused_b128_swiglu_packed_bwd_with_out(
                 gu_t,

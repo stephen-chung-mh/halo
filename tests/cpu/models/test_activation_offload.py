@@ -178,6 +178,9 @@ def test_partial_backward_reloads_a_displaced_prefetch(keep_terminal) -> None:
     # The top derivative prefetches layer 1. A derivative attached to layer 0 displaces both of its tiles.
     for layer in (2, 0, 1):
         for tile, rows in enumerate((4, 3)):
+            if layer == 0:
+                session.prefetch_bwd_tile(0, tile)
+                session.prefetch_bwd_tile(1, tile)
             assert torch.all(session.acquire_bwd_tile(layer, tile, rows) == 10 * layer + tile)
             session.release_bwd_tile(layer, tile)
         session.release_layer(layer)
