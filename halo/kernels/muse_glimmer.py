@@ -456,7 +456,7 @@ def centered_rmsnorm_bwd_dx(
             HAS_DY_ADD=has_dy_add,
             DY_ADD_DROP=dy_add_drop,
             BLOCK=_single_pass_block(hidden),
-            num_warps=8,
+            num_warps=(16 if (hidden > 4096 and (residual is not None or has_dy_add)) else 8),
         )
         return dx
     dy_eff = dy
@@ -671,7 +671,7 @@ def fused_sandwich_bwd(
             hidden,
             FROM_RESIDUAL=from_residual,
             BLOCK=_single_pass_block(hidden),
-            num_warps=8,
+            num_warps=(16 if hidden > 4096 else 8),
         )
         return dx_mid, dy_o
     dx_mid = centered_rmsnorm_bwd_dx(dh2, x_mid, w_pre, rstd_pre, add_to=dx_res)
@@ -1127,7 +1127,7 @@ def fused_qkv_qk_norm_scale_rope_fwd(
                 N_Q_HEADS=n_q_heads,
                 N_KV_HEADS=n_kv_heads,
                 HALF_D=head_dim // 2,
-                num_warps=8,
+                num_warps=4,
             )
             return q_out, k_out, v_out, q_rstd, k_rstd
         q_blocks = triton.cdiv(n_q_heads, _QK_BLOCK_H)
@@ -1424,7 +1424,8 @@ def fused_attn_sigmoid_gate_bwd(
     d_attn = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype)
     has_drop = recompute_gated_inplace and drop_p > 0.0
     if attn_out.is_cuda:
-        grid = (rows, triton.cdiv(width, _ELEM_BLOCK))
+        blk = 4096 if width >= 4096 else _ELEM_BLOCK
+        grid = (rows, triton.cdiv(width, blk))
         _attn_sigmoid_gate_bwd_kernel[grid](
             d_gated,
             attn_out,
@@ -1443,7 +1444,7 @@ def fused_attn_sigmoid_gate_bwd(
             int(drop_seed) & 0x7FFFFFFF,
             WRITE_RECOMP_GATED=recompute_gated_inplace,
             HAS_DROPOUT=has_drop,
-            BLOCK=_ELEM_BLOCK,
+            BLOCK=blk,
             num_warps=8,
         )
         return d_attn

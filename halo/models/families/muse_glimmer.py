@@ -133,8 +133,7 @@ class _ForwardTransientArena:
         gated_after_qkvg = (q_cols + o_aug_cols) > hidden
         n_attn = (qkvg_end + o_elems) if gated_after_qkvg else max(qkvg_end, o_elems)
         h2_elems = tokens * (hidden + gu_aug_cols)
-        need_disjoint_ydown = gu_aug_cols > 0 and tokens > sw_rows
-        n_mlp = tokens * hidden + h2_elems + sw_rows * inter + (tokens * hidden if need_disjoint_ydown else 0)
+        n_mlp = tokens * hidden + h2_elems + sw_rows * inter
         total_elems = max(n_attn, n_mlp)
         self.slab = torch.empty((total_elems,), device=device, dtype=dtype)
         self.nbytes = int(self.slab.numel() * self.slab.element_size())
@@ -145,6 +144,8 @@ class _ForwardTransientArena:
             if qkvg_end + tokens * hidden <= total_elems
             else None
         )
+        self.prefetched_h1: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor] | None = None
+        self.h1_drop_disjoint_from_ydown = self.h1_drop is not None and qkvg_cols >= hidden
         self.o_aug_cols = o_aug_cols
         gated_start = qkvg_end if gated_after_qkvg else 0
         self.gated_aug = self.slab[gated_start : gated_start + o_elems].view(tokens, q_cols + o_aug_cols)
@@ -1235,6 +1236,7 @@ def _tier_cost_components(
     element_size: int,
     lora_rank: int,
     swa_fa_recompute: bool,
+    save_tier1_lora_h: bool = True,
 ) -> tuple[int, int, int, int, int, int]:
     bytes_h = tokens * hidden_size * element_size
     bytes_q = tokens * q_dim * element_size
@@ -1245,8 +1247,9 @@ def _tier_cost_components(
     b2 = 2 * bytes_h
     n_kv_heads = kv_dim * n_q_heads // q_dim
     stats_bytes = 4 * tokens * (2 * n_q_heads + n_kv_heads + 4)
-    b1 = 3 * bytes_h + 3 * bytes_q + 2 * bytes_kv + stats_bytes + 7 * bytes_r
-    b0 = b1 + 2 * bytes_i
+    base_attn = 3 * bytes_h + 3 * bytes_q + 2 * bytes_kv + stats_bytes
+    b1 = base_attn + (7 if save_tier1_lora_h else 4) * bytes_r
+    b0 = base_attn + 7 * bytes_r + 2 * bytes_i
     swa_attn_out_savings = (bytes_q + 4 * tokens * n_q_heads) if swa_fa_recompute else 0
     return bytes_h, b3, b2, b1, b0, swa_attn_out_savings
 
@@ -1265,6 +1268,7 @@ def used_tier_bytes(
     lora_rank: int = 64,
     invertible_post_mlp: frozenset[int] = frozenset(),
     swa_fa_recompute: bool = False,
+    save_tier1_lora_h: bool = True,
 ) -> int:
     """Return exact activation bytes charged by ``resolve_layer_tiers`` for ``tiers``."""
     bytes_h, b3, b2, b1, b0, swa_attn_out_savings = _tier_cost_components(
@@ -1277,6 +1281,7 @@ def used_tier_bytes(
         element_size=element_size,
         lora_rank=lora_rank,
         swa_fa_recompute=swa_fa_recompute,
+        save_tier1_lora_h=save_tier1_lora_h,
     )
     num_layers = len(tiers)
     base_costs = (b0, b1, b2, b3)
@@ -1309,6 +1314,7 @@ def resolve_layer_tiers(
     swa_fa_recompute: bool = False,
     prefer_local_tier0: bool = False,
     max_tier0: int | None = None,
+    save_tier1_lora_h: bool = True,
 ) -> list[int]:
     """Select per-layer rematerialization tier (0..3) maximizing FLOPs saved per activation byte within
     ``available_bytes``, prioritizing full-attention (NoPE) layers for attention retention."""
@@ -1324,6 +1330,7 @@ def resolve_layer_tiers(
         element_size=element_size,
         lora_rank=lora_rank,
         swa_fa_recompute=swa_fa_recompute,
+        save_tier1_lora_h=save_tier1_lora_h,
     )
 
     tiers = [TIER_FULL_CKPT] * num_layers
@@ -2172,6 +2179,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         drop_attn_out: bool = False,
         resident_tiles: tuple[int, ...] = (),
         int8_resident_tiles: bool = False,
+        save_tier1_lora_h: bool = True,
+        next_in_norm: tuple[torch.Tensor, float, int, float, bool] | None = None,
     ) -> torch.Tensor:
         batch, seq_len, hidden = x.shape
         tokens = batch * seq_len
@@ -2187,21 +2196,28 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         window_size = _layer_window_size(binding.sliding_window, seq_len)
         empty = _empty_0(x.device, dt)
 
-        use_h1_dual = (
-            fwd_arena is not None
-            and fwd_arena.h1_drop is not None
-            and binding.drop_qkv > 0.0
-            and seed_q == seed_k == seed_v
-        )
-        h1, rstd_in = centered_rmsnorm_fwd(
-            x_2d,
-            binding.w_in,
-            binding.eps_in,
-            out=(fwd_arena.h1 if fwd_arena is not None else None),
-            drop_out=(fwd_arena.h1_drop if use_h1_dual else None),
-            drop_p=(binding.drop_qkv if use_h1_dual else 0.0),
-            drop_seed=seed_q,
-        )
+        prefetched = fwd_arena.prefetched_h1 if fwd_arena is not None else None
+        if prefetched is not None:
+            fwd_arena.prefetched_h1 = None
+            h1, h1_drop_pre, rstd_in = prefetched
+            use_h1_dual = h1_drop_pre is not None
+        else:
+            use_h1_dual = (
+                fwd_arena is not None
+                and fwd_arena.h1_drop is not None
+                and binding.drop_qkv > 0.0
+                and seed_q == seed_k == seed_v
+            )
+            h1_drop_pre = fwd_arena.h1_drop if use_h1_dual else None
+            h1, rstd_in = centered_rmsnorm_fwd(
+                x_2d,
+                binding.w_in,
+                binding.eps_in,
+                out=(fwd_arena.h1 if fwd_arena is not None else None),
+                drop_out=h1_drop_pre,
+                drop_p=(binding.drop_qkv if use_h1_dual else 0.0),
+                drop_seed=seed_q,
+            )
         qkvg, h_q, h_k, h_v = _qkv_lora_forward(
             h1,
             binding,
@@ -2209,10 +2225,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             k_cols,
             seeds_qkv=seeds_qkv,
             inplace_h1=not use_h1_dual,
-            h1_dropped=(fwd_arena.h1_drop if use_h1_dual else None),
+            h1_dropped=h1_drop_pre,
             out=(fwd_arena.qkvg if fwd_arena is not None else None),
         )
-        del h1
+        del h1, h1_drop_pre
         q_rot, k_rot, v_out, q_rstd, k_rstd = fused_qkv_qk_norm_scale_rope_fwd(
             qkvg,
             cos,
@@ -2421,11 +2437,15 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 del swiglu_out
         else:
             offload_layer = offload_session is not None and offload_session.has_layer(layer_idx)
+            is_monotonic_tiles = (not offload_layer) or (
+                tuple(offload_session.forward_tiles(layer_idx))
+                == tuple(range((tokens + mlp_tile - 1) // mlp_tile))
+            )
             can_arena_ydown = (
                 invert_post_ff
                 and fwd_arena is not None
                 and (arena_gu_ok or not use_gu_aug)
-                and (fwd_arena.y_down_disjoint or not use_gu_aug or not offload_layer)
+                and (fwd_arena.y_down_disjoint or not use_gu_aug or is_monotonic_tiles)
             )
             y_down, res_saved, h_g, h_u, h_d = _mlp_tiled_forward(
                 h2_in,
@@ -2444,12 +2464,36 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 h2_dropped=h2_dual_buf,
                 resident_tiles=(resident_tiles if tier == TIER_ATTN_KEPT_DOWN_EXEMPT else ()),
                 int8_resident_tiles=int8_resident_tiles,
-                save_lora_h=(tier == TIER_ATTN_KEPT_DOWN_EXEMPT),
+                save_lora_h=(tier == TIER_ATTN_KEPT_DOWN_EXEMPT and save_tier1_lora_h),
             )
             del h2, h2_in
             gate_up = None
 
-        x_out, rstd_post_ff = fused_post_norm_res_fwd(x_mid, y_down, binding.w_post_ff, binding.eps_post_ff)
+        if fwd_arena is not None and next_in_norm is not None:
+            next_w_in, next_eps_in, next_seed_q, next_drop_qkv, next_shared_qkv = next_in_norm
+            next_use_h1_dual = (
+                next_shared_qkv
+                and next_drop_qkv > 0.0
+                and fwd_arena.h1_drop_disjoint_from_ydown
+                and not fwd_arena.y_down_disjoint
+            )
+            next_h1_drop = fwd_arena.h1_drop if next_use_h1_dual else None
+            x_out, h1_next, rstd_post_ff, rstd_in_next = fused_post_norm_res_pre_norm_fwd(
+                x_mid,
+                y_down,
+                binding.w_post_ff,
+                binding.eps_post_ff,
+                next_w_in,
+                next_eps_in,
+                write_x_mid=True,
+                h_next_out=fwd_arena.h1,
+                h_next_drop_out=next_h1_drop,
+                drop_p=(next_drop_qkv if next_use_h1_dual else 0.0),
+                drop_seed=next_seed_q,
+            )
+            fwd_arena.prefetched_h1 = (h1_next, next_h1_drop, rstd_in_next)
+        else:
+            x_out, rstd_post_ff = fused_post_norm_res_fwd(x_mid, y_down, binding.w_post_ff, binding.eps_post_ff)
         ctx.invert_post_ff = invert_post_ff
         ctx.drop_attn_out = drop_attn
         if not keep_x_mid:
@@ -2496,7 +2540,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 cos_s, sin_s,
                 y_o, gate_pre, down_state,
                 rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
-                h_q, h_k, h_v, h_o, h_g, h_u, h_d,
+                h_q, h_k, h_v, h_o,
+                h_g if h_g is not None else empty,
+                h_u if h_u is not None else empty,
+                h_d if h_d is not None else empty,
                 *res_saved,
                 *extra_attn,
             )
@@ -2569,8 +2616,11 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             (
                 y_o, gate_pre, down_state,
                 rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
-                h_q, h_k, h_v, h_o, h_g, h_u, h_d,
+                h_q, h_k, h_v, h_o, h_g_s, h_u_s, h_d_s,
             ) = saved[17:33]
+            h_g = h_g_s if h_g_s.numel() else None
+            h_u = h_u_s if h_u_s.numel() else None
+            h_d = h_d_s if h_d_s.numel() else None
             if n_res:
                 resident_tile_map = dict(zip(ctx.resident_tile_indices, saved[33 : 33 + n_res], strict=True))
             q_leaf, k_leaf, v_leaf, attn_out, attn_lse = saved[33 + n_res :]
@@ -3005,7 +3055,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
                 if (
                     d_h1.is_cuda
-                    and _is_blackwell(d_h1.device)
+                    and (_is_blackwell(d_h1.device) or tokens >= 2048)
                     and binding.drop_qkv > 0.0
                     and dh_qkv.shape[1] not in (64, 128)
                 ):
@@ -3064,7 +3114,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         return (
             dx_in,
             d_a_q, d_b_q, d_a_k, d_b_k, d_a_v, d_b_v, d_a_o, d_b_o, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d,
-            None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
         )
 
 
@@ -3514,6 +3564,7 @@ def _build_text_model_forward(original):
             swa_recomp: bool = False,
             prefer_local: bool = False,
             tier0_cap: int | None = None,
+            keep_tier1_lora_h: bool = True,
         ) -> list[int]:
             return resolve_layer_tiers(
                 len(layers), layer_types, tokens=tokens, hidden_size=hidden, q_dim=q_dim, kv_dim=kv_dim,
@@ -3521,12 +3572,13 @@ def _build_text_model_forward(original):
                 available_bytes=max(0, available), lora_rank=lora_rank,
                 override=override, invertible_post_mlp=inv_layers,
                 swa_fa_recompute=swa_recomp, prefer_local_tier0=prefer_local,
-                max_tier0=tier0_cap,
+                max_tier0=tier0_cap, save_tier1_lora_h=keep_tier1_lora_h,
             )
 
         # Strict 3-level Pareto escalation: exact Tier-0 -> residual inversion -> inversion + SWA FA replay.
         tiers_exact = plan_for_bytes(avail_bytes, frozenset())
         swa_fa_recompute = False
+        save_tier1_lora_h = True
         if all(t == TIER_FULL_SAVE for t in tiers_exact):
             invertible_post_mlp: frozenset[int] = frozenset()
             tiers = tiers_exact
@@ -3571,6 +3623,20 @@ def _build_text_model_forward(original):
                     if swa_fa_recompute
                     else tiers_inv
                 )
+                if override is None and tokens > _MLP_TILE_TOKENS and any(t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers):
+                    tiers_no_h = plan_for_bytes(
+                        avail_bytes,
+                        invertible_post_mlp,
+                        swa_recomp=swa_fa_recompute,
+                        prefer_local=prefer_local_tier0,
+                        tier0_cap=max_tier0,
+                        keep_tier1_lora_h=False,
+                    )
+                    if sum(t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers_no_h) < sum(
+                        t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers
+                    ):
+                        save_tier1_lora_h = False
+                        tiers = tiers_no_h
 
         plan_avail_bytes = avail_bytes
         offload_session: TileOffloadSession | None = None
@@ -3594,6 +3660,7 @@ def _build_text_model_forward(original):
                     swa_recomp=swa_fa_recompute,
                     prefer_local=prefer_local_tier0,
                     tier0_cap=max_tier0,
+                    keep_tier1_lora_h=save_tier1_lora_h,
                 )
             # Prioritize Tier-1 layers (already keep attention+down), then Tier-2, then Tier-3.
             offload_candidates = [
@@ -3618,6 +3685,7 @@ def _build_text_model_forward(original):
                             swa_recomp=swa_fa_recompute,
                             prefer_local=prefer_local_tier0,
                             tier0_cap=max_tier0,
+                            keep_tier1_lora_h=save_tier1_lora_h,
                         )
                         == offload_tiers
                     ):
@@ -3665,6 +3733,7 @@ def _build_text_model_forward(original):
             lora_rank=lora_rank,
             invertible_post_mlp=invertible_post_mlp,
             swa_fa_recompute=swa_fa_recompute,
+            save_tier1_lora_h=save_tier1_lora_h,
         )
         raw_tile_bytes = _MLP_TILE_TOKENS * (2 * b0.inter_dim) * hidden_states.element_size()
         if (
@@ -3778,8 +3847,15 @@ def _build_text_model_forward(original):
         )
         seeds = _sample_layer_dropout_seeds(len(bindings), any_drop)
         rope_thetas = self.config.layer_rope_theta
+        num_layers = len(bindings)
         for i, binding in enumerate(bindings):
             use_rope = bool(rope_thetas[i])
+            if fwd_arena is not None and i + 1 < num_layers:
+                nb = bindings[i + 1]
+                ns = seeds[i + 1]
+                next_in_norm = (nb.w_in, nb.eps_in, ns[0], nb.drop_qkv, ns[0] == ns[1] == ns[2])
+            else:
+                next_in_norm = None
             hidden_states = _MuseGlimmerFusedLayerFn.apply(
                 hidden_states,
                 binding.lora_q.a, binding.lora_q.b,
@@ -3804,6 +3880,8 @@ def _build_text_model_forward(original):
                 swa_recomp_flags[i],
                 partial_resident[i],
                 use_int8_partial,
+                save_tier1_lora_h,
+                next_in_norm,
             )
 
         del fwd_arena

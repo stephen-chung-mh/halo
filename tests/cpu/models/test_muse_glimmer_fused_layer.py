@@ -935,5 +935,127 @@ def test_strided_sandwich_bwd_and_dual_h2_drop_with_w_aug():
     torch.testing.assert_close(dyo_str, dyo_ref, atol=0.0, rtol=0.0)
 
 
+def test_interlayer_forward_sandwich_and_save_tier1_lora_h_false(monkeypatch):
+    monkeypatch.setattr(muse_glimmer, "_force_w_aug_override", True)
+    ref_model = _build_peft_tiny_model(lora_dropout=0.25)
+    fus_model = copy.deepcopy(ref_model)
+    ref_layers = ref_model.base_model.model.model.language_model.layers
+    fus_layers = fus_model.base_model.model.model.language_model.layers
+    hidden = ref_model.config.text_config.hidden_size
+    seq_len = 16
+    pos_ids = torch.arange(seq_len).unsqueeze(0)
+    seeds = [(11, 11, 11, 23, 31, 31, 41), (13, 13, 13, 29, 37, 37, 43)]
+
+    torch.manual_seed(77)
+    xr = torch.randn(1, seq_len, hidden, requires_grad=True)
+    xf = xr.detach().clone().requires_grad_(True)
+    pos_emb = ref_model.base_model.model.model.language_model.rotary_emb(xr, pos_ids)
+
+    hr = xr
+    for idx, layer in enumerate(ref_layers[:2]):
+        hr = _eager_layer_with_stateless_dropout(layer, hr, pos_emb, _reference_attn_callable, 0.25, seeds[idx])
+
+    bindings = [muse_glimmer._bind_layer(layer, torch.float32) for layer in fus_layers[:2]]
+    assert all(b is not None for b in bindings)
+    muse_glimmer._sync_lora_caches(b.lora_cache for b in bindings)
+    b0 = bindings[0]
+    q_cols = b0.n_q_heads * b0.head_dim
+    k_cols = b0.n_kv_heads * b0.head_dim
+    arena = muse_glimmer._ForwardTransientArena(
+        tokens=seq_len,
+        hidden=hidden,
+        q_cols=q_cols,
+        qkvg_cols=2 * q_cols + 2 * k_cols,
+        inter=b0.inter_dim,
+        sw_rows=8,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        gu_aug_cols=b0.lora_cache.gu_aug_cols,
+        o_aug_cols=b0.lora_cache.o_aug_cols,
+    )
+    hf = xf
+    for idx, b in enumerate(bindings):
+        nb = bindings[idx + 1] if idx + 1 < len(bindings) else None
+        ns = seeds[idx + 1] if idx + 1 < len(bindings) else None
+        next_in = (nb.w_in, nb.eps_in, ns[0], nb.drop_qkv, True) if nb is not None else None
+        hf = muse_glimmer._MuseGlimmerFusedLayerFn.apply(
+            hf,
+            b.lora_q.a, b.lora_q.b, b.lora_k.a, b.lora_k.b, b.lora_v.a, b.lora_v.b,
+            b.lora_o.a, b.lora_o.b, b.lora_g.a, b.lora_g.b, b.lora_u.a, b.lora_u.b,
+            b.lora_d.a, b.lora_d.b,
+            pos_emb[0], pos_emb[1], b, _reference_attn_callable,
+            TIER_ATTN_KEPT_DOWN_EXEMPT, 8, seeds[idx], None, idx, False,
+            idx == 0, arena, False, (), False, False, next_in,
+        )
+    assert arena.prefetched_h1 is None
+    # Verify real-ratio 32k arena (inter == 3*hidden, sw_rows == tokens//4) drops disjoint y_down bloat,
+    # and 16k-ratio arena (sw_rows == tokens) exposes disjoint h1_drop for inter-layer dual-output fusion.
+    arena_32k_ratio = muse_glimmer._ForwardTransientArena(
+        tokens=32,
+        hidden=64,
+        q_cols=40,
+        qkvg_cols=84,
+        inter=192,
+        sw_rows=8,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gu_aug_cols=8,
+        o_aug_cols=4,
+    )
+    assert not arena_32k_ratio.y_down_disjoint
+    arena_16k_ratio = muse_glimmer._ForwardTransientArena(
+        tokens=16,
+        hidden=64,
+        q_cols=40,
+        qkvg_cols=84,
+        inter=192,
+        sw_rows=16,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gu_aug_cols=8,
+        o_aug_cols=4,
+    )
+    assert not arena_16k_ratio.y_down_disjoint and arena_16k_ratio.h1_drop_disjoint_from_ydown
+    torch.testing.assert_close(hf, hr, atol=1e-4, rtol=1e-4)
+    go = torch.randn_like(hr)
+    hr.backward(go)
+    hf.backward(go)
+    torch.testing.assert_close(xf.grad, xr.grad, atol=2e-4, rtol=2e-4)
+    for (nr, pr), (nf, pf) in zip(
+        ref_layers[:2].named_parameters(), fus_layers[:2].named_parameters(), strict=True
+    ):
+        if pr.requires_grad:
+            torch.testing.assert_close(pf.grad, pr.grad, atol=5e-4, rtol=5e-4, msg=lambda m: f"{nf}: {m}")
+
+    # Verify save_tier1_lora_h=False reduces Tier-1 cost by exact 3 * bytes_r per layer.
+    t_with = muse_glimmer.used_tier_bytes(
+        [TIER_ATTN_KEPT_DOWN_EXEMPT] * 4,
+        ["sliding_attention"] * 4,
+        tokens=1024,
+        hidden_size=64,
+        q_dim=64,
+        kv_dim=16,
+        inter_dim=128,
+        n_q_heads=4,
+        element_size=2,
+        lora_rank=16,
+        save_tier1_lora_h=True,
+    )
+    t_without = muse_glimmer.used_tier_bytes(
+        [TIER_ATTN_KEPT_DOWN_EXEMPT] * 4,
+        ["sliding_attention"] * 4,
+        tokens=1024,
+        hidden_size=64,
+        q_dim=64,
+        kv_dim=16,
+        inter_dim=128,
+        n_q_heads=4,
+        element_size=2,
+        lora_rank=16,
+        save_tier1_lora_h=False,
+    )
+    assert t_with - t_without == 4 * 3 * 1024 * 16 * 2
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
