@@ -13,11 +13,15 @@ from trl import SFTConfig
 
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.muse_glimmer import (
+    centered_rmsnorm_bwd_dx,
+    centered_rmsnorm_fwd,
+    expand_swiglu_derivative_,
     fused_add_dropout_mm_,
     fused_drop_mm_fwd,
     fused_lora_b_add_,
     fused_qkv_lora_b_add_,
     stateless_dropout,
+    stateless_dropout_add_,
 )
 from halo.models.families import muse_glimmer
 from halo.models.families.muse_glimmer import (
@@ -748,13 +752,13 @@ def test_gate_up_forward_w_aug_matches_reference_across_all_tiers(monkeypatch, l
         opt_fus.step()
 
     binding = muse_glimmer._bind_layer(fus_layer, torch.float32)
-    assert binding is not None and binding.lora_cache.w_gu_aug is not None
+    assert binding is not None and binding.lora_cache.w_gu_aug is not None and binding.lora_cache.w_o_aug is not None
     sd = fus_layer.state_dict()
     ptrs = [v.untyped_storage().data_ptr() for v in sd.values() if torch.is_tensor(v)]
     assert len(ptrs) == len(set(ptrs))
     assert all(v.is_contiguous() for v in sd.values() if torch.is_tensor(v))
 
-    # Exercise ForwardTransientArena with gu_aug_cols > 0 (both disjoint and shared y_down layouts).
+    # Exercise ForwardTransientArena with gu_aug_cols > 0 and o_aug_cols > 0.
     for sw_rows in (7, 15):
         arena = muse_glimmer._ForwardTransientArena(
             tokens=15,
@@ -766,9 +770,40 @@ def test_gate_up_forward_w_aug_matches_reference_across_all_tiers(monkeypatch, l
             device=torch.device("cpu"),
             dtype=torch.float32,
             gu_aug_cols=binding.lora_cache.gu_aug_cols,
+            o_aug_cols=binding.lora_cache.o_aug_cols,
         )
         assert arena.h2.shape == (15, hidden) and arena.h2_aug.shape == (15, hidden + binding.lora_cache.gu_aug_cols)
+        assert arena.gated_aug.shape == (15, binding.n_q_heads * binding.head_dim + binding.lora_cache.o_aug_cols)
         assert arena.y_down.shape == (15, hidden)
+
+
+def test_centered_rmsnorm_bwd_fused_dy_add_and_disjoint_swiglu_expand():
+    torch.manual_seed(91)
+    x = torch.randn(17, 64, dtype=torch.bfloat16)
+    w = torch.randn(64, dtype=torch.bfloat16) * 0.1
+    _, rstd = centered_rmsnorm_fwd(x, w, 1e-6)
+    dy = torch.randn_like(x)
+    dy_add = torch.randn_like(x) * 0.2
+    res_add = torch.randn_like(x)
+    dy_ref = dy.clone()
+    stateless_dropout_add_(dy_ref, dy_add, 0.05, 777)
+    dx_ref = centered_rmsnorm_bwd_dx(dy_ref, x, w, rstd, add_to=res_add)
+    dx_fus = centered_rmsnorm_bwd_dx(dy, x, w, rstd, add_to=res_add, dy_add=dy_add, dy_add_drop_p=0.05, dy_add_seed=777)
+    assert torch.equal(dx_fus, dx_ref)
+
+    for rows in (1, 3, 64, 65, 129):
+        gu = torch.randn(rows, 32, dtype=torch.bfloat16)
+        dy_in = torch.randn(rows, 16, dtype=torch.bfloat16)
+        packed = torch.empty((rows, 32), dtype=torch.bfloat16)
+        packed.view(-1)[: rows * 16].copy_(dy_in.view(-1))
+        expand_swiglu_derivative_(gu, packed, tile_rows=64)
+        g = gu[:, :16].float()
+        u = gu[:, 16:].float()
+        sig = torch.sigmoid(g)
+        ref_dg = (dy_in.float() * u * sig * (1.0 + g * (1.0 - sig))).to(torch.bfloat16)
+        ref_du = (dy_in.float() * g * sig).to(torch.bfloat16)
+        torch.testing.assert_close(packed[:, :16], ref_dg, atol=0, rtol=0)
+        torch.testing.assert_close(packed[:, 16:], ref_du, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

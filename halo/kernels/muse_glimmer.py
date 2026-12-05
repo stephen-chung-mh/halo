@@ -109,7 +109,7 @@ def _centered_rmsnorm_fwd_with_rstd_1pass(
     tl.store(out_ptr + row * stride_out + cols, y_dt, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["dy_base_row", "dy_thresh_u32", "dy_drop_scale", "dy_drop_seed"])
 def _centered_rmsnorm_bwd_dx_1pass(
     dy_ptr,
     x_ptr,
@@ -117,15 +117,23 @@ def _centered_rmsnorm_bwd_dx_1pass(
     rstd_ptr,
     add_ptr,
     residual_ptr,
+    dy_add_ptr,
     dx_ptr,
     stride_dy,
     stride_x,
     stride_add,
     stride_residual,
+    stride_dy_add,
     stride_dx,
     hidden,
+    dy_base_row,
+    dy_thresh_u32,
+    dy_drop_scale,
+    dy_drop_seed,
     HAS_ADD: tl.constexpr,
     FROM_RESIDUAL: tl.constexpr,
+    HAS_DY_ADD: tl.constexpr,
+    DY_ADD_DROP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -133,6 +141,13 @@ def _centered_rmsnorm_bwd_dx_1pass(
     mask = cols < hidden
     rstd = tl.load(rstd_ptr + row)
     dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
+    if HAS_DY_ADD:
+        da = tl.load(dy_add_ptr + row * stride_dy_add + cols, mask=mask, other=0.0).to(tl.float32)
+        if DY_ADD_DROP:
+            lin = ((dy_base_row + row) * hidden + cols).to(tl.uint32)
+            keep = fmix32(lin ^ dy_drop_seed.to(tl.uint32)) >= dy_thresh_u32.to(tl.uint32)
+            da = tl.where(keep, da * dy_drop_scale, 0.0)
+        dy = (dy + da).to(dy_ptr.dtype.element_ty).to(tl.float32)
     x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     dy_w = dy * (1.0 + w)
@@ -330,11 +345,22 @@ def centered_rmsnorm_recompute(
 
 
 def centered_rmsnorm_bwd_dx(
-    dy: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rstd: torch.Tensor, add_to: torch.Tensor | None = None,
-    *, residual: torch.Tensor | None = None,
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    add_to: torch.Tensor | None = None,
+    *,
+    residual: torch.Tensor | None = None,
+    dy_add: torch.Tensor | None = None,
+    dy_add_drop_p: float = 0.0,
+    dy_add_seed: int = 0,
+    dy_add_base_row: int = 0,
 ) -> torch.Tensor:
-    """Centered RMSNorm input gradient. With a residual, x holds the rounded output of the residual addition."""
+    """Centered RMSNorm input gradient, optionally fusing ``dy += stateless_dropout(dy_add)``."""
     rows, hidden = x.shape
+    has_dy_add = dy_add is not None
+    dy_add_drop = has_dy_add and dy_add_drop_p > 0.0
     if x.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
         if residual is not None:
             x, dy, residual = x.contiguous(), dy.contiguous(), residual.contiguous()
@@ -342,6 +368,7 @@ def centered_rmsnorm_bwd_dx(
         has_add = add_to is not None
         add_arg = add_to if has_add else x
         residual_arg = residual if residual is not None else x
+        dy_add_arg = dy_add if has_dy_add else x
         _centered_rmsnorm_bwd_dx_1pass[(rows,)](
             dy,
             x,
@@ -349,22 +376,34 @@ def centered_rmsnorm_bwd_dx(
             rstd.contiguous(),
             add_arg,
             residual_arg,
+            dy_add_arg,
             dx,
             dy.stride(0),
             x.stride(0),
             add_arg.stride(0),
             residual_arg.stride(0),
+            dy_add_arg.stride(0),
             dx.stride(0),
             hidden,
+            int(dy_add_base_row),
+            drop_threshold_u32(dy_add_drop_p) if dy_add_drop else 0,
+            float(1.0 / (1.0 - dy_add_drop_p)) if dy_add_drop else 1.0,
+            int(dy_add_seed) & 0x7FFFFFFF,
             HAS_ADD=has_add,
             FROM_RESIDUAL=residual is not None,
+            HAS_DY_ADD=has_dy_add,
+            DY_ADD_DROP=dy_add_drop,
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
         return dx
+    dy_eff = dy
+    if has_dy_add:
+        dy_eff = dy.clone()
+        stateless_dropout_add_(dy_eff, dy_add, dy_add_drop_p, dy_add_seed, base_row=dy_add_base_row)
     xf = x.float()
     scale = 1.0 + weight.float()
-    dy_w = dy.float() * scale
+    dy_w = dy_eff.float() * scale
     if residual is not None:
         u = (xf - residual.float()) / scale
         u = u * u.square().mean(-1, keepdim=True).clamp_min(1.0).rsqrt()
@@ -1172,7 +1211,8 @@ def _attn_sigmoid_gate_fwd_kernel(
     gate_save_ptr,
     stride_attn,
     stride_gate_in,
-    stride_out,
+    stride_gated_out,
+    stride_gate_save,
     width,
     SAVE_GATE: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -1184,9 +1224,9 @@ def _attn_sigmoid_gate_fwd_kernel(
     a = tl.load(attn_ptr + row * stride_attn + cols, mask=mask, other=0.0).to(tl.float32)
     g_raw = tl.load(gate_in_ptr + row * stride_gate_in + cols, mask=mask, other=0.0)
     if SAVE_GATE:
-        tl.store(gate_save_ptr + row * stride_out + cols, g_raw, mask=mask)
+        tl.store(gate_save_ptr + row * stride_gate_save + cols, g_raw, mask=mask)
     sig = tl.sigmoid(g_raw.to(tl.float32))
-    tl.store(gated_out_ptr + row * stride_out + cols, (a * sig).to(gated_out_ptr.dtype.element_ty), mask=mask)
+    tl.store(gated_out_ptr + row * stride_gated_out + cols, (a * sig).to(gated_out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["base_row", "thresh_u32", "drop_scale", "drop_seed"])
@@ -1246,14 +1286,16 @@ def fused_attn_sigmoid_gate_fwd(
     gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
     if attn_out.is_cuda:
         grid = (rows, triton.cdiv(width, _ELEM_BLOCK))
+        gate_save_arg = gate_save if save_gate else gated
         _attn_sigmoid_gate_fwd_kernel[grid](
             attn_out,
             gate_view,
             gated,
-            gate_save if save_gate else gated,
+            gate_save_arg,
             attn_out.stride(0),
             gate_view.stride(0),
             gated.stride(0),
+            gate_save_arg.stride(0),
             width,
             SAVE_GATE=save_gate,
             BLOCK=_ELEM_BLOCK,
@@ -1508,55 +1550,62 @@ def replay_dropped_swiglu_(
             stateless_dropout_(out[span], drop_p, seed, base_row=start)
 
 
-@triton.jit
-def _expand_swiglu_subtrees(
-    gate_up_ptr, work_ptr, rows, width, stride_gu, first_root,
-    ROOT_GROUP: tl.constexpr, LEVELS: tl.constexpr, COLS: tl.constexpr,
-):
-    root = first_root + tl.program_id(0).to(tl.int64)
-    lane = tl.arange(0, 1 << LEVELS)
-    # A subtree level of size k begins at global row root*k and local lane k.
-    group_width = tl.full((1 << LEVELS,), 1, tl.int32)
-    for level in tl.static_range(1, LEVELS):
-        group_width = tl.where(lane >= (1 << level), 1 << level, group_width)
-    row = (root - 1) * group_width + lane
-    col = tl.program_id(1).to(tl.int64) * COLS + tl.arange(0, COLS)
-    mask = ((row < rows) & ((lane != 0) | ROOT_GROUP))[:, None] & (col < width)[None, :]
-    src = row[:, None] * width + col[None, :]
-    dst = (2 * row[:, None]) * width + col[None, :]
-    dy = tl.load(work_ptr + src, mask, other=0.0).to(tl.float32)
-    # Outputs 2*r and 2*r+1 may replace inputs held by other warps of this subtree.
-    tl.debug_barrier()
-    gu = gate_up_ptr + row[:, None] * stride_gu + col[None, :]
-    gate = tl.load(gu, mask, other=0.0).to(tl.float32)
-    up = tl.load(gu + width, mask, other=0.0).to(tl.float32)
-    sig = tl.sigmoid(gate)
-    tl.store(work_ptr + dst, dy * up * sig * (1.0 + gate * (1.0 - sig)), mask)
-    tl.store(work_ptr + dst + width, dy * (gate * sig), mask)
-
-
-def _swiglu_expansion_groups(rows: int):
-    # In descending depth order, partition the row tree into disjoint subtrees in each launch.
-    levels = max(1, (rows - 1).bit_length())
-    while levels:
-        count = min(5, levels)
-        levels -= count
-        yield 1 << levels, count
-
-
 def expand_swiglu_derivative_(gate_up: torch.Tensor, packed: torch.Tensor, tile_rows: int) -> None:
-    """Expand a contiguous [T, I] derivative in the prefix of packed into [T, 2*I], preserving gate_up."""
+    """Expand a contiguous [T, I] derivative in the prefix of packed into [T, 2*I], preserving gate_up.
+
+    Uses descending disjoint half-slices (``2 * start >= end`` guarantees ``[start, end)`` inputs and
+    ``[2 * start, 2 * end)`` outputs never overlap in flat storage) plus a tiny ``<= 64``-row tail clone,
+    reusing the already-compiled SwiGLU backward kernel with zero execution-barrier hazards.
+    """
     rows, two_i = packed.shape
     width = two_i // 2
+    dy = packed.view(-1)[: rows * width].view(rows, width)
     if packed.is_cuda:
-        for first_root, levels in _swiglu_expansion_groups(rows):
-            _expand_swiglu_subtrees[(first_root, triton.cdiv(width, 128))](
-                gate_up, packed, rows, width, gate_up.stride(0), first_root,
-                ROOT_GROUP=first_root == 1, LEVELS=levels, COLS=128,
-                num_warps=4,
+        grid_cols = triton.cdiv(width, _ELEM_BLOCK)
+        end = rows
+        while end > 64:
+            start = max(64, (end + 1) // 2)
+            span = slice(start, end)
+            _swiglu_packed_bwd_with_out_kernel[(end - start, grid_cols)](
+                gate_up[span],
+                dy[span],
+                packed[span],
+                gate_up.stride(0),
+                dy.stride(0),
+                packed.stride(0),
+                width,
+                0,
+                0,
+                1.0,
+                0,
+                WRITE_SWIGLU_INPLACE=False,
+                HAS_DROPOUT=False,
+                BLOCK=_ELEM_BLOCK,
+                GRADIENT=True,
+                num_warps=8,
+            )
+            end = start
+        if end > 0:
+            tail_dy = dy[:end].clone()
+            _swiglu_packed_bwd_with_out_kernel[(end, grid_cols)](
+                gate_up[:end],
+                tail_dy,
+                packed[:end],
+                gate_up.stride(0),
+                tail_dy.stride(0),
+                packed.stride(0),
+                width,
+                0,
+                0,
+                1.0,
+                0,
+                WRITE_SWIGLU_INPLACE=False,
+                HAS_DROPOUT=False,
+                BLOCK=_ELEM_BLOCK,
+                GRADIENT=True,
+                num_warps=8,
             )
         return
-    dy = packed.view(-1)[: rows * width].view(rows, width)
     end = rows
     while end:
         start = max((end + 1) // 2 if end > 1 else 0, end - tile_rows)
@@ -1871,6 +1920,8 @@ def fused_qkv_lora_b_add_(
     s_v: float,
     q_cols: int,
     k_cols: int,
+    *,
+    b_kv_t: torch.Tensor | None = None,
 ) -> None:
     """In-place add Q, K, and V LoRA-B projections into packed ``qkvg`` in one Triton launch when eligible."""
     rows = qkvg.shape[0]
@@ -1926,6 +1977,22 @@ def fused_qkv_lora_b_add_(
         )
         return
     qkvg[:, :q_cols].addmm_(h_q, b_q.t(), alpha=s_q)
+    if (
+        qkvg.is_cuda
+        and b_kv_t is not None
+        and r_k == r_v
+        and s_k == s_v
+        and qkvg.stride(1) == 1
+        and h_k.stride(1) == 1
+        and h_v.stride(1) == 1
+        and h_k.stride(0) == h_v.stride(0)
+        and h_k.untyped_storage().data_ptr() == h_v.untyped_storage().data_ptr()
+        and h_v.storage_offset() == h_k.storage_offset() + r_k
+    ):
+        kv_view = qkvg.as_strided((2, rows, k_cols), (k_cols, qkvg.stride(0), 1), storage_offset=qkvg.storage_offset() + q_cols)
+        h_kv_view = h_k.as_strided((2, rows, r_k), (r_k, h_k.stride(0), 1), storage_offset=h_k.storage_offset())
+        torch.baddbmm(kv_view, h_kv_view, b_kv_t, beta=1.0, alpha=s_k, out=kv_view)
+        return
     qkvg[:, q_cols : q_cols + k_cols].addmm_(h_k, b_k.t(), alpha=s_k)
     qkvg[:, q_cols + k_cols : q_cols + 2 * k_cols].addmm_(h_v, b_v.t(), alpha=s_v)
 
@@ -2122,6 +2189,7 @@ def _launch_tma_drop_mm_fwd(
     block_m: int,
     split_k: int,
     warp_spec: bool,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _ensure_tma_allocator()
     rows, k_dim = x.shape
@@ -2131,17 +2199,17 @@ def _launch_tma_drop_mm_fwd(
     scale = float(1.0 / (1.0 - drop_p))
     seed_i = int(seed) & 0x7FFFFFFF
     if split_k == 1:
-        out = torch.empty((rows, r_dim), device=x.device, dtype=x.dtype)
+        dst = torch.empty((rows, r_dim), device=x.device, dtype=x.dtype) if out is None else out
         _tma_drop_mm_fwd_kernel[grid](
             x,
             a_mat,
-            out,
+            dst,
             rows,
             r_dim,
             k_dim,
             x.stride(0),
             a_mat.stride(0),
-            out.stride(0),
+            dst.stride(0),
             0,
             int(base_row),
             thresh,
@@ -2155,7 +2223,7 @@ def _launch_tma_drop_mm_fwd(
             WARP_SPEC=warp_spec,
             num_warps=8,
         )
-        return out
+        return dst
     part = torch.empty((split_k, rows, r_dim), device=x.device, dtype=torch.float32)
     _tma_drop_mm_fwd_kernel[grid](
         x,
@@ -2180,7 +2248,11 @@ def _launch_tma_drop_mm_fwd(
         WARP_SPEC=warp_spec,
         num_warps=8,
     )
-    return part.sum(dim=0).to(x.dtype)
+    reduced = part.sum(dim=0)
+    if out is not None:
+        out.copy_(reduced)
+        return out
+    return reduced.to(x.dtype)
 
 
 def fused_drop_mm_fwd(
@@ -2191,6 +2263,7 @@ def fused_drop_mm_fwd(
     *,
     base_row: int = 0,
     inplace_x: bool = False,
+    out: torch.Tensor | None = None,
     _force_triton: bool = False,
 ) -> torch.Tensor:
     """Compute ``stateless_dropout(x, drop_p, seed) @ a_mat.T``, avoiding in-place writeback on wide ``K``."""
@@ -2212,17 +2285,28 @@ def fused_drop_mm_fwd(
         and a_mat.data_ptr() % 16 == 0
         and x.stride(0) % 8 == 0
         and a_mat.stride(0) % 8 == 0
+        and (out is None or (out.stride(1) == 1 and out.dtype == x.dtype))
     ):
         if k_dim >= 8192 and (_force_triton or rows >= 2048):
             if rows >= 16384:
-                return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=False)
+                return _launch_tma_drop_mm_fwd(
+                    x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=False, out=out
+                )
             if rows >= 8192:
-                return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=64, split_k=1, warp_spec=True)
+                return _launch_tma_drop_mm_fwd(
+                    x, a_mat, drop_p, seed, base_row, block_m=64, split_k=1, warp_spec=True, out=out
+                )
             if rows >= 4096:
-                return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=64, split_k=2, warp_spec=True)
-            return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=True)
+                return _launch_tma_drop_mm_fwd(
+                    x, a_mat, drop_p, seed, base_row, block_m=64, split_k=2, warp_spec=True, out=out
+                )
+            return _launch_tma_drop_mm_fwd(
+                x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=True, out=out
+            )
         if k_dim >= 4096 and rows >= 16384:
-            return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=128, split_k=1, warp_spec=True)
+            return _launch_tma_drop_mm_fwd(
+                x, a_mat, drop_p, seed, base_row, block_m=128, split_k=1, warp_spec=True, out=out
+            )
     if (
         x.is_cuda
         and not _is_blackwell(x.device)
@@ -2260,6 +2344,9 @@ def fused_drop_mm_fwd(
             num_warps=4,
             num_stages=3,
         )
+        if out is not None:
+            out.copy_(out_f32)
+            return out
         return out_f32.to(x.dtype)
     if drop_p > 0.0:
         x_d = (
@@ -2269,7 +2356,7 @@ def fused_drop_mm_fwd(
         )
     else:
         x_d = x
-    return torch.mm(x_d, a_mat.t())
+    return torch.mm(x_d, a_mat.t(), out=out) if out is not None else torch.mm(x_d, a_mat.t())
 
 
 @triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u32", "drop_scale", "drop_seed"])
@@ -2483,6 +2570,139 @@ def fused_add_dropout_mm_(
     return dst
 
 
+@triton.jit
+def _pack_w_aug_2d_kernel(
+    src_ptrs,
+    dst_ptrs,
+    scales_ptr,
+    rows,
+    dst_stride_m,
+    R_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    IS_BF16: tl.constexpr,
+):
+    """Fused multi-slice ``dst[m, :R] = src[m, :R] * scale`` for strided ``W_aug`` border columns."""
+    slot = tl.program_id(0)
+    tile_m = tl.program_id(1)
+    off_m = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    off_r = tl.arange(0, R_DIM)
+    mask = off_m[:, None] < rows
+    elem_ty = tl.bfloat16 if IS_BF16 else tl.float16
+    src_base = tl.load(src_ptrs + slot).to(tl.pointer_type(elem_ty))
+    dst_base = tl.load(dst_ptrs + slot).to(tl.pointer_type(elem_ty))
+    sc = tl.load(scales_ptr + slot)
+    x = tl.load(src_base + off_m[:, None].to(tl.int64) * R_DIM + off_r[None, :], mask=mask, other=0.0)
+    y = (x.to(tl.float32) * sc).to(elem_ty)
+    tl.store(dst_base + off_m[:, None].to(tl.int64) * dst_stride_m + off_r[None, :], y, mask=mask)
+
+
+@triton.jit
+def _pack_flat_slots_kernel(
+    src_ptrs,
+    dst_ptrs,
+    numel_per_slot,
+    BLOCK: tl.constexpr,
+    IS_BF16: tl.constexpr,
+):
+    """Coalesced multi-slot flat copy for horizontal ``A`` slabs and stacked ``b_kv_pair``."""
+    slot = tl.program_id(0)
+    blk = tl.program_id(1)
+    offs = blk * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel_per_slot
+    elem_ty = tl.bfloat16 if IS_BF16 else tl.float16
+    src_base = tl.load(src_ptrs + slot).to(tl.pointer_type(elem_ty))
+    dst_base = tl.load(dst_ptrs + slot).to(tl.pointer_type(elem_ty))
+    v = tl.load(src_base + offs, mask=mask)
+    tl.store(dst_base + offs, v, mask=mask)
+
+
+@triton.jit
+def _pack_transpose_2d_kernel(
+    src_ptrs,
+    dst_ptrs,
+    rows,
+    cols: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    IS_BF16: tl.constexpr,
+):
+    """Multi-slot transpose ``dst[c, r] = src[r, c]`` for cached forward ``b_kv_t_pair [2, R, KV]``."""
+    slot = tl.program_id(0)
+    tile_m = tl.program_id(1)
+    off_m = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    off_c = tl.arange(0, cols)
+    mask = off_m[:, None] < rows
+    elem_ty = tl.bfloat16 if IS_BF16 else tl.float16
+    src_base = tl.load(src_ptrs + slot).to(tl.pointer_type(elem_ty))
+    dst_base = tl.load(dst_ptrs + slot).to(tl.pointer_type(elem_ty))
+    x = tl.load(src_base + off_m[:, None].to(tl.int64) * cols + off_c[None, :], mask=mask, other=0.0)
+    tl.store(dst_base + off_c[:, None].to(tl.int64) * rows + off_m[None, :], tl.trans(x), mask=tl.trans(mask))
+
+
+def launch_pack_w_aug_2d(
+    src_ptrs: torch.Tensor,
+    dst_ptrs: torch.Tensor,
+    scales: torch.Tensor,
+    rows: int,
+    r_dim: int,
+    dst_stride: int,
+    dtype: torch.dtype,
+) -> None:
+    """Copy and scale uniform-shape contiguous ``[rows, r_dim]`` LoRA-B slabs into strided ``W_aug`` borders."""
+    if src_ptrs.numel() == 0:
+        return
+    _pack_w_aug_2d_kernel[(int(src_ptrs.numel()), triton.cdiv(rows, 64))](
+        src_ptrs,
+        dst_ptrs,
+        scales,
+        rows,
+        dst_stride,
+        R_DIM=r_dim,
+        BLOCK_M=64,
+        IS_BF16=dtype == torch.bfloat16,
+        num_warps=4,
+    )
+
+
+def launch_pack_flat_slots(
+    src_ptrs: torch.Tensor,
+    dst_ptrs: torch.Tensor,
+    numel_per_slot: int,
+    dtype: torch.dtype,
+) -> None:
+    """Copy uniform-numel contiguous LoRA slots in a single Triton launch."""
+    if src_ptrs.numel() == 0:
+        return
+    _pack_flat_slots_kernel[(int(src_ptrs.numel()), triton.cdiv(numel_per_slot, 2048))](
+        src_ptrs,
+        dst_ptrs,
+        numel_per_slot,
+        BLOCK=2048,
+        IS_BF16=dtype == torch.bfloat16,
+        num_warps=8,
+    )
+
+
+def launch_pack_transpose_2d(
+    src_ptrs: torch.Tensor,
+    dst_ptrs: torch.Tensor,
+    rows: int,
+    cols: int,
+    dtype: torch.dtype,
+) -> None:
+    """Copy-transpose uniform-shape ``[rows, cols] -> [cols, rows]`` slots in one Triton launch."""
+    if src_ptrs.numel() == 0:
+        return
+    _pack_transpose_2d_kernel[(int(src_ptrs.numel()), triton.cdiv(rows, 64))](
+        src_ptrs,
+        dst_ptrs,
+        rows,
+        cols=cols,
+        BLOCK_M=64,
+        IS_BF16=dtype == torch.bfloat16,
+        num_warps=4,
+    )
+
+
 def warm_muse_glimmer_kernels(
     device: torch.device,
     dtype: torch.dtype,
@@ -2642,3 +2862,13 @@ def warm_muse_glimmer_kernels(
     x_strided = torch.zeros((1, hidden_size + 2 * lora_rank), device=device, dtype=dtype)[:, :hidden_size]
     stateless_dropout(x_strided, 0.05, 1)
     stateless_dropout_add_(x, y, 0.05, 1)
+    centered_rmsnorm_bwd_dx(y, x, w, rstd, add_to=x, dy_add=y, dy_add_drop_p=0.05, dy_add_seed=1)
+    if lora_rank >= 16 and (lora_rank & (lora_rank - 1)) == 0 and dtype in (torch.bfloat16, torch.float16):
+        s_t = torch.zeros((16, lora_rank), device=device, dtype=dtype)
+        d_t = torch.zeros((16, lora_rank), device=device, dtype=dtype)
+        p_s = torch.tensor([s_t.data_ptr()], device=device, dtype=torch.int64)
+        p_d = torch.tensor([d_t.data_ptr()], device=device, dtype=torch.int64)
+        sc_t = torch.tensor([1.0], device=device, dtype=torch.float32)
+        launch_pack_w_aug_2d(p_s, p_d, sc_t, 16, lora_rank, lora_rank, dtype)
+        launch_pack_flat_slots(p_s, p_d, 16 * lora_rank, dtype)
+        launch_pack_transpose_2d(p_s, p_d, 16, lora_rank, dtype)
