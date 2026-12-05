@@ -152,6 +152,7 @@ def _post_norm_res_pre_norm_fwd_1pass(
     rstd_post_ptr,
     rstd_pre_ptr,
     stride_row,
+    stride_h_next,
     hidden,
     eps_post,
     eps_pre,
@@ -195,7 +196,7 @@ def _post_norm_res_pre_norm_fwd_1pass(
             lin = ((base_row + row) * hidden + cols).to(tl.uint32)
             keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
             h_next_dt = tl.where(keep, h_next_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_ptr.dtype.element_ty)
-        tl.store(h_next_ptr + off, h_next_dt, mask=mask)
+        tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask)
 
 
 @triton.jit
@@ -406,6 +407,7 @@ def fused_post_norm_res_pre_norm_fwd(
             rstd_post,
             rstd_pre,
             y.stride(0),
+            h_next.stride(0),
             hidden,
             eps_post,
             eps_pre,
@@ -458,6 +460,7 @@ def fused_post_norm_res_pre_norm_recompute(
             rstd_post,
             rstd_pre,
             y.stride(0),
+            h_next.stride(0),
             hidden,
             0.0,
             0.0,
@@ -1629,18 +1632,69 @@ def _cpu_stateless_dropout_mask(shape: tuple[int, ...], p: float, seed: int, *, 
     return cpu_philox_mask(1, total, p, seed, base_row=0).view(shape)
 
 
-def stateless_dropout(x: torch.Tensor, p: float, seed: int, *, base_row: int = 0) -> torch.Tensor:
+@triton.jit(do_not_specialize=["base_row", "thresh_u32", "scale", "seed"])
+def _stateless_dropout_2d_strided_kernel(
+    dst_ptr,
+    src_ptr,
+    stride_dst,
+    stride_src,
+    width,
+    base_row,
+    thresh_u32,
+    scale,
+    seed,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+    cols = col_blk * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < width
+    x = tl.load(src_ptr + row * stride_src + cols, mask=mask, other=0.0).to(tl.float32)
+    lin = ((base_row + row) * width + cols).to(tl.uint32)
+    y = tl.where(fmix32(lin ^ seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32), x * scale, 0.0)
+    tl.store(dst_ptr + row * stride_dst + cols, y.to(dst_ptr.dtype.element_ty), mask=mask)
+
+
+def stateless_dropout(
+    x: torch.Tensor,
+    p: float,
+    seed: int,
+    *,
+    base_row: int = 0,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Out-of-place deterministic dropout using counter-based ``fmix32`` hash (0 saved mask bytes)."""
     if p <= 0.0:
+        if out is not None:
+            out.copy_(x)
+            return out
         return x
-    src = x.contiguous()
-    out = torch.empty_like(src)
     scale = 1.0 / (1.0 - p)
+    if x.is_cuda and x.ndim == 2 and not x.is_contiguous() and x.stride(1) == 1:
+        rows, width = x.shape
+        dst = torch.empty((rows, width), device=x.device, dtype=x.dtype) if out is None else out
+        grid = (rows, triton.cdiv(width, _ELEM_BLOCK))
+        _stateless_dropout_2d_strided_kernel[grid](
+            dst,
+            x,
+            dst.stride(0),
+            x.stride(0),
+            width,
+            int(base_row),
+            drop_threshold_u32(p),
+            scale,
+            int(seed) & 0x7FFFFFFF,
+            BLOCK=_ELEM_BLOCK,
+            num_warps=8,
+        )
+        return dst
+    src = x.contiguous()
+    dst = torch.empty_like(src) if out is None else out
     if src.is_cuda:
         n = src.numel()
         base_elem = int(base_row) * (src.shape[1] if src.ndim == 2 else 1)
         _stateless_dropout_kernel[(triton.cdiv(n, _DROP_BLOCK),)](
-            out,
+            dst,
             src,
             n,
             base_elem,
@@ -1651,10 +1705,10 @@ def stateless_dropout(x: torch.Tensor, p: float, seed: int, *, base_row: int = 0
             BLOCK=_DROP_BLOCK,
             num_warps=8,
         )
-        return out
+        return dst
     keep = _cpu_stateless_dropout_mask(tuple(src.shape), p, seed, base_row=base_row).to(src.device)
-    out.copy_(torch.where(keep, src.float() * scale, 0.0).to(src.dtype))
-    return out
+    dst.copy_(torch.where(keep, src.float() * scale, 0.0).to(src.dtype))
+    return dst
 
 
 def stateless_dropout_(x: torch.Tensor, p: float, seed: int, *, base_row: int = 0) -> torch.Tensor:
@@ -2275,4 +2329,6 @@ def warm_muse_glimmer_kernels(
     replay_dropped_swiglu_(gu[:1], dy, 0.05, 1, 1)
     expand_swiglu_derivative_(gu[:1], gu[:1].clone(), 1)
     stateless_dropout_(x, 0.05, 1)
+    x_strided = torch.zeros((1, hidden_size + 2 * lora_rank), device=device, dtype=dtype)[:, :hidden_size]
+    stateless_dropout(x_strided, 0.05, 1)
     stateless_dropout_add_(x, y, 0.05, 1)

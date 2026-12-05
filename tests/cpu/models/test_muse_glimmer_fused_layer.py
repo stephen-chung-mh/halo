@@ -707,5 +707,69 @@ def test_fused_lora_epilogue_helpers_cpu_exactness():
     torch.testing.assert_close(dst, dst_ref, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("lora_dropout", [0.0, 0.25])
+@pytest.mark.parametrize("tier", [TIER_FULL_SAVE, TIER_ATTN_KEPT_DOWN_EXEMPT, TIER_DOWN_EXEMPT_CKPT, TIER_FULL_CKPT])
+def test_gate_up_forward_w_aug_matches_reference_across_all_tiers(monkeypatch, lora_dropout, tier):
+    monkeypatch.setattr(muse_glimmer, "_force_w_aug_override", True)
+    seeds = (19, 19, 19, 37, 53, 53, 71)
+    ref_model = _build_peft_tiny_model(lora_dropout=lora_dropout)
+    fus_model = copy.deepcopy(ref_model)
+    ref_layer = ref_model.base_model.model.model.language_model.layers[0]
+    fus_layer = fus_model.base_model.model.model.language_model.layers[0]
+    opt_ref = torch.optim.AdamW([p for p in ref_layer.parameters() if p.requires_grad], lr=1e-2)
+    opt_fus = torch.optim.AdamW([p for p in fus_layer.parameters() if p.requires_grad], lr=1e-2)
+    pos_ids = torch.arange(15).unsqueeze(0)
+    hidden = ref_model.config.text_config.hidden_size
+
+    for step in range(2):
+        torch.manual_seed(210 + step)
+        xr = torch.randn(1, 15, hidden, requires_grad=True)
+        xf = xr.detach().clone().requires_grad_(True)
+        pos_emb = ref_model.base_model.model.model.language_model.rotary_emb(xr, pos_ids)
+        opt_ref.zero_grad()
+        opt_fus.zero_grad()
+        out_r = _eager_layer_with_stateless_dropout(
+            ref_layer, xr, pos_emb, _reference_attn_callable, lora_dropout, seeds
+        )
+        out_f = run_fused_decoder_layer(
+            fus_layer, xf, pos_emb, _reference_attn_callable, tier, mlp_tile=7, dropout_seeds=seeds
+        )
+        assert out_f is not None
+        torch.testing.assert_close(out_f, out_r, atol=5e-5, rtol=5e-5)
+        go = torch.randn_like(out_r)
+        out_r.backward(go)
+        out_f.backward(go)
+        torch.testing.assert_close(xf.grad, xr.grad, atol=5e-5, rtol=5e-5)
+        for (nr, pr), (nf, pf) in zip(ref_layer.named_parameters(), fus_layer.named_parameters(), strict=True):
+            assert nr == nf
+            if pr.requires_grad:
+                torch.testing.assert_close(pf.grad, pr.grad, atol=5e-4, rtol=3e-4, msg=lambda m: f"{nf}: {m}")
+        opt_ref.step()
+        opt_fus.step()
+
+    binding = muse_glimmer._bind_layer(fus_layer, torch.float32)
+    assert binding is not None and binding.lora_cache.w_gu_aug is not None
+    sd = fus_layer.state_dict()
+    ptrs = [v.untyped_storage().data_ptr() for v in sd.values() if torch.is_tensor(v)]
+    assert len(ptrs) == len(set(ptrs))
+    assert all(v.is_contiguous() for v in sd.values() if torch.is_tensor(v))
+
+    # Exercise ForwardTransientArena with gu_aug_cols > 0 (both disjoint and shared y_down layouts).
+    for sw_rows in (7, 15):
+        arena = muse_glimmer._ForwardTransientArena(
+            tokens=15,
+            hidden=hidden,
+            q_cols=binding.n_q_heads * binding.head_dim,
+            qkvg_cols=2 * binding.n_q_heads * binding.head_dim + 2 * binding.n_kv_heads * binding.head_dim,
+            inter=binding.inter_dim,
+            sw_rows=sw_rows,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            gu_aug_cols=binding.lora_cache.gu_aug_cols,
+        )
+        assert arena.h2.shape == (15, hidden) and arena.h2_aug.shape == (15, hidden + binding.lora_cache.gu_aug_cols)
+        assert arena.y_down.shape == (15, hidden)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

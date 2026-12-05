@@ -657,6 +657,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 self.accelerator.backward(micro_loss)
                 detached = micro_loss.detach()
                 total_loss = detached if total_loss is None else total_loss + detached
+                del micro_loss
         finally:
             self._auto_microbatch_active = False
 
