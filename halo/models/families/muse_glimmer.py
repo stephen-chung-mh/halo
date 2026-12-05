@@ -1154,6 +1154,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 del swiglu_re
                 _, rstd_post_ff = centered_rmsnorm_fwd(y_down, binding.w_post_ff, binding.eps_post_ff)
 
+        # Local tensor names now cover every remaining reader. Retained traversals keep the context's saves.
+        del saved
+        ctx.maybe_clear_saved_tensors()
+
         # --- 1 & 2. Post-FF RMSNorm + down_proj + SwiGLU + gate/up backward ---
         d_y_down = centered_rmsnorm_bwd_dx(dx_out, y_down, binding.w_post_ff, rstd_post_ff)
         del y_down, rstd_post_ff

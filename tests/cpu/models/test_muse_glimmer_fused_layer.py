@@ -8,10 +8,12 @@ import pytest
 import torch
 from datasets import Dataset
 from peft import LoraConfig, get_peft_model
+from torch.multiprocessing.reductions import StorageWeakRef
 from trl import SFTConfig
 
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.muse_glimmer import stateless_dropout
+from halo.models.families import muse_glimmer
 from halo.models.families.muse_glimmer import (
     TIER_ATTN_KEPT_DOWN_EXEMPT,
     TIER_DOWN_EXEMPT_CKPT,
@@ -108,6 +110,29 @@ def test_fused_layer_matches_stock_forward_and_all_lora_gradients(tier, layer_id
             # Verify zero-copy packed views retain bit-identical base weights for state_dict/save.
             assert torch.equal(p_f.data, p_r.data), f"base weight mismatch on {name_f}"
     assert checked == 14
+
+
+def test_final_backward_releases_resident_gate_up_before_attention(monkeypatch):
+    lm = _build_peft_tiny_model().get_base_model().model.language_model
+    x = torch.randn(1, 19, lm.config.hidden_size, requires_grad=True)
+    out = run_fused_decoder_layer(lm.layers[3], x, None, _reference_attn_callable, TIER_FULL_SAVE, mlp_tile=8)
+    gate_up, = (
+        StorageWeakRef(t.untyped_storage()) for t in out.grad_fn.saved_tensors
+        if t is not None and t.shape == (19, 2 * lm.config.intermediate_size)
+    )
+    released = []
+    sandwich = muse_glimmer.fused_sandwich_bwd
+
+    def observe(*args, **kwargs):
+        released.append(gate_up.expired())
+        return sandwich(*args, **kwargs)
+
+    monkeypatch.setattr(muse_glimmer, "fused_sandwich_bwd", observe)
+    dy = torch.randn_like(out)
+    first, = torch.autograd.grad(out, x, dy, retain_graph=True)
+    final, = torch.autograd.grad(out, x, dy)
+    assert torch.equal(first, final)
+    assert released == [False, True]
 
 
 def test_resolve_layer_tiers_prioritizes_nope_and_respects_budget():
