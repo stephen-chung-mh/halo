@@ -1773,8 +1773,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             del attn_out, attn_out_2d
 
         y_o = torch.mm(gated_attn, binding.w_o.t())
-        stateless_dropout_(gated_attn, binding.drop_o, seed_o)
-        h_o = torch.mm(gated_attn, lc.a_o.t())
+        h_o = fused_drop_mm_fwd(gated_attn, lc.a_o, binding.drop_o, seed_o, inplace_x=True)
         fused_lora_b_add_(y_o, h_o, lc.b_o, binding.lora_o.scaling)
         del gated_attn
 

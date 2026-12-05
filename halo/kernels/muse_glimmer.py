@@ -16,10 +16,12 @@ _ELEM_BLOCK = 2048
 _DROP_BLOCK = 4096
 _QK_BLOCK_H = 4
 _blackwell_device_cache: dict[int, bool] = {}
+_device_sm_count_cache: dict[int, int] = {}
+_tma_allocator_initialized = False
 
 
 def _is_blackwell(device: torch.device) -> bool:
-    """Return True on Blackwell+ (sm_100+) GPUs where tcgen05 cuBLAS outruns Triton tl.dot LoRA epilogues."""
+    """Return True on Blackwell+ (sm_100+) GPUs where tcgen05 cuBLAS outruns non-TMA Triton tl.dot epilogues."""
     if device.type != "cuda":
         return False
     idx = 0 if device.index is None else int(device.index)
@@ -29,6 +31,31 @@ def _is_blackwell(device: torch.device) -> bool:
     is_bw = torch.cuda.get_device_capability(device)[0] >= 10
     _blackwell_device_cache[idx] = is_bw
     return is_bw
+
+
+def _device_num_sms(device: torch.device) -> int:
+    idx = 0 if device.index is None else int(device.index)
+    cached = _device_sm_count_cache.get(idx)
+    if cached is not None:
+        return cached
+    sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    _device_sm_count_cache[idx] = sms
+    return sms
+
+
+def _tma_scratch_alloc(size: int, _align: int, _stream):
+    return torch.empty(size, dtype=torch.int8, device="cuda")
+
+
+def _tma_available() -> bool:
+    return hasattr(tl, "make_tensor_descriptor") and hasattr(triton, "set_allocator")
+
+
+def _ensure_tma_allocator() -> None:
+    global _tma_allocator_initialized
+    if not _tma_allocator_initialized:
+        triton.set_allocator(_tma_scratch_alloc)
+        _tma_allocator_initialized = True
 
 
 def _single_pass_block(hidden: int) -> int:
@@ -2028,6 +2055,133 @@ def _drop_mm_fwd_splitk_kernel(
     tl.atomic_add(out_f32_ptr + rm[:, None] * stride_om + rn[None, :], acc, mask=mask_m[:, None] & mask_n[None, :])
 
 
+@triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u32", "drop_scale", "drop_seed"])
+def _tma_drop_mm_fwd_kernel(
+    x_ptr,
+    a_ptr,
+    out_ptr,
+    m_dim,
+    n_dim: tl.constexpr,
+    k_dim: tl.constexpr,
+    stride_xm,
+    stride_an,
+    stride_om,
+    stride_osplit,
+    base_row,
+    thresh_u32,
+    drop_scale,
+    drop_seed,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    K_STAGES: tl.constexpr,
+    WARP_SPEC: tl.constexpr,
+):
+    """Non-destructive Blackwell TMA ``stateless_dropout(x, p, seed) @ a.T`` with deterministic Split-K."""
+    desc_x = tl.make_tensor_descriptor(
+        x_ptr, shape=[m_dim, k_dim], strides=[stride_xm, 1], block_shape=[BLOCK_M, BLOCK_K]
+    )
+    desc_a = tl.make_tensor_descriptor(
+        a_ptr, shape=[n_dim, k_dim], strides=[stride_an, 1], block_shape=[BLOCK_N, BLOCK_K]
+    )
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    pid_sk = tl.program_id(2)
+    off_m = pid_m * BLOCK_M
+    off_n = pid_n * BLOCK_N
+    k_per_split = tl.cdiv(tl.cdiv(k_dim, SPLIT_K), BLOCK_K) * BLOCK_K
+    k_start = pid_sk * k_per_split
+    k_end = tl.minimum(k_start + k_per_split, k_dim)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    dt = x_ptr.dtype.element_ty
+    rm_u32 = (base_row + off_m).to(tl.uint32) + tl.arange(0, BLOCK_M).to(tl.uint32)
+    row_base = rm_u32[:, None] * tl.full((), k_dim, dtype=tl.uint32)
+    for k0 in tl.range(k_start, k_end, BLOCK_K, num_stages=K_STAGES, warp_specialize=WARP_SPEC):
+        x = desc_x.load([off_m, k0])
+        a = desc_a.load([off_n, k0])
+        rk_u32 = k0.to(tl.uint32) + tl.arange(0, BLOCK_K).to(tl.uint32)
+        keep = fmix32((row_base + rk_u32[None, :]) ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+        xd = tl.where(keep, x.to(tl.float32) * drop_scale, 0.0).to(dt)
+        acc = tl.dot(xd, tl.trans(a), acc)
+    rm64 = off_m.to(tl.int64) + tl.arange(0, BLOCK_M)
+    rn64 = off_n.to(tl.int64) + tl.arange(0, BLOCK_N)
+    mask = (rm64[:, None] < m_dim) & (rn64[None, :] < n_dim)
+    o_ptrs = out_ptr + pid_sk.to(tl.int64) * stride_osplit + rm64[:, None] * stride_om + rn64[None, :]
+    tl.store(o_ptrs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _launch_tma_drop_mm_fwd(
+    x: torch.Tensor,
+    a_mat: torch.Tensor,
+    drop_p: float,
+    seed: int,
+    base_row: int,
+    *,
+    block_m: int,
+    split_k: int,
+    warp_spec: bool,
+) -> torch.Tensor:
+    _ensure_tma_allocator()
+    rows, k_dim = x.shape
+    r_dim = a_mat.shape[0]
+    grid = (triton.cdiv(rows, block_m), triton.cdiv(r_dim, 64), split_k)
+    thresh = drop_threshold_u32(drop_p)
+    scale = float(1.0 / (1.0 - drop_p))
+    seed_i = int(seed) & 0x7FFFFFFF
+    if split_k == 1:
+        out = torch.empty((rows, r_dim), device=x.device, dtype=x.dtype)
+        _tma_drop_mm_fwd_kernel[grid](
+            x,
+            a_mat,
+            out,
+            rows,
+            r_dim,
+            k_dim,
+            x.stride(0),
+            a_mat.stride(0),
+            out.stride(0),
+            0,
+            int(base_row),
+            thresh,
+            scale,
+            seed_i,
+            BLOCK_M=block_m,
+            BLOCK_N=64,
+            BLOCK_K=128,
+            SPLIT_K=1,
+            K_STAGES=3,
+            WARP_SPEC=warp_spec,
+            num_warps=8,
+        )
+        return out
+    part = torch.empty((split_k, rows, r_dim), device=x.device, dtype=torch.float32)
+    _tma_drop_mm_fwd_kernel[grid](
+        x,
+        a_mat,
+        part,
+        rows,
+        r_dim,
+        k_dim,
+        x.stride(0),
+        a_mat.stride(0),
+        part.stride(1),
+        part.stride(0),
+        int(base_row),
+        thresh,
+        scale,
+        seed_i,
+        BLOCK_M=block_m,
+        BLOCK_N=64,
+        BLOCK_K=128,
+        SPLIT_K=split_k,
+        K_STAGES=3,
+        WARP_SPEC=warp_spec,
+        num_warps=8,
+    )
+    return part.sum(dim=0).to(x.dtype)
+
+
 def fused_drop_mm_fwd(
     x: torch.Tensor,
     a_mat: torch.Tensor,
@@ -2041,6 +2195,33 @@ def fused_drop_mm_fwd(
     """Compute ``stateless_dropout(x, drop_p, seed) @ a_mat.T``, avoiding in-place writeback on wide ``K``."""
     rows, k_dim = x.shape
     r_dim = a_mat.shape[0]
+    if (
+        x.is_cuda
+        and _is_blackwell(x.device)
+        and _tma_available()
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.dtype == a_mat.dtype
+        and 0.0 < drop_p < 1.0
+        and x.stride(1) == 1
+        and a_mat.stride(1) == 1
+        and r_dim == 64
+        and k_dim >= 4096
+        and k_dim % 128 == 0
+        and x.data_ptr() % 16 == 0
+        and a_mat.data_ptr() % 16 == 0
+        and x.stride(0) % 8 == 0
+        and a_mat.stride(0) % 8 == 0
+    ):
+        if k_dim >= 8192 and (_force_triton or rows >= 2048):
+            if rows >= 16384:
+                return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=False)
+            if rows >= 8192:
+                return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=64, split_k=1, warp_spec=True)
+            if rows >= 4096:
+                return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=64, split_k=2, warp_spec=True)
+            return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=64, split_k=4, warp_spec=True)
+        if k_dim >= 4096 and rows >= 16384:
+            return _launch_tma_drop_mm_fwd(x, a_mat, drop_p, seed, base_row, block_m=128, split_k=1, warp_spec=True)
     if (
         x.is_cuda
         and not _is_blackwell(x.device)
@@ -2132,6 +2313,58 @@ def _fused_add_dropout_mm_kernel(
     tl.store(dst_ptrs, out.to(dst_ptr.dtype.element_ty), mask=mask_mn)
 
 
+@triton.jit(do_not_specialize=["m_dim", "base_row", "thresh_u32", "drop_scale", "drop_seed"])
+def _tma_add_dropout_mm_kernel(
+    dst_ptr,
+    dh_ptr,
+    a_ptr,
+    m_dim,
+    n_dim: tl.constexpr,
+    k_dim: tl.constexpr,
+    stride_dm,
+    stride_dhm,
+    stride_ak,
+    base_row,
+    thresh_u32,
+    drop_scale,
+    drop_seed,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    PERSIST_SMS: tl.constexpr,
+    LOOP_STAGES: tl.constexpr,
+):
+    """Persistent warp-specialized Blackwell TMA ``dst += stateless_dropout(dh @ a, p, seed)`` for single-dot ``K``."""
+    desc_dh = tl.make_tensor_descriptor(
+        dh_ptr, shape=[m_dim, k_dim], strides=[stride_dhm, 1], block_shape=[BLOCK_M, BLOCK_K]
+    )
+    desc_a = tl.make_tensor_descriptor(
+        a_ptr, shape=[k_dim, n_dim], strides=[stride_ak, 1], block_shape=[BLOCK_K, BLOCK_N]
+    )
+    desc_dst = tl.make_tensor_descriptor(
+        dst_ptr, shape=[m_dim, n_dim], strides=[stride_dm, 1], block_shape=[BLOCK_M, BLOCK_N]
+    )
+    start_pid = tl.program_id(0)
+    num_m = tl.cdiv(m_dim, BLOCK_M)
+    num_n = tl.cdiv(n_dim, BLOCK_N)
+    total = num_m * num_n
+    for tid in tl.range(start_pid, total, PERSIST_SMS, num_stages=LOOP_STAGES, warp_specialize=True):
+        pid_m = tid // num_n
+        pid_n = tid % num_n
+        off_m = pid_m * BLOCK_M
+        off_n = pid_n * BLOCK_N
+        dh = desc_dh.load([off_m, 0])
+        a = desc_a.load([0, off_n])
+        acc = tl.dot(dh, a)
+        cur = desc_dst.load([off_m, off_n]).to(tl.float32)
+        rm = (base_row + off_m).to(tl.uint32) + tl.arange(0, BLOCK_M).to(tl.uint32)
+        rn = off_n.to(tl.uint32) + tl.arange(0, BLOCK_N).to(tl.uint32)
+        lin = rm[:, None] * tl.full((), n_dim, dtype=tl.uint32) + rn[None, :]
+        keep = fmix32(lin ^ drop_seed.to(tl.uint32)) >= thresh_u32.to(tl.uint32)
+        out = cur + tl.where(keep, acc * drop_scale, 0.0)
+        desc_dst.store([off_m, off_n], out.to(dst_ptr.dtype.element_ty))
+
+
 def fused_add_dropout_mm_(
     dst: torch.Tensor,
     dh: torch.Tensor,
@@ -2148,6 +2381,58 @@ def fused_add_dropout_mm_(
         return dst
     rows, n_dim = dst.shape
     k_dim = dh.shape[1]
+    if (
+        dst.is_cuda
+        and _is_blackwell(dst.device)
+        and _tma_available()
+        and dst.dtype in (torch.bfloat16, torch.float16)
+        and dst.dtype == dh.dtype == a_mat.dtype
+        and dst.stride(1) == 1
+        and dh.stride(1) == 1
+        and a_mat.stride(1) == 1
+        and k_dim in (64, 128)
+        and n_dim >= 256
+        and n_dim % 8 == 0
+        and rows >= 128
+        and dst.data_ptr() % 16 == 0
+        and dh.data_ptr() % 16 == 0
+        and a_mat.data_ptr() % 16 == 0
+        and dst.stride(0) % 8 == 0
+        and dh.stride(0) % 8 == 0
+        and a_mat.stride(0) % 8 == 0
+    ):
+        _ensure_tma_allocator()
+        if k_dim == 128:
+            bm, bn = 128, 128
+        elif n_dim >= 8192 or rows < 4096:
+            bm, bn = 64, 256
+        else:
+            bm, bn = 128, 128
+        num_sms = _device_num_sms(dst.device)
+        n_tiles = triton.cdiv(rows, bm) * triton.cdiv(n_dim, bn)
+        _tma_add_dropout_mm_kernel[(min(n_tiles, num_sms),)](
+            dst,
+            dh,
+            a_mat,
+            rows,
+            n_dim,
+            k_dim,
+            dst.stride(0),
+            dh.stride(0),
+            a_mat.stride(0),
+            int(base_row),
+            drop_threshold_u32(drop_p),
+            float(1.0 / (1.0 - drop_p)),
+            int(seed) & 0x7FFFFFFF,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=k_dim,
+            PERSIST_SMS=num_sms,
+            LOOP_STAGES=3,
+            num_warps=8,
+            num_stages=1,
+        )
+        return dst
     if (
         dst.is_cuda
         and not _is_blackwell(dst.device)
@@ -2321,6 +2606,30 @@ def warm_muse_glimmer_kernels(
                 1,
             )
             fused_add_dropout_mm_(sw_16, h_r16, a_i16, 0.05, 1)
+        elif _tma_available() and lora_rank == 64:
+            sw_128 = torch.zeros((128, inter), device=device, dtype=dtype)
+            a_i64 = torch.zeros((64, inter), device=device, dtype=dtype)
+            h_r128 = torch.zeros((128, 64), device=device, dtype=dtype)
+            fused_add_dropout_mm_(sw_128, h_r128, a_i64, 0.05, 1)
+            q_128 = torch.zeros((128, q_cols), device=device, dtype=dtype)
+            a_q64 = torch.zeros((64, q_cols), device=device, dtype=dtype)
+            fused_add_dropout_mm_(q_128, h_r128, a_q64, 0.05, 1)
+            if q_cols >= 256 and q_cols % 8 == 0:
+                _tma_add_dropout_mm_kernel[(1,)](
+                    q_128, h_r128, a_q64, 128, q_cols, 64, q_128.stride(0), h_r128.stride(0), a_q64.stride(0),
+                    0, drop_threshold_u32(0.05), 1.0 / 0.95, 1,
+                    BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, PERSIST_SMS=_device_num_sms(device), LOOP_STAGES=3,
+                    num_warps=8, num_stages=1,
+                )
+            y_h128 = torch.zeros((128, hidden_size), device=device, dtype=dtype)
+            h_gu128 = torch.zeros((128, 128), device=device, dtype=dtype)
+            a_gu128 = torch.zeros((128, hidden_size), device=device, dtype=dtype)
+            fused_add_dropout_mm_(y_h128, h_gu128, a_gu128, 0.05, 1)
+            if inter >= 8192 and inter % 128 == 0:
+                for sk, ws in ((1, True), (2, True), (4, True), (4, False)):
+                    _launch_tma_drop_mm_fwd(sw_128, a_i64, 0.05, 1, 0, block_m=64, split_k=sk, warp_spec=ws)
+            if q_cols >= 4096 and q_cols % 128 == 0:
+                _launch_tma_drop_mm_fwd(q_128, a_q64, 0.05, 1, 0, block_m=128, split_k=1, warp_spec=True)
     else:
         _glu_forward(gu[:1, :inter], gu[:1, inter:], GluCombine.silu())
     fused_swiglu_packed_bwd_with_out(gu[:1], dy, write_swiglu_inplace=True)
