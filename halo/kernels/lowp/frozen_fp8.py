@@ -1,0 +1,548 @@
+"""Cross-family frozen-base E4M3 FP8 matmul for LoRA fine-tuning (DeepGEMM SM100 + Hopper ``_scaled_mm``).
+
+Quantizes immutable frozen base weights once per dual-side version key while keeping all trainable LoRA adapters,
+gradients, optimizer masters, norms, attention, and output heads in reference precision."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import triton
+import triton.language as tl
+from torch import nn
+
+from halo.env import env_str
+from halo.kernels.lowp.quantization import E4M3_MAX
+
+__all__ = [
+    "FrozenFP8Weight",
+    "apply_frozen_fp8_to_peft_model",
+    "cast_1x128_packed_ue8m0",
+    "cast_rowwise_fp8",
+    "frozen_fp8_backend",
+    "frozen_fp8_mm_nn",
+    "frozen_fp8_mm_nt",
+    "frozen_fp8_mode",
+    "frozen_weight_version_key",
+    "pack_frozen_weight_fp8",
+]
+
+_VALID_MODES = frozenset({"off", "bwd", "all"})
+_sm_cap_cache: dict[int, tuple[int, int]] = {}
+_deepgemm_dense_cache: list = []
+
+
+def frozen_fp8_mode() -> str:
+    """Return validated frozen-base FP8 mode (``'off'``, ``'bwd'``, or ``'all'``)."""
+    raw = env_str("HALO_MUSE_GLIMMER_FROZEN_FP8", "off").strip().lower()
+    if raw in ("0", "false", "no", "none", ""):
+        return "off"
+    if raw not in _VALID_MODES:
+        raise ValueError(f"HALO_MUSE_GLIMMER_FROZEN_FP8 must be one of {sorted(_VALID_MODES)}, got {raw!r}")
+    return raw
+
+
+def _device_sm(device: torch.device) -> tuple[int, int]:
+    if device.type != "cuda":
+        return (0, 0)
+    idx = device.index or 0
+    cap = _sm_cap_cache.get(idx)
+    if cap is None:
+        cap = torch.cuda.get_device_capability(device)
+        _sm_cap_cache[idx] = cap
+    return cap
+
+
+def _deep_gemm_dense():
+    """Return ``deep_gemm`` module if dense ``fp8_gemm_nt`` and ``fp8_gemm_nn`` are installed, else ``None``."""
+    if not _deepgemm_dense_cache:
+        try:
+            import deep_gemm  # noqa: PLC0415
+
+            ok = (
+                hasattr(deep_gemm, "fp8_gemm_nt")
+                and hasattr(deep_gemm, "fp8_gemm_nn")
+                and hasattr(deep_gemm, "transform_sf_into_required_layout")
+            )
+            _deepgemm_dense_cache.append(deep_gemm if ok else None)
+        except ModuleNotFoundError:
+            _deepgemm_dense_cache.append(None)
+    return _deepgemm_dense_cache[0]
+
+
+def frozen_fp8_backend(device: torch.device) -> str | None:
+    """Select active FP8 backend for ``device``: ``'deepgemm'``, ``'scaled_mm'``, or ``None``."""
+    major, _ = _device_sm(device)
+    if major >= 10 and _deep_gemm_dense() is not None:
+        return "deepgemm"
+    if major >= 9 and hasattr(torch, "_scaled_mm"):
+        return "scaled_mm"
+    return None
+
+
+@triton.jit
+def _ue8m0_exp_and_inv(amax, FLOOR: tl.constexpr, FMAX: tl.constexpr):
+    bits = tl.math.div_rn(tl.maximum(amax, FLOOR), FMAX).to(tl.int32, bitcast=True)
+    exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+    exp = tl.minimum(tl.maximum(exp, 1), 254)
+    inv = ((254 - exp) << 23).to(tl.float32, bitcast=True)
+    return exp, inv
+
+
+@triton.jit
+def _cast_1x128_packed_ue8m0_kernel(
+    x_ptr,
+    q_ptr,
+    sf_i32_ptr,
+    rows,
+    k,
+    x_stride,
+    sf_stride_m,
+    sf_stride_g,
+    ROWS: tl.constexpr,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    """Quantize 4 adjacent 128-col blocks to FP8 and emit TMA-aligned packed int32 UE8M0 scales in one pass."""
+    r = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    rmask = r < rows
+    r64 = r.to(tl.int64)
+    g = tl.program_id(1)
+    base_c = g * 512
+    offs = tl.arange(0, 128)
+    packed = tl.zeros((ROWS,), dtype=tl.int32)
+    for j in tl.static_range(4):
+        c = base_c + j * 128 + offs
+        mask = rmask[:, None] & (c < k)[None, :]
+        x = tl.load(x_ptr + r64[:, None] * x_stride + c[None, :], mask=mask, other=0.0).to(tl.float32)
+        exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(x), axis=1), FLOOR, FMAX)
+        q = (x * inv[:, None]).to(tl.float8e4nv)
+        tl.store(q_ptr + r64[:, None] * k + c[None, :], q, mask=mask)
+        valid_blk = base_c + j * 128 < k
+        packed = packed | tl.where(valid_blk, (exp & 0xFF) << (8 * j), 0)
+    tl.store(sf_i32_ptr + r64 * sf_stride_m + g.to(tl.int64) * sf_stride_g, packed, mask=rmask)
+
+
+@triton.jit
+def _cast_128x128_weight_kernel(
+    w_ptr, q_ptr, sf_ptr, n, k, s_n, s_k, TILE: tl.constexpr, FLOOR: tl.constexpr, FMAX: tl.constexpr
+):
+    rn = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    rk = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    mask = (rn < n)[:, None] & (rk < k)[None, :]
+    w = tl.load(w_ptr + rn[:, None].to(tl.int64) * s_n + rk[None, :].to(tl.int64) * s_k, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    exp, inv = _ue8m0_exp_and_inv(tl.max(tl.max(tl.abs(w), axis=1), axis=0), FLOOR, FMAX)
+    q = (w * inv).to(tl.float8e4nv)
+    tl.store(q_ptr + rn[:, None].to(tl.int64) * k + rk[None, :], q, mask=mask)
+    scale = (exp << 23).to(tl.float32, bitcast=True)
+    tl.store(sf_ptr + tl.program_id(0).to(tl.int64) * tl.num_programs(1) + tl.program_id(1), scale)
+
+
+@triton.jit
+def _cast_rowwise_fp8_kernel(x_ptr, q_ptr, s_ptr, k, x_stride, BLOCK: tl.constexpr, FMAX: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    amax = 0.0
+    for c0 in range(0, k, BLOCK):
+        cols = c0 + offs
+        m = cols < k
+        v = tl.load(x_ptr + row * x_stride + cols, mask=m, other=0.0).to(tl.float32)
+        amax = tl.maximum(amax, tl.max(tl.abs(v), axis=0))
+    scale = tl.where(amax > 0.0, amax / FMAX, 1.0)
+    inv = tl.where(amax > 0.0, FMAX / amax, 1.0)
+    for c0 in range(0, k, BLOCK):
+        cols = c0 + offs
+        m = cols < k
+        v = tl.load(x_ptr + row * x_stride + cols, mask=m, other=0.0).to(tl.float32)
+        tl.store(q_ptr + row * k + cols, (v * inv).to(tl.float8e4nv), mask=m)
+    tl.store(s_ptr + row, scale)
+
+
+@triton.jit
+def _col_amax_partial_kernel(w_ptr, part_ptr, n, k, s_n, s_k, BN: tl.constexpr, BK: tl.constexpr):
+    rn = tl.program_id(0) * BN + tl.arange(0, BN)
+    rk = tl.program_id(1) * BK + tl.arange(0, BK)
+    m = (rn < n)[:, None] & (rk < k)[None, :]
+    w = tl.load(w_ptr + rn[:, None].to(tl.int64) * s_n + rk[None, :].to(tl.int64) * s_k, mask=m, other=0.0).to(
+        tl.float32
+    )
+    tl.store(part_ptr + tl.program_id(0).to(tl.int64) * k + rk, tl.max(tl.abs(w), axis=0), mask=rk < k)
+
+
+@triton.jit
+def _cast_colwise_transposed_kernel(
+    w_ptr, s_ptr, q_t_ptr, n, k, s_n, s_k, BN: tl.constexpr, BK: tl.constexpr, FMAX: tl.constexpr
+):
+    """Read BF16 ``[N, K]`` in coalesced tiles and write column-scaled ``[K, N]`` FP8 without a BF16 transpose copy."""
+    rn = tl.program_id(0) * BN + tl.arange(0, BN)
+    rk = tl.program_id(1) * BK + tl.arange(0, BK)
+    m = (rn < n)[:, None] & (rk < k)[None, :]
+    w = tl.load(w_ptr + rn[:, None].to(tl.int64) * s_n + rk[None, :].to(tl.int64) * s_k, mask=m, other=0.0).to(
+        tl.float32
+    )
+    scale = tl.load(s_ptr + rk, mask=rk < k, other=1.0)
+    inv = tl.where(scale > 0.0, 1.0 / scale, 1.0)
+    q = (w * inv[None, :]).to(tl.float8e4nv)
+    q_t = tl.trans(q)
+    tl.store(
+        q_t_ptr + rk[:, None].to(tl.int64) * n + rn[None, :],
+        q_t,
+        mask=(rk < k)[:, None] & (rn < n)[None, :],
+    )
+
+
+def cast_1x128_packed_ue8m0(x: torch.Tensor, *, floor: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``x [M, K]`` (``K % 128 == 0``) to E4M3 and MN-major packed int32 UE8M0 scales."""
+    m, k = x.shape
+    nb = k // 128
+    ng = triton.cdiv(nb, 4)
+    m_aligned = (m + 3) // 4 * 4
+    q = torch.empty((m, k), device=x.device, dtype=torch.float8_e4m3fn)
+    sf = torch.empty((ng, m_aligned), device=x.device, dtype=torch.int32).t()[:m, :]
+    grid = (triton.cdiv(m, 16), ng)
+    _cast_1x128_packed_ue8m0_kernel[grid](
+        x,
+        q,
+        sf,
+        m,
+        k,
+        x.stride(0),
+        sf.stride(0),
+        sf.stride(1),
+        ROWS=16,
+        FLOOR=floor,
+        FMAX=E4M3_MAX,
+        num_warps=4,
+    )
+    return q, sf
+
+
+def cast_rowwise_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``x [M, K]`` to rowwise E4M3 and ``[M, 1]`` fp32 scales."""
+    m, k = x.shape
+    q = torch.empty((m, k), device=x.device, dtype=torch.float8_e4m3fn)
+    s = torch.empty((m, 1), device=x.device, dtype=torch.float32)
+    _cast_rowwise_fp8_kernel[(m,)](x, q, s, k, x.stride(0), BLOCK=2048, FMAX=E4M3_MAX, num_warps=8)
+    return q, s
+
+
+def _cast_colwise_transposed_fp8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize BF16 ``w [N, K]`` column-wise into ``q_kn [K, N]`` E4M3 and ``[1, K]`` fp32 scales."""
+    n, k = w.shape
+    grid_n = triton.cdiv(n, 64)
+    grid_k = triton.cdiv(k, 64)
+    part = torch.empty((grid_n, k), device=w.device, dtype=torch.float32)
+    _col_amax_partial_kernel[(grid_n, grid_k)](w, part, n, k, w.stride(0), w.stride(1), BN=64, BK=64, num_warps=4)
+    amax = part.amax(dim=0)
+    scales = torch.where(amax > 0.0, amax / E4M3_MAX, 1.0)
+    del part, amax
+    q_kn = torch.empty((k, n), device=w.device, dtype=torch.float8_e4m3fn)
+    _cast_colwise_transposed_kernel[(grid_n, grid_k)](
+        w, scales, q_kn, n, k, w.stride(0), w.stride(1), BN=64, BK=64, FMAX=E4M3_MAX, num_warps=4
+    )
+    return q_kn, scales.unsqueeze(0)
+
+
+@dataclass(frozen=True)
+class FrozenFP8Weight:
+    """Cached FP8 representation of one immutable ``[N, K]`` frozen base weight."""
+
+    backend: str
+    data_nt: torch.Tensor | None
+    sf_nt: torch.Tensor | None
+    data_nn: torch.Tensor | None
+    sf_nn: torch.Tensor | None
+    n: int
+    k: int
+    version_key: tuple
+
+
+def frozen_weight_version_key(weight: torch.Tensor, sources: tuple[torch.Tensor, ...] = ()) -> tuple:
+    """Dual-side cache key watching both the packed/target tensor and every underlying source parameter."""
+    return (
+        weight.device,
+        weight.dtype,
+        weight.untyped_storage().data_ptr(),
+        weight.storage_offset(),
+        weight._version,
+        tuple(weight.shape),
+        tuple(weight.stride()),
+        tuple((s.untyped_storage().data_ptr(), s.storage_offset(), s._version) for s in sources),
+    )
+
+
+def _is_eligible_weight(w: torch.Tensor, backend: str | None) -> bool:
+    if (
+        backend is None
+        or type(w.data) is not torch.Tensor
+        or not w.is_cuda
+        or w.dtype != torch.bfloat16
+        or w.ndim != 2
+        or w.requires_grad
+    ):
+        return False
+    n, k = w.shape
+    align = 128 if backend == "deepgemm" else 16
+    return n >= align and k >= align and (n % align == 0) and (k % align == 0)
+
+
+def pack_frozen_weight_fp8(
+    weight: torch.Tensor,
+    *,
+    sources: tuple[torch.Tensor, ...] = (),
+    need_fwd: bool = True,
+    need_bwd: bool = True,
+) -> FrozenFP8Weight | None:
+    """Quantize an immutable ``[N, K]`` BF16 weight once for cached FP8 forward and/or input-adjoint GEMMs."""
+    backend = frozen_fp8_backend(weight.device)
+    if not _is_eligible_weight(weight, backend):
+        return None
+    n, k = weight.shape
+    vkey = frozen_weight_version_key(weight, sources)
+    if backend == "deepgemm":
+        dg = _deep_gemm_dense()
+        wq = torch.empty((n, k), device=weight.device, dtype=torch.float8_e4m3fn)
+        sf_f32 = torch.empty((n // 128, k // 128), device=weight.device, dtype=torch.float32)
+        _cast_128x128_weight_kernel[(n // 128, k // 128)](
+            weight,
+            wq,
+            sf_f32,
+            n,
+            k,
+            weight.stride(0),
+            weight.stride(1),
+            TILE=128,
+            FLOOR=1e-12,
+            FMAX=E4M3_MAX,
+            num_warps=4,
+        )
+        sf_nt = (
+            dg.transform_sf_into_required_layout(sf_f32, mn=n, k=k, recipe=(1, 128, 128), is_sfa=False)
+            if need_fwd
+            else None
+        )
+        sf_nn = (
+            dg.transform_sf_into_required_layout(
+                sf_f32.t().contiguous(), mn=k, k=n, recipe=(1, 128, 128), is_sfa=False
+            ).t()
+            if need_bwd
+            else None
+        )
+        return FrozenFP8Weight(
+            backend="deepgemm",
+            data_nt=(wq if need_fwd else None),
+            sf_nt=sf_nt,
+            data_nn=(wq if need_bwd else None),
+            sf_nn=sf_nn,
+            n=n,
+            k=k,
+            version_key=vkey,
+        )
+    data_nt = sf_nt = data_nn = sf_nn = None
+    if need_fwd:
+        wq_nt, ws_nt = cast_rowwise_fp8(weight)
+        data_nt, sf_nt = wq_nt, ws_nt.t().contiguous()
+    if need_bwd:
+        data_nn, sf_nn = _cast_colwise_transposed_fp8(weight)
+    return FrozenFP8Weight(
+        backend="scaled_mm",
+        data_nt=data_nt,
+        sf_nt=sf_nt,
+        data_nn=data_nn,
+        sf_nn=sf_nn,
+        n=n,
+        k=k,
+        version_key=vkey,
+    )
+
+
+def frozen_fp8_mm_nt(
+    x: torch.Tensor,
+    w_fp8: FrozenFP8Weight | None,
+    raw_w: torch.Tensor | None = None,
+    *,
+    out: torch.Tensor | None = None,
+    min_m: int = 1024,
+) -> torch.Tensor:
+    """Compute ``x @ W^T`` (``[M, K] @ [K, N] -> [M, N]`` BF16) using cached or streamed frozen FP8 weights."""
+    m, k = x.shape
+    backend = w_fp8.backend if w_fp8 is not None else (frozen_fp8_backend(x.device) if raw_w is not None else None)
+    can_fp8 = (
+        backend is not None
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and m >= min_m
+        and (w_fp8 is not None and w_fp8.data_nt is not None or (raw_w is not None and _is_eligible_weight(raw_w, backend)))
+    )
+    if not can_fp8:
+        assert raw_w is not None, "raw_w required when FP8 path is ineligible"
+        return torch.mm(x, raw_w.t(), out=out) if out is not None else torch.mm(x, raw_w.t())
+    if backend == "deepgemm":
+        dg = _deep_gemm_dense()
+        n = w_fp8.n if w_fp8 is not None else raw_w.shape[0]
+        if w_fp8 is not None and w_fp8.data_nt is not None:
+            wq, wsf = w_fp8.data_nt, w_fp8.sf_nt
+        else:
+            packed = pack_frozen_weight_fp8(raw_w, need_fwd=True, need_bwd=False)
+            assert packed is not None
+            wq, wsf = packed.data_nt, packed.sf_nt
+        aq, asf = cast_1x128_packed_ue8m0(x, floor=1e-4)
+        dst = out if out is not None else torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
+        dg.fp8_gemm_nt((aq, asf), (wq, wsf), dst)
+        return dst
+    if w_fp8 is not None and w_fp8.data_nt is not None:
+        wq, wsf = w_fp8.data_nt, w_fp8.sf_nt
+    else:
+        wq, ws = cast_rowwise_fp8(raw_w)
+        wsf = ws.t().contiguous()
+    aq, asf = cast_rowwise_fp8(x)
+    res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+def frozen_fp8_mm_nn(
+    dy: torch.Tensor,
+    w_fp8: FrozenFP8Weight | None,
+    raw_w: torch.Tensor | None = None,
+    *,
+    out: torch.Tensor | None = None,
+    min_m: int = 1024,
+) -> torch.Tensor:
+    """Compute ``dy @ W`` (``[M, N] @ [N, K] -> [M, K]`` BF16) using cached or streamed frozen FP8 weights."""
+    m, n = dy.shape
+    backend = w_fp8.backend if w_fp8 is not None else (frozen_fp8_backend(dy.device) if raw_w is not None else None)
+    can_fp8 = (
+        backend is not None
+        and dy.is_cuda
+        and dy.dtype == torch.bfloat16
+        and dy.stride(1) == 1
+        and m >= min_m
+        and (w_fp8 is not None and w_fp8.data_nn is not None or (raw_w is not None and _is_eligible_weight(raw_w, backend)))
+    )
+    if not can_fp8:
+        assert raw_w is not None, "raw_w required when FP8 path is ineligible"
+        return torch.mm(dy, raw_w, out=out) if out is not None else torch.mm(dy, raw_w)
+    if backend == "deepgemm":
+        dg = _deep_gemm_dense()
+        k = w_fp8.k if w_fp8 is not None else raw_w.shape[1]
+        if w_fp8 is not None and w_fp8.data_nn is not None:
+            wq, wsf = w_fp8.data_nn, w_fp8.sf_nn
+        else:
+            packed = pack_frozen_weight_fp8(raw_w, need_fwd=False, need_bwd=True)
+            assert packed is not None
+            wq, wsf = packed.data_nn, packed.sf_nn
+        aq, asf = cast_1x128_packed_ue8m0(dy, floor=0.0)
+        dst = out if out is not None else torch.empty((m, k), device=dy.device, dtype=torch.bfloat16)
+        dg.fp8_gemm_nn((aq, asf), (wq, wsf), dst)
+        return dst
+    if w_fp8 is not None and w_fp8.data_nn is not None:
+        wq_kn, wsf = w_fp8.data_nn, w_fp8.sf_nn
+    else:
+        wq_kn, wsf = _cast_colwise_transposed_fp8(raw_w)
+    aq, asf = cast_rowwise_fp8(dy)
+    res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+class _FrozenBaseFP8LinearFn(torch.autograd.Function):
+    """Model-agnostic autograd bridge for an immutable frozen ``nn.Linear`` base projection under LoRA."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, holder: list, mode: str, min_m: int) -> torch.Tensor:
+        ctx.weight = weight
+        ctx.holder = holder
+        ctx.mode = mode
+        ctx.min_m = min_m
+        x_2d = x.reshape(-1, x.shape[-1])
+        if mode == "all":
+            w_fp8 = _get_or_refresh_cached(weight, holder, need_fwd=True, need_bwd=True)
+            y_2d = frozen_fp8_mm_nt(x_2d, w_fp8, weight, min_m=min_m)
+        else:
+            y_2d = torch.mm(x_2d, weight.t())
+        return y_2d.reshape(*x.shape[:-1], weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        dy_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        if dy_2d.stride(1) != 1:
+            dy_2d = dy_2d.contiguous()
+        w_fp8 = _get_or_refresh_cached(ctx.weight, ctx.holder, need_fwd=(ctx.mode == "all"), need_bwd=True)
+        dx_2d = frozen_fp8_mm_nn(dy_2d, w_fp8, ctx.weight, min_m=ctx.min_m)
+        return dx_2d.reshape(*grad_out.shape[:-1], ctx.weight.shape[1]), None, None, None, None
+
+
+def _get_or_refresh_cached(
+    weight: torch.Tensor, holder: list, *, need_fwd: bool, need_bwd: bool
+) -> FrozenFP8Weight | None:
+    vkey = frozen_weight_version_key(weight)
+    cached: FrozenFP8Weight | None = holder[0] if holder else None
+    if (
+        cached is not None
+        and cached.version_key == vkey
+        and (not need_fwd or cached.data_nt is not None)
+        and (not need_bwd or cached.data_nn is not None)
+    ):
+        return cached
+    packed = pack_frozen_weight_fp8(weight, need_fwd=need_fwd, need_bwd=need_bwd)
+    if holder:
+        holder[0] = packed
+    else:
+        holder.append(packed)
+    return packed
+
+
+class _FrozenFP8BaseLinear(nn.Linear):
+    """In-place ``nn.Linear`` subclass (matching ``LowPrecisionLinear.convert_``) for frozen-base FP8 LoRA."""
+
+    _halo_fp8_cache: list
+    _halo_fp8_mode: str
+    _halo_fp8_min_m: int
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:  # noqa: A002
+        if self.weight.requires_grad or not input.is_cuda or input.dtype != torch.bfloat16:
+            return super().forward(input)
+        return _FrozenBaseFP8LinearFn.apply(
+            input, self.weight, self._halo_fp8_cache, self._halo_fp8_mode, self._halo_fp8_min_m
+        )
+
+
+def apply_frozen_fp8_to_peft_model(model: nn.Module, *, mode: str = "all", min_m: int = 1024) -> int:
+    """Retype eligible frozen ``base_layer`` modules inside PEFT ``LoraLinear`` to frozen-base FP8 compute.
+
+    Leaves all LoRA adapters, biases, norms, and ``base_layer.weight`` parameters untouched for checkpoint and merge
+    compatibility; invalidates cached FP8 payloads automatically whenever ``base_layer.weight._version`` changes.
+    """
+    if mode not in _VALID_MODES:
+        raise ValueError(f"mode must be one of {sorted(_VALID_MODES)}, got {mode!r}")
+    if mode == "off":
+        return 0
+    from peft.tuners.lora.layer import Linear as LoraLinear  # noqa: PLC0415
+
+    patched = 0
+    for mod in model.modules():
+        if type(mod) is not LoraLinear:
+            continue
+        base = mod.base_layer
+        if (
+            type(base) is not nn.Linear
+            or base.bias is not None
+            or type(base.weight) is not nn.Parameter
+            or base.weight.requires_grad
+        ):
+            continue
+        base.__class__ = _FrozenFP8BaseLinear
+        base._halo_fp8_cache = []
+        base._halo_fp8_mode = mode
+        base._halo_fp8_min_m = min_m
+        patched += 1
+    return patched
