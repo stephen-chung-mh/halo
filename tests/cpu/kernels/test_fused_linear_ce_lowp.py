@@ -177,6 +177,9 @@ def test_fused_ce_lowp_mode_parsing_and_auto_coupling(monkeypatch):
     with pytest.raises(ValueError, match="HALO_FUSED_CE_LOWP"):
         lowp_ce.fused_ce_lowp_mode()
 
+    monkeypatch.setenv("HALO_FUSED_CE_LOWP", "off")
+    lowp_ce.warm_lowp_head_weights(torch.randn((32, 16), dtype=torch.bfloat16))
+
 
 def test_sandwich_bwd_recompute_x_mid_cpu_exact():
     """fused_sandwich_bwd(..., recompute_x_mid=True) matches saved-x_mid on CPU and rejects from_residual=True."""

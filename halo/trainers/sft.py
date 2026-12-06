@@ -24,6 +24,7 @@ from halo.kernels.fused_linear_ce import (
     fused_linear_cross_entropy,
     fused_sft_head_enabled,
     warm_fused_linear_ce_kernel,
+    warm_lowp_head_weights,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -482,6 +483,16 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 if labels.ndim == 2 and labels.shape[1] > 1
                 else None
             )
+        if torch.is_grad_enabled():
+            head_w = getattr(projected.head.linear, "weight", None)
+            if (
+                isinstance(head_w, torch.Tensor)
+                and head_w.is_cuda
+                and not head_w.requires_grad
+                and type(head_w.data) is torch.Tensor
+            ):
+                v_cut = projected.head.transform.vocab_size
+                warm_lowp_head_weights(head_w if v_cut is None else head_w[:v_cut])
         with no_position_restart_context(enabled=no_pos_restart):
             hidden = projected.backbone(**{**backbone_inputs, "use_cache": False}).last_hidden_state
         head_proj = projected.head.projector()

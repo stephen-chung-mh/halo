@@ -41,12 +41,13 @@ __all__ = [
     "lowp_head_ce_and_bwd_chunk",
     "lowp_head_forward_chunk",
     "resolve_lowp_head_plan",
+    "warm_lowp_head_weights",
 ]
 
 _VALID_MODES = frozenset({"auto", "off", "fp8", "fp8_bwd", "nvfp4", "nvfp4_bwd"})
 _MIN_LOWP_CHUNK_ROWS = 128
 _CACHE_MAX_ENTRIES = 2
-_FREE_MEM_SAFETY_BYTES = 4 * (1024**3)
+_FREE_MEM_SAFETY_BYTES = 2 * (1024**3)
 _head_weight_cache: OrderedDict[tuple, _CachedHeadWeights] = OrderedDict()
 
 
@@ -160,7 +161,8 @@ def _get_or_pack_head_weights(
         need_nv4=need_nvfp4_bwd,
     )
     free_bytes, _ = torch.cuda.mem_get_info(w_eff.device)
-    if free_bytes < need_bytes + _FREE_MEM_SAFETY_BYTES:
+    cached_free = max(0, int(torch.cuda.memory_reserved(w_eff.device)) - int(torch.cuda.memory_allocated(w_eff.device)))
+    if free_bytes + cached_free < need_bytes + _FREE_MEM_SAFETY_BYTES:
         return None
 
     fp8_pack: FrozenFP8Weight | None = None
@@ -267,6 +269,27 @@ def resolve_lowp_head_plan(
         fp8_fwd=weights.fp8_fwd,
         fp8_bwd=weights.fp8_bwd,
         nvfp4_bwd=weights.nvfp4_bwd,
+    )
+
+
+def warm_lowp_head_weights(w_eff: torch.Tensor) -> None:
+    """Pre-pack and cache frozen ``lm_head`` low-precision weights before backbone activation budgeting."""
+    if (
+        not w_eff.is_cuda
+        or w_eff.dtype != torch.bfloat16
+        or w_eff.ndim != 2
+        or w_eff.stride(1) != 1
+        or w_eff.requires_grad
+        or type(w_eff.data) is not torch.Tensor
+    ):
+        return
+    resolve_lowp_head_plan(
+        w_eff,
+        w_eff,
+        need_x_grad=True,
+        need_w_grad=False,
+        need_b_grad=False,
+        n_active=_MIN_LOWP_CHUNK_ROWS,
     )
 
 

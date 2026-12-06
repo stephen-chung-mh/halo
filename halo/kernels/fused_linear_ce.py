@@ -18,6 +18,9 @@ from halo.kernels.lowp.fused_linear_ce_lowp import (
     lowp_head_forward_chunk,
     resolve_lowp_head_plan,
 )
+from halo.kernels.lowp.fused_linear_ce_lowp import (
+    warm_lowp_head_weights as warm_lowp_head_weights,
+)
 
 # Regime-adaptive wave-aligned chunk logit budgets at V=202k:
 # - Capacity regime (T > 16k on <150 GiB, or T > 8k on <150 GiB): 1152 rows (~444 MiB).
