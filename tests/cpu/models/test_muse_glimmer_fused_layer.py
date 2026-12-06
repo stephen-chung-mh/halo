@@ -1158,6 +1158,9 @@ def test_forward_transient_arena_interval_disjointness_across_geometries():
         assert _disjoint(arena.qkvg, arena.gated_aug)
         if arena.o_drop_buf is not None:
             assert _disjoint(arena.o_drop_buf, arena.gated_aug)
+            if arena.o_drop_disjoint_from_qkvg:
+                assert _disjoint(arena.o_drop_buf, arena.h1)
+                assert _disjoint(arena.o_drop_buf, arena.qkvg)
         # MLP phase: x_mid, h2_aug, sw_buf are pairwise disjoint.
         assert _disjoint(arena.x_mid, arena.h2_aug)
         assert _disjoint(arena.x_mid, arena.sw_buf)
@@ -1178,6 +1181,24 @@ def test_forward_transient_arena_interval_disjointness_across_geometries():
         if arena.h2_drop_full is not None:
             assert _disjoint(arena.h2_drop_full, arena.x_mid)
             assert _disjoint(arena.h2_drop_full, arena.h2_aug)
+
+
+def test_fused_attn_sigmoid_gate_fwd_dual_drop_parity():
+    torch.manual_seed(31)
+    attn = torch.randn(16, 64, dtype=torch.bfloat16)
+    qkvg = torch.randn(16, 136, dtype=torch.bfloat16)
+    gate_view = qkvg[:, 72:]
+    gated_ref, gate_save_ref = muse_glimmer.fused_attn_sigmoid_gate_fwd(attn, gate_view, save_gate=True)
+    drop_ref = stateless_dropout(gated_ref, 0.05, 777)
+
+    gated_aug = torch.empty((16, 72), dtype=torch.bfloat16)
+    drop_out = torch.empty((16, 64), dtype=torch.bfloat16)
+    gated_dual, gate_save_dual = muse_glimmer.fused_attn_sigmoid_gate_fwd(
+        attn, gate_view, save_gate=True, gated_out=gated_aug[:, :64], drop_out=drop_out, drop_p=0.05, drop_seed=777
+    )
+    assert torch.equal(gated_dual, gated_ref)
+    assert torch.equal(gate_save_dual, gate_save_ref)
+    assert torch.equal(drop_out, drop_ref)
 
 
 if __name__ == "__main__":

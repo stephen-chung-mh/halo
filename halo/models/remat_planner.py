@@ -71,11 +71,15 @@ class _ForwardTransientArena:
         gated_start = qkvg_end if gated_after_qkvg else 0
         self.gated_aug = self.slab[gated_start : gated_start + o_elems].view(tokens, q_cols + o_aug_cols)
         self.gated_attn = self.gated_aug[:, :q_cols] if o_aug_cols > 0 else self.gated_aug
-        self.o_drop_buf = (
-            self.slab[tokens * hidden : tokens * hidden + tokens * q_cols].view(tokens, q_cols)
-            if (not gated_after_qkvg and tokens * hidden + tokens * q_cols <= total_elems)
-            else None
-        )
+        if not gated_after_qkvg and qkvg_end + tokens * q_cols <= total_elems:
+            self.o_drop_buf = self.slab[qkvg_end : qkvg_end + tokens * q_cols].view(tokens, q_cols)
+            self.o_drop_disjoint_from_qkvg = True
+        elif not gated_after_qkvg and tokens * hidden + tokens * q_cols <= total_elems:
+            self.o_drop_buf = self.slab[tokens * hidden : tokens * hidden + tokens * q_cols].view(tokens, q_cols)
+            self.o_drop_disjoint_from_qkvg = False
+        else:
+            self.o_drop_buf = None
+            self.o_drop_disjoint_from_qkvg = False
         self.x_mid = self.slab[: tokens * hidden].view(tokens, hidden)
         self.gu_aug_cols = gu_aug_cols
         self.h2_aug = self.slab[tokens * hidden : tokens * hidden + h2_elems].view(tokens, hidden + gu_aug_cols)

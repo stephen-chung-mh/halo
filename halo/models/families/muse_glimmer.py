@@ -1230,33 +1230,50 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             gated_aug = None
             gated_dst = fwd_arena.gated_attn if fwd_arena is not None else None
 
+        use_o_gate_dual = (
+            fwd_arena is not None
+            and fwd_arena.o_drop_buf is not None
+            and fwd_arena.o_drop_disjoint_from_qkvg
+            and binding.drop_o > 0.0
+            and (x_2d.is_cuda or dt != torch.bfloat16)
+        )
+        o_dual_buf = fwd_arena.o_drop_buf if use_o_gate_dual else None
         gated_attn, gate_pre = fused_attn_sigmoid_gate_fwd(
             attn_out_2d,
             qkvg[:, q_cols + 2 * k_cols :],
             save_gate=keep_attn,
             gated_out=gated_dst,
+            drop_out=o_dual_buf,
+            drop_p=(binding.drop_o if use_o_gate_dual else 0.0),
+            drop_seed=seed_o,
         )
         del qkvg
         if not keep_attn or drop_attn:
             del attn_out, attn_out_2d
 
         if use_o_aug:
-            o_drop_buf = fwd_arena.o_drop_buf if fwd_arena is not None else None
-            fused_drop_mm_fwd(
-                gated_attn,
-                lc.a_o,
-                binding.drop_o,
-                seed_o,
-                inplace_x=False,
-                out=gated_aug[:, q_cols:],
-                drop_buf=o_drop_buf,
-            )
+            if use_o_gate_dual:
+                torch.mm(o_dual_buf, lc.a_o.t(), out=gated_aug[:, q_cols:])
+            else:
+                o_drop_buf = fwd_arena.o_drop_buf if fwd_arena is not None else None
+                fused_drop_mm_fwd(
+                    gated_attn,
+                    lc.a_o,
+                    binding.drop_o,
+                    seed_o,
+                    inplace_x=False,
+                    out=gated_aug[:, q_cols:],
+                    drop_buf=o_drop_buf,
+                )
             y_o = torch.mm(gated_aug, lc.w_o_aug.t())
             h_o = gated_aug[:, q_cols:].clone()
             del gated_aug, gated_attn
         else:
             y_o = torch.mm(gated_attn, binding.w_o.t())
-            h_o = fused_drop_mm_fwd(gated_attn, lc.a_o, binding.drop_o, seed_o, inplace_x=True)
+            if use_o_gate_dual:
+                h_o = torch.mm(o_dual_buf, lc.a_o.t())
+            else:
+                h_o = fused_drop_mm_fwd(gated_attn, lc.a_o, binding.drop_o, seed_o, inplace_x=True)
             fused_lora_b_add_(y_o, h_o, lc.b_o, binding.lora_o.scaling)
             del gated_attn
 
@@ -1290,7 +1307,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             and fwd_arena.h2_drop_full is not None
             and binding.drop_gu > 0.0
             and seed_g == seed_u
-            and (not use_gu_aug or not is_blackwell)
+            and (not use_gu_aug or not is_blackwell or tokens <= 4096)
             and (
                 tier == TIER_FULL_SAVE
                 or tokens <= mlp_tile
@@ -1784,8 +1801,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                         _scaled_mm_into(d_gate_up[:, inter:], lc.b_u, binding.lora_u.scaling, dh_gu[:, r_g:])
                 del d_gate_up, h_g, h_u
                 _add_dropped_mm_(d_h2, dh_gu, lc.a_gu_cat, binding.drop_gu, seed_g)
-                if h2 is None and d_h2.is_cuda and not _is_blackwell(d_h2.device):
-                    # Hopper: emit dropped h2 in-place over d_h2 inside fused_sandwich_bwd (-52 launches, 0 alloc).
+                if h2 is None and d_h2.is_cuda:
+                    # Emit dropped h2 in-place over d_h2 inside fused_sandwich_bwd (-52 launches, 0 alloc on H200/B200).
                     deferred_dh_gu = (dh_gu, r_g)
                     del h2
                 else:
@@ -2017,7 +2034,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 and d_qkvg.is_cuda
                 and binding.drop_qkv > 0.0
                 and dh_qkv.shape[1] not in (64, 128)
-                and (_is_blackwell(d_qkvg.device) or tokens == 2048)
+                and _is_blackwell(d_qkvg.device)
             )
             if use_fused_h1_drop:
                 # Reuse dy_add's paired-lane dropout keep mask to emit h1_drop in-place over tmp_h1 (0 bit diffs, -51 launches).
@@ -2091,7 +2108,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             if use_bmm_kv_dh:
                 kv_off = d_qkvg.storage_offset() + q_cols
                 kv_n = d_qkvg.as_strided((2, tokens, k_cols), (k_cols, d_qkvg.stride(0), 1), storage_offset=kv_off)
-                dh_kv = torch.bmm(kv_n, torch.stack((lc.b_k, lc.b_v), dim=0))
+                b_kv_b = lc.b_kv_pair if lc.b_kv_pair is not None else torch.stack((lc.b_k, lc.b_v), dim=0)
+                dh_kv = torch.bmm(kv_n, b_kv_b)
                 d_h_k, d_h_v = dh_kv[0], dh_kv[1]
                 del dh_kv
             else:

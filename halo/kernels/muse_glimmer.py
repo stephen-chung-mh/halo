@@ -1383,30 +1383,46 @@ def fused_qkv_qk_norm_scale_rope_bwd(
 # ---------------------------------------------------------------------------
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _attn_sigmoid_gate_fwd_kernel(
     attn_ptr,
     gate_in_ptr,
     gated_out_ptr,
     gate_save_ptr,
+    drop_out_ptr,
     stride_attn,
     stride_gate_in,
     stride_gated_out,
     stride_gate_save,
+    stride_drop_out,
     width,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
     SAVE_GATE: tl.constexpr,
+    WRITE_DROP: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     col_block = tl.program_id(1).to(tl.int64)
-    cols = col_block * BLOCK + tl.arange(0, BLOCK)
+    col0 = col_block * BLOCK
+    cols = col0 + tl.arange(0, BLOCK)
     mask = cols < width
     a = tl.load(attn_ptr + row * stride_attn + cols, mask=mask, other=0.0).to(tl.float32)
     g_raw = tl.load(gate_in_ptr + row * stride_gate_in + cols, mask=mask, other=0.0)
     if SAVE_GATE:
         tl.store(gate_save_ptr + row * stride_gate_save + cols, g_raw, mask=mask)
     sig = tl.sigmoid(g_raw.to(tl.float32))
-    tl.store(gated_out_ptr + row * stride_gated_out + cols, (a * sig).to(gated_out_ptr.dtype.element_ty), mask=mask)
+    gated = (a * sig).to(gated_out_ptr.dtype.element_ty)
+    tl.store(gated_out_ptr + row * stride_gated_out + cols, gated, mask=mask)
+    if WRITE_DROP:
+        keep = fmix32_pair_keep_row(
+            base_row + row, col0, width, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+        )
+        dropped = tl.where(keep, gated.to(tl.float32) * drop_scale, 0.0).to(drop_out_ptr.dtype.element_ty)
+        tl.store(drop_out_ptr + row * stride_drop_out + cols, dropped, mask=mask)
 
 
 @triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
@@ -1462,32 +1478,52 @@ def fused_attn_sigmoid_gate_fwd(
     *,
     save_gate: bool = True,
     gated_out: torch.Tensor | None = None,
+    drop_out: torch.Tensor | None = None,
+    drop_p: float = 0.0,
+    drop_seed: int = 0,
+    base_row: int = 0,
+    _num_warps: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """``(attn_out * sigmoid(gate_view), contiguous_gate_or_None)`` for ``[T, Q]``."""
+    """``(attn_out * sigmoid(gate_view), contiguous_gate_or_None)`` for ``[T, Q]``, optionally writing
+    ``drop_out = stateless_dropout(gated, drop_p, drop_seed)`` directly from registers."""
     rows, width = attn_out.shape
     gated = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if gated_out is None else gated_out
     gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
+    write_drop = drop_out is not None and drop_p > 0.0
     if attn_out.is_cuda:
-        grid = (rows, triton.cdiv(width, _ELEM_BLOCK))
+        blk = 4096 if (write_drop and width >= 4096) else _ELEM_BLOCK
+        grid = (rows, triton.cdiv(width, blk))
         gate_save_arg = gate_save if save_gate else gated
+        drop_arg = drop_out if write_drop else gated
+        warps = _num_warps if _num_warps is not None else (16 if (write_drop and rows >= 8192) else 8)
         _attn_sigmoid_gate_fwd_kernel[grid](
             attn_out,
             gate_view,
             gated,
             gate_save_arg,
+            drop_arg,
             attn_out.stride(0),
             gate_view.stride(0),
             gated.stride(0),
             gate_save_arg.stride(0),
+            drop_arg.stride(0),
             width,
+            int(base_row),
+            drop_threshold_u16(drop_p),
+            float(1.0 / (1.0 - drop_p)) if write_drop else 1.0,
+            int(drop_seed) & 0x7FFFFFFF,
             SAVE_GATE=save_gate,
-            BLOCK=_ELEM_BLOCK,
-            num_warps=8,
+            WRITE_DROP=write_drop,
+            EVEN_WIDTH=(width % 2 == 0),
+            BLOCK=blk,
+            num_warps=warps,
         )
         return gated, gate_save
     if save_gate:
         gate_save.copy_(gate_view)
     gated.copy_((attn_out.float() * torch.sigmoid(gate_view.float())).to(attn_out.dtype))
+    if write_drop:
+        drop_out.copy_(stateless_dropout(gated, drop_p, drop_seed, base_row=base_row))
     return gated, gate_save
 
 
@@ -1869,6 +1905,14 @@ def warm_muse_glimmer_kernels(
     qkvg_1 = qkvg[:1]
     gated, gate_save = fused_attn_sigmoid_gate_fwd(attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=True)
     fused_attn_sigmoid_gate_fwd(attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=False)
+    o_drop_1 = torch.empty_like(attn_2d)
+    for w in (8, 16):
+        fused_attn_sigmoid_gate_fwd(
+            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=True, drop_out=o_drop_1, drop_p=0.05, drop_seed=1, _num_warps=w
+        )
+        fused_attn_sigmoid_gate_fwd(
+            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=False, drop_out=o_drop_1, drop_p=0.05, drop_seed=1, _num_warps=w
+        )
     fused_attn_sigmoid_gate_bwd(gated, attn_2d, gate_save, qkvg_1[:, q_cols + 2 * k_cols :], recompute_gated_inplace=True)
     fused_attn_sigmoid_gate_bwd(
         gated, attn_2d, gate_save, qkvg_1[:, q_cols + 2 * k_cols :], recompute_gated_inplace=True, drop_p=0.05, drop_seed=1
