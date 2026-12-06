@@ -42,15 +42,6 @@ def resolve_seed_u32(seed_val, seed_ptr, HAS_SEED_PTR: tl.constexpr):
     return seed_val.to(tl.uint32)
 
 
-def drop_threshold_u32(drop_p: float) -> int:
-    """Unsigned 32-bit integer threshold ``floor(drop_p * 2^32)`` matching GPU ``uint32`` comparisons."""
-    if drop_p <= 0.0:
-        return 0
-    if drop_p >= 1.0:
-        return 0x100000000
-    return int(drop_p * 4294967296.0)
-
-
 def drop_threshold_u16(drop_p: float) -> int:
     """Unsigned 16-bit threshold ``round(drop_p * 2^16)`` for paired-lane ``fmix32`` dropout."""
     if drop_p <= 0.0:

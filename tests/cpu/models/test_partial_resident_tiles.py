@@ -164,16 +164,17 @@ def test_swa_host_first_early_prefetch_and_retain_graph_inplace_safety():
             session.acquire_fwd_slot(li, ti, 4).fill_(10 * li + ti)
             session.commit_fwd_tile(li, ti, 4)
     session.start_backward_prefetch()
-    assert session._slot_keys == [(1, 0), (1, 1)]
+    assert session._slot_keys == [(1, 0), (1, 1), None]
     assert torch.all(session.acquire_bwd_tile(1, 0, 4) == 10)
     session.release_bwd_tile(1, 0, next_slot_free=True)
-    assert session._slot_keys[0] == (1, 0)
+    assert session._slot_keys == [(0, 0), (1, 1), (1, 3)]
     assert torch.all(session.acquire_bwd_tile(1, 1, 4) == 11)
     session.release_bwd_tile(1, 1, next_slot_free=False)
-    assert session._slot_keys == [(1, 0), (1, 3)]
+    assert session._slot_keys == [(0, 0), (1, 1), (1, 3)]
     session.prefetch_after_resident_tile(1, 2)
     assert session._slot_keys[0] == (0, 0)
-    assert torch.all(session.acquire_bwd_tile(1, 3, 4) == 13)
+    terminal = session.acquire_bwd_tile(1, 3, 4)
+    assert terminal.data_ptr() == pool._gpu_extra_slot.data_ptr() and torch.all(terminal == 13)
     session.release_bwd_tile(1, 3, next_slot_free=False)
     assert session._slot_keys[1] == (0, 1)
     assert torch.all(session.acquire_bwd_tile(0, 0, 4) == 0)

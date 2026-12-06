@@ -1203,5 +1203,25 @@ def test_fused_attn_sigmoid_gate_fwd_dual_drop_parity():
     assert torch.equal(drop_out, drop_ref)
 
 
+def test_recompute_write_x_mid_false_and_tiled_inplace_d_h2_parity():
+    torch.manual_seed(43)
+    res = torch.randn(16, 64, dtype=torch.bfloat16)
+    y = torch.randn(16, 64, dtype=torch.bfloat16)
+    w_post = torch.randn(64, dtype=torch.bfloat16) * 0.1
+    w_pre = torch.randn(64, dtype=torch.bfloat16) * 0.1
+    x_mid_ref, h_next_ref, r_post, r_pre = muse_glimmer.fused_post_norm_res_pre_norm_fwd(
+        res, y, w_post, 1e-8, w_pre, 1e-5, write_x_mid=True
+    )
+    x_none, h_only = muse_glimmer.fused_post_norm_res_pre_norm_recompute(
+        res, y, w_post, r_post, w_pre, r_pre, write_x_mid=False, write_h_next=True
+    )
+    x_only, h_none = muse_glimmer.fused_post_norm_res_pre_norm_recompute(
+        res, y, w_post, r_post, w_pre, r_pre, write_x_mid=True, write_h_next=False
+    )
+    assert x_none is None and h_none is None
+    assert torch.equal(h_only, h_next_ref)
+    assert torch.equal(x_only, x_mid_ref)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

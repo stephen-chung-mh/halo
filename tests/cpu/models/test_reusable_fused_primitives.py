@@ -23,6 +23,7 @@ from halo.models.remat_planner import (
     TIER_FULL_CKPT,
     TIER_FULL_SAVE,
     _ForwardTransientArena,
+    _prefix_liveness_workspace_bytes,
     resolve_layer_tiers,
     resolve_partial_resident_tiles,
     resolve_swa_fa_recompute_flags,
@@ -141,6 +142,19 @@ def test_remat_planner_budget_conservation_and_priority_on_generic_geometry():
     assert arena.gated_aug.shape == (64, 136)
     assert arena.sw_buf.shape == (32, 384)
     assert TIER_DOWN_EXEMPT_CKPT == 2
+
+    # Disjoint prefix-liveness workspace takes max(ce, attn_bwd, mlp_tile) rather than summing disjoint phases.
+    ws_16k = _prefix_liveness_workspace_bytes(
+        tokens=16384, hidden_size=4096, q_dim=4096, kv_dim=1024, inter_dim=14336, vocab_size=152064, element_size=2
+    )
+    ws_32k = _prefix_liveness_workspace_bytes(
+        tokens=32768, hidden_size=4096, q_dim=4096, kv_dim=1024, inter_dim=14336, vocab_size=152064, element_size=2
+    )
+    attn_32k = 32768 * (5 * 4096 + 2 * 1024) * 2
+    mlp_32k = 8192 * 3 * 14336 * 2 + 2 * 32768 * 4096 * 2
+    assert ws_32k >= ws_16k > 0
+    assert ws_32k >= max(attn_32k, mlp_32k)
+    assert ws_32k < attn_32k + mlp_32k
 
 
 @pytest.mark.parametrize("adapter_dtype", [torch.bfloat16, torch.float32])
