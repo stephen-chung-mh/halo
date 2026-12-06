@@ -237,6 +237,8 @@ class StaticCompiledDecoderGraph:
         device = self.device
         # Preserve any already-accumulated p.grad (e.g. microbatch 1 of a multi-microbatch step) across capture.
         saved_grads = [p.grad for p in self.grad_slab.params]
+        nvfp4_snap = None
+        captured_ok = False
         try:
             # Flush cached blocks from prior eager step(s) on default stream before side-stream warmup
             # so s_cap reuses freed pages instead of doubling peak_mem_reserved_gib.
@@ -271,6 +273,7 @@ class StaticCompiledDecoderGraph:
             torch.cuda.synchronize(device)
             del s_cap
             restore_nvfp4_rings(nvfp4_snap)
+            nvfp4_snap = None
             gc.collect()
             torch.cuda.empty_cache()
 
@@ -297,7 +300,12 @@ class StaticCompiledDecoderGraph:
                     ev_end.record(self._dw_stream)
                     torch.cuda.current_stream(device).wait_event(ev_end)
             torch.cuda.synchronize(device)
+            captured_ok = True
         finally:
+            if nvfp4_snap is not None:
+                restore_nvfp4_rings(nvfp4_snap)
+            if not captured_ok:
+                _active_grad_slabs.discard(self.grad_slab)
             for p, g in zip(self.grad_slab.params, saved_grads, strict=True):
                 p.grad = g
         self._g_fwd = g_fwd

@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from halo.env import env_str
 
@@ -498,7 +499,7 @@ def _quant_nvfp4_ptx_delayed_kernel(
     cta_max = tl.max(tl.reshape(g_max_raw, (BLOCK_M * BLOCK_K_GRP,)), axis=0)
     cta_max_safe = tl.where((cta_max == cta_max) & (cta_max < 1e30), cta_max, 0.0)
     cta_max_i32 = cta_max_safe.to(tl.int32, bitcast=True)
-    if cta_max_i32 > tl.load(ring_ptr + write_idx):
+    if cta_max_i32 > tl.load(ring_ptr + write_idx, cache_modifier=".cg"):
         tl.atomic_max(ring_ptr + write_idx, cta_max_i32)
 
     g_max = tl.maximum(g_max_raw, 1e-12)
@@ -584,6 +585,8 @@ class _WeightSlotState:
     """Tiny (< 32 B) per-weight metadata surviving bounded-LRU payload eviction across steps."""
 
     owner_ref: weakref.ReferenceType[torch.Tensor]
+    owner_storage: StorageWeakRef
+    src_storage: StorageWeakRef
     owner_version: int
     src_version: int
     weight_global_scale: torch.Tensor
@@ -598,6 +601,8 @@ class PackedNvfp4Weight:
     """Self-contained MSE-packed NVFP4 backward weight payload usable even after BF16 shadow offload."""
 
     owner_ref: weakref.ReferenceType[torch.Tensor]
+    owner_storage: StorageWeakRef
+    src_storage: StorageWeakRef
     owner_version: int
     src_version: int
     q_data: torch.Tensor
@@ -627,10 +632,16 @@ def _storage_owner(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _get_or_init_slot(key: _CacheKey, weight_kn: torch.Tensor, owner: torch.Tensor) -> _WeightSlotState:
+    is_inf = owner.is_inference() or weight_kn.is_inference()
+    owner_sref = StorageWeakRef(owner.untyped_storage())
+    src_sref = StorageWeakRef(weight_kn.untyped_storage())
     slot = _slot_state_cache.get(key)
     if (
-        slot is not None
+        not is_inf
+        and slot is not None
         and slot.owner_ref() is owner
+        and slot.owner_storage == owner_sref
+        and slot.src_storage == src_sref
         and slot.owner_version == owner._version
         and slot.src_version == weight_kn._version
     ):
@@ -639,19 +650,26 @@ def _get_or_init_slot(key: _CacheKey, weight_kn: torch.Tensor, owner: torch.Tens
     s_glob_w = (w_absmax * (1.0 / (6.0 * 448.0))).reshape(())
     slot = _WeightSlotState(
         owner_ref=weakref.ref(owner),
-        owner_version=int(owner._version),
-        src_version=int(weight_kn._version),
+        owner_storage=owner_sref,
+        src_storage=src_sref,
+        owner_version=-1 if is_inf else int(owner._version),
+        src_version=-1 if is_inf else int(weight_kn._version),
         weight_global_scale=s_glob_w,
         amax_ring=torch.zeros((3,), dtype=torch.int32, device=weight_kn.device),
         s_glob_a_buf=torch.empty((), dtype=torch.float32, device=weight_kn.device),
     )
-    _slot_state_cache[key] = slot
+    if not is_inf:
+        _slot_state_cache[key] = slot
     return slot
 
 
 def _is_entry_valid(entry: PackedNvfp4Weight, weight_kn: torch.Tensor, owner: torch.Tensor) -> bool:
+    if owner.is_inference() or weight_kn.is_inference():
+        return False
     return (
         entry.owner_ref() is owner
+        and entry.owner_storage == StorageWeakRef(owner.untyped_storage())
+        and entry.src_storage == StorageWeakRef(weight_kn.untyped_storage())
         and entry.owner_version == owner._version
         and entry.src_version == weight_kn._version
         and entry.q_data._version == entry.q_version
@@ -668,25 +686,28 @@ def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight:
         _packed_weight_cache.move_to_end(key)
         return entry
 
+    is_inf = owner.is_inference() or weight_kn.is_inference()
     slot = _get_or_init_slot(key, weight_kn, owner)
     limit = _cache_max_entries[0]
     q_u8, scales, s_glob = pack_nvfp4_weight_mse(weight_kn, global_scale=slot.weight_global_scale)
     q_data = q_u8.view(torch.float4_e2m1fn_x2) if hasattr(torch, "float4_e2m1fn_x2") else q_u8
     entry = PackedNvfp4Weight(
         owner_ref=weakref.ref(owner),
-        owner_version=int(owner._version),
-        src_version=int(weight_kn._version),
+        owner_storage=StorageWeakRef(owner.untyped_storage()),
+        src_storage=StorageWeakRef(weight_kn.untyped_storage()),
+        owner_version=-1 if is_inf else int(owner._version),
+        src_version=-1 if is_inf else int(weight_kn._version),
         q_data=q_data,
         q_data_t=q_data.t(),
-        q_version=int(q_data._version),
+        q_version=-1 if q_data.is_inference() else int(q_data._version),
         scales=scales,
-        scales_version=int(scales._version),
+        scales_version=-1 if scales.is_inference() else int(scales._version),
         global_scale=s_glob,
         slot=slot,
         k_dim=int(weight_kn.shape[0]),
         n_dim=int(weight_kn.shape[1]),
     )
-    if limit is None or limit > 0:
+    if not is_inf and (limit is None or limit > 0):
         _packed_weight_cache[key] = entry
         _packed_weight_cache.move_to_end(key)
         if limit is not None:

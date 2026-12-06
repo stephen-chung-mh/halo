@@ -11,6 +11,7 @@ import torch
 import triton
 import triton.language as tl
 from torch import nn
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from halo.env import env_int, env_str
 from halo.kernels.lowp.quantization import E4M3_MAX
@@ -379,17 +380,22 @@ class FrozenFP8Weight:
     version_key: tuple
 
 
+def _tensor_version_stamp(tensor: torch.Tensor) -> tuple:
+    """Identity + storage-lifetime + version stamp safe for inference tensors and same-address storage rebinds."""
+    storage = tensor.untyped_storage()
+    ver: int | object = object() if tensor.is_inference() else int(tensor._version)
+    return (StorageWeakRef(storage), storage.data_ptr(), tensor.storage_offset(), ver)
+
+
 def frozen_weight_version_key(weight: torch.Tensor, sources: tuple[torch.Tensor, ...] = ()) -> tuple:
     """Dual-side cache key watching both the packed/target tensor and every underlying source parameter."""
     return (
         weight.device,
         weight.dtype,
-        weight.untyped_storage().data_ptr(),
-        weight.storage_offset(),
-        weight._version,
+        _tensor_version_stamp(weight),
         tuple(weight.shape),
         tuple(weight.stride()),
-        tuple((s.untyped_storage().data_ptr(), s.storage_offset(), s._version) for s in sources),
+        tuple(_tensor_version_stamp(s) for s in sources),
     )
 
 
@@ -608,7 +614,7 @@ def frozen_fp8_mm_nt_prequant_rowwise(
 ) -> torch.Tensor:
     """Compute Hopper ``torch._scaled_mm`` ``x @ W^T`` directly from caller-quantized rowwise FP8 ``(aq, asf)``."""
     assert w_fp8.backend == "scaled_mm" and w_fp8.data_nt is not None and w_fp8.sf_nt is not None
-    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16 and aq.shape[1] <= 8192:
+    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
         torch._scaled_mm(aq, w_fp8.data_nt.t(), scale_a=asf, scale_b=w_fp8.sf_nt, out_dtype=torch.bfloat16, out=out)
         return out
     res = torch._scaled_mm(aq, w_fp8.data_nt.t(), scale_a=asf, scale_b=w_fp8.sf_nt, out_dtype=torch.bfloat16)
@@ -627,7 +633,7 @@ def frozen_fp8_mm_nn_prequant_rowwise(
 ) -> torch.Tensor:
     """Compute Hopper ``torch._scaled_mm`` ``dy @ W`` directly from caller-quantized rowwise FP8 ``(aq, asf)``."""
     assert w_fp8.backend == "scaled_mm" and w_fp8.data_nn is not None and w_fp8.sf_nn is not None
-    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16 and aq.shape[1] <= 8192:
+    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
         torch._scaled_mm(aq, w_fp8.data_nn.t(), scale_a=asf, scale_b=w_fp8.sf_nn, out_dtype=torch.bfloat16, out=out)
         return out
     res = torch._scaled_mm(aq, w_fp8.data_nn.t(), scale_a=asf, scale_b=w_fp8.sf_nn, out_dtype=torch.bfloat16)
@@ -691,7 +697,7 @@ def frozen_fp8_mm_nt(
         res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)[:m]
     else:
         aq, asf = cast_rowwise_fp8(x)
-        if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16 and k <= 8192:
+        if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
             torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
             return out
         res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
@@ -754,6 +760,9 @@ def frozen_fp8_mm_nn(
         res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)[:m]
     else:
         aq, asf = cast_rowwise_fp8(dy)
+        if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
+            torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
+            return out
         res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
     if out is not None:
         out.copy_(res)

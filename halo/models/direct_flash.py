@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import os
 
 import torch
 
@@ -80,6 +81,26 @@ class _DirectFlashAttn3:
         return self.forward(q, k, v, scaling, window_size)[0]
 
 
+def _want_fa4_bwd_pack_gqa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    window_size: tuple[int, int],
+    deterministic: bool,
+) -> bool:
+    """Enable FA4 backward GQA packing on large-token sliding-window layers with high GQA ratio.
+
+    Sliding-window layers have uniform O(W) per-KV-tile work so packing GQA heads cuts K/V HBM traffic
+    without triangular causal load imbalance, whereas full-causal layers and small-token shapes regress.
+    """
+    if deterministic or window_size[0] < 0 or "FLASH_ATTENTION_BWD_PACK_GQA" in os.environ:
+        return False
+    if os.environ.get("HALO_FA4_BWD_PACK_GQA_SWA", "1").strip().lower() in ("0", "false", "off", "no"):
+        return False
+    if q.ndim != 4 or k.ndim != 4 or k.shape[2] <= 0:
+        return False
+    return (q.shape[2] // k.shape[2]) >= 4 and (q.shape[0] * q.shape[1]) >= 8192
+
+
 class _DirectFlashAttn4:
     """Direct ``flash_attn.cute.interface._flash_attn_fwd/_bwd`` adapter bypassing nested ``torch.autograd.grad``."""
 
@@ -127,14 +148,22 @@ class _DirectFlashAttn4:
         elif "window_size_left" in self._bwd_params:
             kwargs["window_size_left"] = window_size[0]
             kwargs["window_size_right"] = window_size[1]
+        deterministic = flash_attention_deterministic()
         if "deterministic" in self._bwd_params:
-            kwargs["deterministic"] = flash_attention_deterministic()
+            kwargs["deterministic"] = deterministic
         dout_c = dout.contiguous()
-        res = (
-            self._bwd_op(dout_c, q, k, v, out, lse, **kwargs)
-            if self._bwd_dout_first
-            else self._bwd_op(q, k, v, out, dout_c, lse, **kwargs)
-        )
+        use_pack_gqa = _want_fa4_bwd_pack_gqa(q, k, window_size, deterministic)
+        if use_pack_gqa:
+            os.environ["FLASH_ATTENTION_BWD_PACK_GQA"] = "1"
+        try:
+            res = (
+                self._bwd_op(dout_c, q, k, v, out, lse, **kwargs)
+                if self._bwd_dout_first
+                else self._bwd_op(q, k, v, out, dout_c, lse, **kwargs)
+            )
+        finally:
+            if use_pack_gqa:
+                os.environ.pop("FLASH_ATTENTION_BWD_PACK_GQA", None)
         return res[0], res[1], res[2]
 
     def __call__(
