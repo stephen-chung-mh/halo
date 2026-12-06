@@ -11,6 +11,7 @@ import os
 
 import torch
 
+from halo.env import env_flag
 from halo.models.attention.selection import (
     flash_attention_deterministic,
     flash_kernel,
@@ -119,7 +120,7 @@ def _want_fa4_bwd_pack_gqa(
     """
     if deterministic or window_size[0] < 0 or "FLASH_ATTENTION_BWD_PACK_GQA" in os.environ:
         return False
-    if os.environ.get("HALO_FA4_BWD_PACK_GQA_SWA", "1").strip().lower() in ("0", "false", "off", "no"):
+    if not env_flag("HALO_FA4_BWD_PACK_GQA_SWA", default=True):
         return False
     if q.ndim != 4 or k.ndim != 4 or k.shape[2] <= 0:
         return False
@@ -134,7 +135,7 @@ def _want_fa4_bwd_pack_gqa(
         int(torch.cuda.get_device_properties(q.device).multi_processor_count) if q.device.type == "cuda" else 148
     )
     rho, packed_ctas = _fa4_bwd_lpt_imbalance(batch, seq_len, int(k.shape[2]), win_eff, sms)
-    return packed_ctas >= 128 and rho <= 1.06 + 0.16 * (512.0 / win_eff)
+    return packed_ctas >= 128 and rho <= 1.06 + 0.16 * (512.0 / max(win_eff, 128))
 
 
 class _DirectFlashAttn4:
