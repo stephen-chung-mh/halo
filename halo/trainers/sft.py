@@ -359,9 +359,13 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 attn_dev = prepared.get("attention_mask")
                 self._cpu_sft_prep_cache = (
                     labels_dev,
-                    labels_dev._version,
+                    None if labels_dev.is_inference() else labels_dev._version,
                     attn_dev,
-                    attn_dev._version if isinstance(attn_dev, torch.Tensor) else None,
+                    (
+                        None
+                        if (not isinstance(attn_dev, torch.Tensor) or attn_dev.is_inference())
+                        else attn_dev._version
+                    ),
                     active_dev,
                     valid_int,
                     attended_int,
@@ -551,15 +555,17 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         valid_hint = None
         attended_hint = None
         all_ones_mask = False
-        if prep is not None and labels is not None and prep[0] is labels and prep[1] == labels._version:
+        labels_ver = None if (labels is None or labels.is_inference()) else labels._version
+        if prep is not None and labels_ver is not None and prep[0] is labels and prep[1] == labels_ver:
             cached_active = prep[4]
             valid_hint = prep[5]
             attn_now = inputs.get("attention_mask")
-            if (
-                attn_now is prep[2]
-                and isinstance(attn_now, torch.Tensor)
-                and attn_now._version == prep[3]
-            ):
+            attn_ver = (
+                None
+                if (not isinstance(attn_now, torch.Tensor) or attn_now.is_inference())
+                else attn_now._version
+            )
+            if attn_now is prep[2] and attn_ver is not None and attn_ver == prep[3]:
                 attended_hint = prep[6]
                 all_ones_mask = bool(prep[7])
         if cp_shard is not None:

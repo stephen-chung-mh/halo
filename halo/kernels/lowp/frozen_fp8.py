@@ -11,6 +11,7 @@ import torch
 import triton
 import triton.language as tl
 from torch import nn
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from halo.env import env_int, env_str
 from halo.kernels.lowp.quantization import E4M3_MAX
@@ -96,7 +97,7 @@ def _deep_gemm_dense():
 def frozen_fp8_backend(device: torch.device) -> str | None:
     """Select active FP8 backend for ``device``: ``'deepgemm'``, ``'scaled_mm'``, or ``None``."""
     major, _ = _device_sm(device)
-    if major >= 10 and _deep_gemm_dense() is not None:
+    if major == 10 and _deep_gemm_dense() is not None:
         return "deepgemm"
     if major >= 9 and hasattr(torch, "_scaled_mm"):
         return "scaled_mm"
@@ -223,7 +224,10 @@ def cast_1x128_packed_ue8m0(x: torch.Tensor, *, floor: float = 0.0) -> tuple[tor
     ng = triton.cdiv(nb, 4)
     m_aligned = (m + 3) // 4 * 4
     q = torch.empty((m, k), device=x.device, dtype=torch.float8_e4m3fn)
-    sf = torch.empty((ng, m_aligned), device=x.device, dtype=torch.int32).t()[:m, :]
+    sf_full = torch.empty((ng, m_aligned), device=x.device, dtype=torch.int32)
+    if m_aligned != m:
+        sf_full[:, m:].zero_()
+    sf = sf_full.t()[:m, :]
     grid = (triton.cdiv(m, 16), ng)
     _cast_1x128_packed_ue8m0_kernel[grid](
         x,
@@ -282,17 +286,22 @@ class FrozenFP8Weight:
     version_key: tuple
 
 
+def _tensor_version_stamp(tensor: torch.Tensor) -> tuple:
+    if tensor.is_inference():
+        return (object(),)
+    storage = tensor.untyped_storage()
+    return (StorageWeakRef(storage), storage.data_ptr(), tensor.storage_offset(), tensor._version)
+
+
 def frozen_weight_version_key(weight: torch.Tensor, sources: tuple[torch.Tensor, ...] = ()) -> tuple:
-    """Dual-side cache key watching both the packed/target tensor and every underlying source parameter."""
+    """Dual-side cache key watching storage identity, address, and version on target and source tensors."""
     return (
         weight.device,
         weight.dtype,
-        weight.untyped_storage().data_ptr(),
-        weight.storage_offset(),
-        weight._version,
         tuple(weight.shape),
         tuple(weight.stride()),
-        tuple((s.untyped_storage().data_ptr(), s.storage_offset(), s._version) for s in sources),
+        _tensor_version_stamp(weight),
+        tuple(_tensor_version_stamp(s) for s in sources),
     )
 
 
@@ -458,7 +467,10 @@ def fused_swiglu_fwd_fp8_drop(
         else torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype)
     )
     q = torch.empty((rows, inter), device=gate_up.device, dtype=torch.float8_e4m3fn)
-    sf = torch.empty((ng, m_aligned), device=gate_up.device, dtype=torch.int32).t()[:rows, :]
+    sf_full = torch.empty((ng, m_aligned), device=gate_up.device, dtype=torch.int32)
+    if m_aligned != rows:
+        sf_full[:, rows:].zero_()
+    sf = sf_full.t()[:rows, :]
     has_drop = drop_p > 0.0
     seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, gate_up.device)
     _swiglu_fwd_fp8_drop_kernel[(triton.cdiv(rows, 8), ng)](
@@ -497,8 +509,14 @@ def frozen_fp8_mm_nt_prequant(
     """Compute DeepGEMM ``x @ W^T`` directly from caller-quantized ``(aq, asf)`` (``1x128`` packed UE8M0)."""
     dg = _deep_gemm_dense()
     assert dg is not None and w_fp8.data_nt is not None and w_fp8.sf_nt is not None
-    dst = out if out is not None else torch.empty((aq.shape[0], w_fp8.n), device=aq.device, dtype=torch.bfloat16)
+    if aq.shape[0] == 0:
+        return out if out is not None else torch.empty((0, w_fp8.n), device=aq.device, dtype=torch.bfloat16)
+    direct_out = out is not None and out.is_contiguous() and out.dtype == torch.bfloat16
+    dst = out if direct_out else torch.empty((aq.shape[0], w_fp8.n), device=aq.device, dtype=torch.bfloat16)
     dg.fp8_gemm_nt((aq, asf), (w_fp8.data_nt, w_fp8.sf_nt), dst)
+    if out is not None and not direct_out:
+        out.copy_(dst)
+        return out
     return dst
 
 
@@ -606,7 +624,10 @@ def fused_post_norm_res_pre_norm_fp8_fwd(
         if (q_out is not None and q_out.shape[0] >= rows and q_out.shape[1] == hidden)
         else torch.empty((rows, hidden), device=y.device, dtype=torch.float8_e4m3fn)
     )
-    sf = torch.empty((ng, m_aligned), device=y.device, dtype=torch.int32).t()[:rows, :]
+    sf_full = torch.empty((ng, m_aligned), device=y.device, dtype=torch.int32)
+    if m_aligned != rows:
+        sf_full[:, rows:].zero_()
+    sf = sf_full.t()[:rows, :]
     write_drop = h_next_drop_out is not None
     has_drop = write_drop and drop_p > 0.0
     h_drop = h_next_drop_out if write_drop else y
@@ -742,7 +763,10 @@ def fused_attn_sigmoid_gate_fp8_fwd(
         if (q_out is not None and q_out.shape[0] >= rows and q_out.shape[1] == width)
         else torch.empty((rows, width), device=attn_out.device, dtype=torch.float8_e4m3fn)
     )
-    sf = torch.empty((ng, m_aligned), device=attn_out.device, dtype=torch.int32).t()[:rows, :]
+    sf_full = torch.empty((ng, m_aligned), device=attn_out.device, dtype=torch.int32)
+    if m_aligned != rows:
+        sf_full[:, rows:].zero_()
+    sf = sf_full.t()[:rows, :]
     gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
     write_drop = drop_out is not None
     has_drop = write_drop and drop_p > 0.0
@@ -792,15 +816,20 @@ def frozen_fp8_mm_nt(
 ) -> torch.Tensor:
     """Compute ``x @ W^T`` (``[M, K] @ [K, N] -> [M, N]`` BF16) using cached or streamed frozen FP8 weights."""
     m, k = x.shape
+    if m == 0:
+        n_out = w_fp8.n if w_fp8 is not None else raw_w.shape[0]
+        return out if out is not None else torch.empty((0, n_out), device=x.device, dtype=x.dtype)
     min_m_eff = frozen_fp8_min_m() if min_m is None else min_m
     backend = w_fp8.backend if w_fp8 is not None else (frozen_fp8_backend(x.device) if raw_w is not None else None)
     raw_resident = raw_w is not None and raw_w.untyped_storage().nbytes() > 0
+    if not raw_resident and x.stride(1) != 1:
+        x = x.contiguous()
     can_fp8 = (
         backend is not None
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.stride(1) == 1
-        and m >= min_m_eff
+        and (m >= min_m_eff or not raw_resident)
         and (backend != "scaled_mm" or m % 16 == 0 or not raw_resident)
         and (
             (w_fp8 is not None and w_fp8.data_nt is not None)
@@ -820,8 +849,12 @@ def frozen_fp8_mm_nt(
             assert packed is not None
             wq, wsf = packed.data_nt, packed.sf_nt
         aq, asf = cast_1x128_packed_ue8m0(x, floor=1e-4)
-        dst = out if out is not None else torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
+        direct_out = out is not None and out.is_contiguous() and out.dtype == torch.bfloat16
+        dst = out if direct_out else torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
         dg.fp8_gemm_nt((aq, asf), (wq, wsf), dst)
+        if out is not None and not direct_out:
+            out.copy_(dst)
+            return out
         return dst
     if w_fp8 is not None and w_fp8.data_nt is not None:
         wq, wsf = w_fp8.data_nt, w_fp8.sf_nt
@@ -839,10 +872,14 @@ def frozen_fp8_mm_nt(
             return out
         return res
     aq, asf = cast_rowwise_fp8(x)
-    if out is not None:
+    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
         torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
         return out
-    return torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
+    res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 
 def frozen_fp8_mm_nn(
@@ -855,15 +892,20 @@ def frozen_fp8_mm_nn(
 ) -> torch.Tensor:
     """Compute ``dy @ W`` (``[M, N] @ [N, K] -> [M, K]`` BF16) using cached or streamed frozen FP8 weights."""
     m, n = dy.shape
+    if m == 0:
+        k_out = w_fp8.k if w_fp8 is not None else raw_w.shape[1]
+        return out if out is not None else torch.empty((0, k_out), device=dy.device, dtype=dy.dtype)
     min_m_eff = frozen_fp8_min_m() if min_m is None else min_m
     backend = w_fp8.backend if w_fp8 is not None else (frozen_fp8_backend(dy.device) if raw_w is not None else None)
     raw_resident = raw_w is not None and raw_w.untyped_storage().nbytes() > 0
+    if not raw_resident and dy.stride(1) != 1:
+        dy = dy.contiguous()
     can_fp8 = (
         backend is not None
         and dy.is_cuda
         and dy.dtype == torch.bfloat16
         and dy.stride(1) == 1
-        and m >= min_m_eff
+        and (m >= min_m_eff or not raw_resident)
         and (backend != "scaled_mm" or m % 16 == 0 or not raw_resident)
         and (
             (w_fp8 is not None and w_fp8.data_nn is not None)
@@ -883,8 +925,12 @@ def frozen_fp8_mm_nn(
             assert packed is not None
             wq, wsf = packed.data_nn, packed.sf_nn
         aq, asf = cast_1x128_packed_ue8m0(dy, floor=0.0)
-        dst = out if out is not None else torch.empty((m, k), device=dy.device, dtype=torch.bfloat16)
+        direct_out = out is not None and out.is_contiguous() and out.dtype == torch.bfloat16
+        dst = out if direct_out else torch.empty((m, k), device=dy.device, dtype=torch.bfloat16)
         dg.fp8_gemm_nn((aq, asf), (wq, wsf), dst)
+        if out is not None and not direct_out:
+            out.copy_(dst)
+            return out
         return dst
     if w_fp8 is not None and w_fp8.data_nn is not None:
         wq_kn, wsf = w_fp8.data_nn, w_fp8.sf_nn
@@ -899,7 +945,7 @@ def frozen_fp8_mm_nn(
     else:
         aq, asf = cast_rowwise_fp8(dy)
         # Hopper cuBLASLt regresses with out= on wide-K (K=39,936 gate_up bwd); wins on K <= 20,000.
-        if out is not None and n <= 20000:
+        if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16 and n <= 20000:
             torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
             return out
         res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)

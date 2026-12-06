@@ -928,14 +928,22 @@ def lowp_head_ce_and_bwd_chunk(
 
     losses_c = torch.empty(m, device=device, dtype=torch.float32)
     correct_c = torch.empty(m, device=device, dtype=torch.int32) if return_acc else losses_c
+    if m == 0:
+        dx_empty = (
+            dx_out if dx_out is not None else torch.empty((0, hidden_dim), device=device, dtype=torch.bfloat16)
+        )
+        return losses_c, correct_c, dx_empty
     c_target = torch.empty(m, device=device, dtype=torch.float32)
     argmax_idx = torch.empty(m, device=device, dtype=torch.int64)
     c_argmax = torch.empty(m, device=device, dtype=torch.float32)
 
     if plan.bwd_backend == "nvfp4" and plan.nvfp4_bwd is not None:
-        m_pad = _round_up(m, 128)
+        m_pad16 = _round_up(m, 16)
+        m_pad = _round_up(m_pad16, 128)
         k_sf_pad = _round_up(vocab_size // 16, 4)
-        q_nv4 = torch.empty((m, vocab_size // 2), device=device, dtype=torch.uint8)
+        q_nv4 = torch.empty((m_pad16, vocab_size // 2), device=device, dtype=torch.uint8)
+        if m_pad16 != m:
+            q_nv4[m:].zero_()
         sf_nv4 = torch.zeros((m_pad, k_sf_pad), device=device, dtype=torch.float8_e4m3fn)
         s_factor = (0.5 * (l_scale if has_scale else 1.0)) / (6.0 * 448.0)
         if has_inv_denom_ptr:
@@ -981,7 +989,7 @@ def lowp_head_ce_and_bwd_chunk(
             swizzle_a=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
             swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
             output_dtype=torch.bfloat16,
-        )
+        )[:m]
         del q_nv4, sf_nv4
         if dx_out is not None:
             dx_out.copy_(dx_res)
@@ -1029,8 +1037,16 @@ def lowp_head_ce_and_bwd_chunk(
             num_warps=8,
         )
         if m_pad == m:
-            dx_c = dx_out if dx_out is not None else torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
-            dg.fp8_gemm_nn((q_f8, sf_f8), (plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn), dx_c)
+            direct_dx = dx_out is not None and dx_out.is_contiguous() and dx_out.dtype == torch.bfloat16
+            dx_tmp = (
+                dx_out if direct_dx else torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
+            )
+            dg.fp8_gemm_nn((q_f8, sf_f8), (plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn), dx_tmp)
+            if dx_out is not None and not direct_dx:
+                dx_out.copy_(dx_tmp)
+                dx_c = dx_out
+            else:
+                dx_c = dx_tmp
         else:
             dx_pad = torch.empty((m_pad, hidden_dim), device=device, dtype=torch.bfloat16)
             dg.fp8_gemm_nn((q_f8, sf_f8), (plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn), dx_pad)

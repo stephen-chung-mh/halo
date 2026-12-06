@@ -47,6 +47,7 @@ from halo.kernels.lowp.frozen_fp8 import (
 from halo.kernels.lowp.fused_linear_ce_lowp import clear_lowp_head_cache
 from halo.kernels.lowp.nvfp4_adjoint import (
     PackedNvfp4Weight,
+    clear_nvfp4_bwd_cache,
     nvfp4_bwd_enabled,
     nvfp4_bwd_mode,
     nvfp4_bwd_uses,
@@ -123,6 +124,7 @@ from halo.models.remat_planner import (
 from halo.models.static_graph import (
     StaticCompiledDecoderGraph,
     StaticDecoderGraphCache,
+    _tensor_version_safe,
     select_static_graph_overlap_mode,
     static_decoder_graph_enabled,
     static_graph_max_tokens,
@@ -337,6 +339,7 @@ def _restore_layer_bf16_shadow(layer: nn.Module) -> bool:
         return False
     # Release cached GPU FP8/NVFP4 weights before regrowing BF16 storages so restore never peaks at lowp + BF16.
     clear_lowp_head_cache()
+    clear_nvfp4_bwd_cache()
     setattr(layer, _FP8_PACK_ATTR, None)
     setattr(layer, _FP8_BOUND_ATTR, None)
     for st, nbytes, cpu_buf, dev in shadow:
@@ -355,6 +358,7 @@ def _restore_all_bf16_shadows(layers) -> bool:
     if not shadowed:
         return False
     clear_lowp_head_cache()
+    clear_nvfp4_bwd_cache()
     for lyr in shadowed:
         setattr(lyr, _FP8_PACK_ATTR, None)
         setattr(lyr, _FP8_BOUND_ATTR, None)
@@ -3470,9 +3474,7 @@ def _static_bwd_layer(
     _dispatch_dw(_run_db_qkv, d_qkvg)
 
     dh_qkv = torch.empty((tokens, r_q + 2 * r_k), device=grad_out.device, dtype=dt)
-    torch.mm(d_qkvg[:, :q_cols], lc.b_q, out=dh_qkv[:, :r_q])
-    if binding.lora_q.scaling != 1.0:
-        dh_qkv[:, :r_q].mul_(binding.lora_q.scaling)
+    _scaled_mm_into(d_qkvg[:, :q_cols], lc.b_q, binding.lora_q.scaling, dh_qkv[:, :r_q])
     kv_n = d_qkvg.as_strided((2, tokens, k_cols), (k_cols, d_qkvg.stride(0), 1), storage_offset=q_cols)
     dh_kv_view = dh_qkv.as_strided((2, tokens, r_k), (r_k, dh_qkv.stride(0), 1), storage_offset=r_q)
     torch.baddbmm(
@@ -3594,6 +3596,9 @@ def _build_text_model_forward(original):
         **kwargs,
     ):
         def _fallback(reason: str | None = None, *, embeds=None):
+            gc_cached: StaticDecoderGraphCache | None = getattr(self, "_halo_static_graph_cache", None)
+            if gc_cached is not None and gc_cached._graph is not None:
+                gc_cached.clear()
             _restore_all_bf16_shadows(self.layers[: self.config.num_hidden_layers])
             if reason is not None:
                 _log_fused_skip_once(self, reason)
@@ -3665,7 +3670,11 @@ def _build_text_model_forward(original):
         if position_ids is None:
             rot = self.rotary_emb
             inv_f = getattr(rot, "inv_freq", None)
-            inv_ver = (inv_f.data_ptr(), inv_f._version) if isinstance(inv_f, torch.Tensor) else None
+            inv_ver = (
+                (inv_f.data_ptr(), _tensor_version_safe(inv_f))
+                if isinstance(inv_f, torch.Tensor)
+                else None
+            )
             rot_key = (seq_len, hidden_states.device, hidden_states.dtype, inv_ver)
             rot_cached = getattr(rot, "_halo_cos_sin_cache", None)
             if rot_cached is not None and rot_cached[0] == rot_key:
@@ -3679,6 +3688,15 @@ def _build_text_model_forward(original):
 
         b0 = bindings[0]
         tokens = batch * seq_len
+        graph_cache: StaticDecoderGraphCache | None = getattr(self, "_halo_static_graph_cache", None)
+        # Free any mismatched graph pool before regrowing shadowed BF16 weights on shape/mode changes.
+        if (
+            graph_cache is not None
+            and graph_cache._graph is not None
+            and graph_cache._key is not None
+            and (graph_cache._key[0] != batch or graph_cache._key[1] != seq_len or fp8_mode == "off")
+        ):
+            graph_cache.clear()
         if fp8_mode != "off" or any(getattr(lyr, _FP8_SHADOW_ATTR, None) is not None for lyr in layers):
             bindings = _attach_frozen_fp8_packs(
                 layers, bindings, mode=fp8_mode, tokens=tokens, device=hidden_states.device
@@ -3714,7 +3732,24 @@ def _build_text_model_forward(original):
             if b0.fp8 is not None
             else (fp8_mode, nvfp4_bwd_mode(), 0, 0, 0)
         )
-        graph_cache: StaticDecoderGraphCache | None = getattr(self, "_halo_static_graph_cache", None)
+        shared_drop_on = _shared_lora_dropout_enabled()
+        overlap_key = select_static_graph_overlap_mode(hidden_states.device, tokens)
+        layer_weight_sig = tuple(
+            (
+                id(b.fp8),
+                b.w_qkvg.data_ptr(),
+                _tensor_version_safe(b.w_qkvg),
+                b.w_o.data_ptr(),
+                _tensor_version_safe(b.w_o),
+                b.w_gu.data_ptr(),
+                _tensor_version_safe(b.w_gu),
+                b.w_down.data_ptr(),
+                _tensor_version_safe(b.w_down),
+                b.lora_q.a.data_ptr(),
+                b.lora_d.b.data_ptr(),
+            )
+            for b in bindings
+        )
         graph_fast_key = (
             batch,
             seq_len,
@@ -3722,13 +3757,28 @@ def _build_text_model_forward(original):
             hidden_states.device,
             hidden_states.requires_grad,
             len(bindings),
-            b0.w_qkvg.data_ptr(),
-            b0.lora_q.a.data_ptr(),
-            bindings[-1].lora_d.b.data_ptr(),
+            layer_weight_sig,
             fp8_key,
+            (b0.drop_qkv, b0.drop_o, b0.drop_gu, b0.drop_d),
+            (lora_rank, b0.lora_q.scaling, b0.lora_g.scaling),
+            tuple(cos.shape) if cos is not None else None,
+            tuple(sin.shape) if sin is not None else None,
+            attn_impl,
+            shared_drop_on,
+            overlap_key,
         )
-        if (
+        fast_eligible = (
             static_decoder_graph_enabled()
+            and hidden_states.is_cuda
+            and get_global_world_size() == 1
+            and not torch.cuda.is_current_stream_capturing()
+            and shared_drop_on
+            and 1024 <= tokens <= static_graph_max_tokens(hidden_states.device)
+        )
+        if graph_cache is not None:
+            graph_cache.observe_key(graph_fast_key)
+        if (
+            fast_eligible
             and graph_cache is not None
             and graph_cache._graph is not None
             and graph_cache._key == graph_fast_key
@@ -3739,7 +3789,11 @@ def _build_text_model_forward(original):
             seeds_4 = [(s[0], s[3], s[4], s[6]) for s in seeds]
             hidden_states = graph_cache._graph.apply(hidden_states, cos, sin, seeds_4)
             return BaseModelOutputWithPast(last_hidden_state=_apply_final_norm(self, hidden_states), cache=None)
-        if graph_cache is not None and graph_cache._graph is not None and graph_cache._key != graph_fast_key:
+        if (
+            graph_cache is not None
+            and graph_cache._graph is not None
+            and (not fast_eligible or graph_cache._key != graph_fast_key)
+        ):
             graph_cache.clear()
 
         gu_aug_max = max(b.lora_cache.gu_aug_cols for b in bindings)
@@ -4141,6 +4195,7 @@ def _build_text_model_forward(original):
                 if graph_cache is None:
                     graph_cache = StaticDecoderGraphCache()
                     self._halo_static_graph_cache = graph_cache
+                    graph_cache.observe_key(graph_fast_key)
 
                 use_rope_flags = tuple(bool(rope_thetas[i]) for i in range(num_layers))
                 x_mid_tuple = tuple(x_mid_flags)
