@@ -33,14 +33,16 @@ _VALID_MODES = {
 }
 
 _MSE_ALPHAS = (0.72, 0.80, 0.88, 0.94, 1.00)
-_DELAYED_HEADROOM = 4.0
+# Real 60-step 30B cotangent telemetry showed up to ~19-32x consecutive-step amax jumps; 16x covers >99.5% of jumps
+# with zero saturation while preserving >1,790x normal (14,300x subnormal) downward E4M3 dynamic range.
+_DELAYED_HEADROOM = 16.0
 _PACK_CHUNK_ROWS = 2048
 
 _CacheKey = tuple[int, int, tuple[int, int], tuple[int, int], torch.dtype, torch.device]
 
 # Lowercase mutable module caches (Halo convention: UPPER_SNAKE is immutable only).
 _device_support_cache: dict[int, bool] = {}
-_packed_weight_cache: OrderedDict[_CacheKey, _PackedNvfp4Weight] = OrderedDict()
+_packed_weight_cache: OrderedDict[_CacheKey, PackedNvfp4Weight] = OrderedDict()
 _slot_state_cache: dict[_CacheKey, _WeightSlotState] = {}
 _cache_max_entries: list[int | None] = [None]
 _warned_modes: set[str] = set()
@@ -528,7 +530,9 @@ class _WeightSlotState:
 
 
 @dataclass
-class _PackedNvfp4Weight:
+class PackedNvfp4Weight:
+    """Self-contained MSE-packed NVFP4 backward weight payload usable even after BF16 shadow offload."""
+
     owner_ref: weakref.ReferenceType[torch.Tensor]
     owner_version: int
     src_version: int
@@ -539,6 +543,8 @@ class _PackedNvfp4Weight:
     scales_version: int
     global_scale: torch.Tensor
     slot: _WeightSlotState
+    k_dim: int
+    n_dim: int
 
 
 def _cache_key(weight_kn: torch.Tensor) -> _CacheKey:
@@ -579,7 +585,7 @@ def _get_or_init_slot(key: _CacheKey, weight_kn: torch.Tensor, owner: torch.Tens
     return slot
 
 
-def _is_entry_valid(entry: _PackedNvfp4Weight, weight_kn: torch.Tensor, owner: torch.Tensor) -> bool:
+def _is_entry_valid(entry: PackedNvfp4Weight, weight_kn: torch.Tensor, owner: torch.Tensor) -> bool:
     return (
         entry.owner_ref() is owner
         and entry.owner_version == owner._version
@@ -589,7 +595,7 @@ def _is_entry_valid(entry: _PackedNvfp4Weight, weight_kn: torch.Tensor, owner: t
     )
 
 
-def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor) -> _PackedNvfp4Weight:
+def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight:
     """Return cached MSE-optimal NVFP4 payload for frozen ``weight_kn`` (``[K, N]``) with dual-side version checks."""
     key = _cache_key(weight_kn)
     owner = _storage_owner(weight_kn)
@@ -602,7 +608,7 @@ def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor) -> _PackedNvfp4Weight:
     limit = _cache_max_entries[0]
     q_u8, scales, s_glob = pack_nvfp4_weight_mse(weight_kn, global_scale=slot.weight_global_scale)
     q_data = q_u8.view(torch.float4_e2m1fn_x2) if hasattr(torch, "float4_e2m1fn_x2") else q_u8
-    entry = _PackedNvfp4Weight(
+    entry = PackedNvfp4Weight(
         owner_ref=weakref.ref(owner),
         owner_version=int(owner._version),
         src_version=int(weight_kn._version),
@@ -613,6 +619,8 @@ def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor) -> _PackedNvfp4Weight:
         scales_version=int(scales._version),
         global_scale=s_glob,
         slot=slot,
+        k_dim=int(weight_kn.shape[0]),
+        n_dim=int(weight_kn.shape[1]),
     )
     if limit is None or limit > 0:
         _packed_weight_cache[key] = entry
@@ -621,6 +629,20 @@ def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor) -> _PackedNvfp4Weight:
             while len(_packed_weight_cache) > limit:
                 _packed_weight_cache.popitem(last=False)
     return entry
+
+
+def pack_nvfp4_adjoint_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight | None:
+    """Pack eligible ``[K, N]`` BF16 weight into a self-contained :class:`PackedNvfp4Weight` (or ``None`` if ineligible)."""
+    if (
+        weight_kn.dtype != torch.bfloat16
+        or weight_kn.ndim != 2
+        or weight_kn.shape[0] < 32
+        or weight_kn.shape[0] % 32 != 0
+        or weight_kn.shape[1] % 16 != 0
+        or not supports_nvfp4_adjoint(weight_kn.device)
+    ):
+        return None
+    return get_or_pack_nvfp4_weight(weight_kn)
 
 
 def warm_nvfp4_bwd_weights(role_weights: Iterable[tuple[str, torch.Tensor]]) -> int:
@@ -652,6 +674,7 @@ def nvfp4_frozen_bwd_mm(
     weight_kn: torch.Tensor,
     *,
     role: str = "all",
+    packed: PackedNvfp4Weight | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute ``grad_out @ weight_kn`` via native Blackwell NVFP4 when enabled for ``role``, else exact ``torch.mm``."""
@@ -663,22 +686,35 @@ def nvfp4_frozen_bwd_mm(
         return torch.mm(grad_out, weight_kn, out=out)
 
     m_dim, k_dim = int(grad_out.shape[0]), int(grad_out.shape[1])
-    n_dim = int(weight_kn.shape[1])
-    if (
-        grad_out.dtype != torch.bfloat16
-        or weight_kn.dtype != torch.bfloat16
-        or grad_out.device != weight_kn.device
-        or m_dim < 16
-        or k_dim < 32
-        or k_dim % 32 != 0
-        or n_dim % 16 != 0
-    ):
-        return torch.mm(grad_out, weight_kn, out=out)
+    if packed is not None:
+        if (
+            grad_out.dtype != torch.bfloat16
+            or grad_out.device != packed.q_data.device
+            or m_dim < 16
+            or k_dim != packed.k_dim
+            or k_dim < 32
+            or k_dim % 32 != 0
+            or packed.n_dim % 16 != 0
+        ):
+            return torch.mm(grad_out, weight_kn, out=out)
+        entry = packed
+    else:
+        n_dim = int(weight_kn.shape[1])
+        if (
+            grad_out.dtype != torch.bfloat16
+            or weight_kn.dtype != torch.bfloat16
+            or grad_out.device != weight_kn.device
+            or m_dim < 16
+            or k_dim < 32
+            or k_dim % 32 != 0
+            or n_dim % 16 != 0
+        ):
+            return torch.mm(grad_out, weight_kn, out=out)
+        entry = get_or_pack_nvfp4_weight(weight_kn)
 
     if grad_out.stride(1) != 1:
         grad_out = grad_out.contiguous()
 
-    entry = get_or_pack_nvfp4_weight(weight_kn)
     slot = entry.slot
     m_pad = _round_up(m_dim, 128)
     k_sf_pad = _round_up(k_dim // 16, 4)
