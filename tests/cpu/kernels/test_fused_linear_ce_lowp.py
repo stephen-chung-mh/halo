@@ -167,9 +167,14 @@ def test_fused_ce_lowp_mode_parsing_and_auto_coupling(monkeypatch):
     monkeypatch.setattr(lowp_ce, "nvfp4_bwd_enabled", lambda _d: False)
     assert lowp_ce._resolve_effective_mode(dev) == "fp8"
 
+    # Even when NVFP4 backward is active in the decoder, auto keeps 2-spike FP8 on the head to avoid E2M1 tail bias.
     monkeypatch.setattr(lowp_ce, "nvfp4_bwd_enabled", lambda _d: True)
+    assert lowp_ce._resolve_effective_mode(dev) == "fp8"
+
+    monkeypatch.setenv("HALO_FUSED_CE_LOWP", "nvfp4")
     assert lowp_ce._resolve_effective_mode(dev) == "nvfp4"
 
+    monkeypatch.setenv("HALO_FUSED_CE_LOWP", "auto")
     monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "bwd")
     assert lowp_ce._resolve_effective_mode(dev) == "fp8_bwd"
 
