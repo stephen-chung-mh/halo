@@ -1876,18 +1876,15 @@ def _post_attn_pre_ff_norm_fwd(
 def _post_ff_norm_fwd(
     x_mid: torch.Tensor, y_down: torch.Tensor, binding: _LayerBinding,
     fwd_arena: _ForwardTransientArena | None,
-    next_in_norm: tuple[torch.Tensor, float, int | torch.Tensor, float, bool] | None,
+    next_in_norm: tuple[torch.Tensor, float, int | torch.Tensor, float, bool, bool] | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if fwd_arena is not None and next_in_norm is not None:
-        next_w_in, next_eps_in, next_seed_q, next_drop_qkv, next_shared_qkv = next_in_norm
+        next_w_in, next_eps_in, next_seed_q, next_drop_qkv, next_shared_qkv, next_can_rowfp8 = next_in_norm
         next_use_h1_dual = (
             next_shared_qkv and next_drop_qkv > 0.0
             and fwd_arena.h1_drop_disjoint_from_ydown and not fwd_arena.y_down_disjoint
         )
         next_h1_drop = fwd_arena.h1_drop if next_use_h1_dual else None
-        want_h1_rowfp8 = _can_hopper_rowfp8(
-            binding, x_mid.shape[0], x_mid.shape[1], "qkvg", x_mid.device, x_mid.dtype
-        )
         h1_row_fp8 = (
             _alloc_rowfp8_buf(
                 x_mid.shape[0],
@@ -1896,7 +1893,7 @@ def _post_ff_norm_fwd(
                 alias_buf=(fwd_arena.h1 if next_use_h1_dual else None),
                 forbidden=(x_mid, y_down, next_h1_drop, fwd_arena.qkvg),
             )
-            if want_h1_rowfp8
+            if next_can_rowfp8
             else None
         )
         x_out, h1_next, rstd_post_ff, rstd_in_next = fused_post_norm_res_pre_norm_fwd(
@@ -1988,7 +1985,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         resident_tiles: tuple[int, ...] = (),
         int8_resident_tiles: bool = False,
         save_tier1_lora_h: bool = True,
-        next_in_norm: tuple[torch.Tensor, float, int, float, bool] | None = None,
+        next_in_norm: tuple[torch.Tensor, float, int, float, bool, bool] | None = None,
     ) -> torch.Tensor:
         batch, seq_len, hidden = x.shape
         tokens = batch * seq_len
@@ -3259,7 +3256,7 @@ def _static_fwd_layer(
     cos: torch.Tensor | None, sin: torch.Tensor | None,
     layer_seeds: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     fwd_arena: _ForwardTransientArena, *, save_x_mid: bool, invert_post_ff: bool,
-    next_in_norm: tuple[torch.Tensor, float, torch.Tensor, float, bool] | None,
+    next_in_norm: tuple[torch.Tensor, float, torch.Tensor, float, bool, bool] | None,
 ) -> tuple[torch.Tensor, _StaticLayerSaves]:
     batch, seq_len, hidden = x.shape
     tokens, dt, lc, inter = batch * seq_len, x.dtype, binding.lora_cache, binding.inter_dim
@@ -3822,6 +3819,13 @@ def _build_text_model_forward(original):
             hidden_states.device,
             hidden_states.requires_grad,
             len(bindings),
+            tuple(cos.shape) if cos is not None else None,
+            tuple(sin.shape) if sin is not None else None,
+            b0.drop_qkv,
+            b0.drop_o,
+            b0.drop_gu,
+            b0.drop_d,
+            any_drop,
             b0.w_qkvg.data_ptr(),
             b0.lora_q.a.data_ptr(),
             bindings[-1].lora_d.b.data_ptr(),
@@ -4261,7 +4265,8 @@ def _build_text_model_forward(original):
                             l_seeds = tuple(seeds_dev[li, j] for j in range(4))
                             if li + 1 < num_layers:
                                 nb = bindings[li + 1]
-                                nxt = (nb.w_in, nb.eps_in, seeds_dev[li + 1, 0], nb.drop_qkv, True)
+                                n_rfp8 = _can_hopper_rowfp8(nb, tokens, hidden, "qkvg", x_in.device, x_in.dtype)
+                                nxt = (nb.w_in, nb.eps_in, seeds_dev[li + 1, 0], nb.drop_qkv, True, n_rfp8)
                             else:
                                 nxt = None
                             cur, sv = _static_fwd_layer(
@@ -4339,7 +4344,8 @@ def _build_text_model_forward(original):
             if fwd_arena is not None and i + 1 < num_layers:
                 nb = bindings[i + 1]
                 ns = seeds[i + 1]
-                next_in_norm = (nb.w_in, nb.eps_in, ns[0], nb.drop_qkv, ns[0] == ns[1] == ns[2])
+                n_rfp8 = _can_hopper_rowfp8(nb, tokens, hidden, "qkvg", hidden_states.device, hidden_states.dtype)
+                next_in_norm = (nb.w_in, nb.eps_in, ns[0], nb.drop_qkv, ns[0] == ns[1] == ns[2], n_rfp8)
             else:
                 next_in_norm = None
             hidden_states = _MuseGlimmerFusedLayerFn.apply(

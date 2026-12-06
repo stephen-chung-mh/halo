@@ -202,8 +202,10 @@ class StaticCompiledDecoderGraph:
         self.overlap_mode = overlap_mode
         self.needs_dx_in = needs_dx_in
         self.in_flight = False
-        self._last_cos_key: tuple | None = None
-        self._last_sin_key: tuple | None = None
+        self._last_cos_ref: weakref.ReferenceType[torch.Tensor] | None = None
+        self._last_cos_ver: int | None = None
+        self._last_sin_ref: weakref.ReferenceType[torch.Tensor] | None = None
+        self._last_sin_ver: int | None = None
 
         self.grad_slab = StaticGradSlab(params)
         self.grad_anchor = torch.zeros((1,), device=device, dtype=dtype, requires_grad=True)
@@ -311,15 +313,21 @@ class StaticCompiledDecoderGraph:
         seeds_2d: Sequence[Sequence[int]],
     ) -> None:
         if self.static_cos is not None and cos is not None:
-            ckey = (cos.data_ptr(), cos._version)
-            if ckey != self._last_cos_key:
+            same_cos = (
+                self._last_cos_ref is not None and self._last_cos_ref() is cos and self._last_cos_ver == cos._version
+            )
+            if not same_cos:
                 self.static_cos.copy_(cos)
-                self._last_cos_key = ckey
+                self._last_cos_ref = weakref.ref(cos)
+                self._last_cos_ver = cos._version
         if self.static_sin is not None and sin is not None:
-            skey = (sin.data_ptr(), sin._version)
-            if skey != self._last_sin_key:
+            same_sin = (
+                self._last_sin_ref is not None and self._last_sin_ref() is sin and self._last_sin_ver == sin._version
+            )
+            if not same_sin:
                 self.static_sin.copy_(sin)
-                self._last_sin_key = skey
+                self._last_sin_ref = weakref.ref(sin)
+                self._last_sin_ver = sin._version
         if self.seeds_per_layer > 0:
             self.static_seeds_host.copy_(torch.tensor(seeds_2d, dtype=torch.int32))
             self.static_seeds_dev.copy_(self.static_seeds_host, non_blocking=self.device.type == "cuda")
