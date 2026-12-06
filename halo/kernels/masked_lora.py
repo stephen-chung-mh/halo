@@ -14,6 +14,32 @@ import triton.language as tl
 
 _DROP_BLOCK = 4096
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
+_dummy_seed_cache: dict[torch.device, torch.Tensor] = {}
+
+
+def split_drop_seed(seed: int | torch.Tensor, device: torch.device) -> tuple[int, torch.Tensor, bool]:
+    """Normalize an eager Python int or CUDA-Graph device int32 scalar tensor into ``(seed_i, seed_ptr, has_ptr)``."""
+    if isinstance(seed, torch.Tensor):
+        return 0, seed, True
+    dummy = _dummy_seed_cache.get(device)
+    if dummy is None:
+        dummy = torch.zeros((1,), device=device, dtype=torch.int32)
+        _dummy_seed_cache[device] = dummy
+    return int(seed) & 0x7FFFFFFF, dummy, False
+
+
+def scalar_seed_int(seed: int | torch.Tensor) -> int:
+    """Resolve a CPU/eager seed to a masked 31-bit Python int."""
+    val = int(seed.item()) if isinstance(seed, torch.Tensor) else int(seed)
+    return val & 0x7FFFFFFF
+
+
+@triton.jit
+def resolve_seed_u32(seed_val, seed_ptr, HAS_SEED_PTR: tl.constexpr):
+    """Read per-step dropout seed from device memory inside CUDA Graphs or use immediate scalar in eager mode."""
+    if HAS_SEED_PTR:
+        return tl.load(seed_ptr).to(tl.uint32)
+    return seed_val.to(tl.uint32)
 
 
 def drop_threshold_u32(drop_p: float) -> int:

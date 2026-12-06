@@ -96,6 +96,13 @@ from halo.models.remat_planner import (
     resolve_x_mid_retention,
     used_tier_bytes,
 )
+from halo.models.static_graph import (
+    StaticCompiledDecoderGraph,
+    StaticDecoderGraphCache,
+    select_static_graph_overlap_mode,
+    static_decoder_graph_enabled,
+    static_graph_max_tokens,
+)
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.models.vmm_compaction import has_preallocated_opt_slabs
 from halo.runtime.ranks import get_global_world_size
@@ -509,20 +516,28 @@ def _add_dropped_mm_(
     fused_add_dropout_mm_(dst, dh, a_mat, drop_p, seed, base_row=base_row, scratch=scratch)
 
 
+def _same_seed(*seeds) -> bool:
+    """Compare eager int seeds by value or CUDA-Graph device scalar seed tensors by identity (0 GPU ops)."""
+    s0 = seeds[0]
+    if isinstance(s0, torch.Tensor):
+        return all(s is s0 for s in seeds[1:])
+    return all(s == s0 for s in seeds[1:])
+
+
 def _qkv_lora_forward(
     h1: torch.Tensor,
     binding: _LayerBinding,
     q_cols: int,
     k_cols: int,
     *,
-    seeds_qkv: tuple[int, int, int] = (0, 0, 0),
+    seeds_qkv: tuple = (0, 0, 0),
     inplace_h1: bool = False,
     h1_dropped: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     lc = binding.lora_cache
     qkvg = torch.mm(h1, binding.w_qkvg.t(), out=out)
-    if binding.drop_qkv <= 0.0 or (seeds_qkv[0] == seeds_qkv[1] == seeds_qkv[2]):
+    if binding.drop_qkv <= 0.0 or _same_seed(*seeds_qkv):
         if h1_dropped is not None:
             h1_d = h1_dropped
         else:
@@ -577,7 +592,7 @@ def _gu_lora_forward(
     if lc.w_gu_aug is not None and h2.shape[1] == hidden + lc.gu_aug_cols:
         r_g = lc.a_g.shape[0]
         h2_view = h2[:, :hidden]
-        if binding.drop_gu <= 0.0 or (seeds_gu[0] == seeds_gu[1]):
+        if binding.drop_gu <= 0.0 or _same_seed(*seeds_gu):
             if h2_dropped is not None:
                 if not h2_dropped.is_cuda and h2_dropped.dtype == torch.bfloat16:
                     h2[:, hidden:].copy_(torch.mm(h2_dropped.float(), lc.a_gu_cat.float().t()).to(h2.dtype))
@@ -615,7 +630,7 @@ def _gu_lora_forward(
         return gate_up, None, None
 
     gate_up = torch.mm(h2, binding.w_gu.t(), out=out)
-    if binding.drop_gu <= 0.0 or (seeds_gu[0] == seeds_gu[1]):
+    if binding.drop_gu <= 0.0 or _same_seed(*seeds_gu):
         if h2_dropped is not None:
             h2_d = h2_dropped
         else:
@@ -676,7 +691,7 @@ def _gu_lora_and_swiglu_forward(
         return gate_up, swiglu_out, h_g, h_u
 
     gate_up = torch.mm(h2, binding.w_gu.t(), out=out)
-    if binding.drop_gu <= 0.0 or (seeds_gu[0] == seeds_gu[1]):
+    if binding.drop_gu <= 0.0 or _same_seed(*seeds_gu):
         if h2_dropped is not None:
             h2_d = h2_dropped
         else:
@@ -2419,6 +2434,577 @@ def run_fused_decoder_layer(
     )
 
 
+@dataclass
+class _StaticLayerSaves:
+    x_in: torch.Tensor
+    rstd_in: torch.Tensor
+    q_rot: torch.Tensor
+    k_rot: torch.Tensor
+    v_out: torch.Tensor
+    q_rstd: torch.Tensor
+    k_rstd: torch.Tensor
+    attn_out: torch.Tensor
+    attn_lse: torch.Tensor
+    gate_pre: torch.Tensor
+    h_q: torch.Tensor
+    h_k: torch.Tensor
+    h_v: torch.Tensor
+    h_o: torch.Tensor
+    y_o: torch.Tensor
+    x_mid: torch.Tensor | None
+    rstd_post_attn: torch.Tensor
+    rstd_pre_ff: torch.Tensor
+    gate_up: torch.Tensor
+    h_g: torch.Tensor
+    h_u: torch.Tensor
+    h_d: torch.Tensor
+    down_state: torch.Tensor
+    rstd_post_ff: torch.Tensor
+    invert_post_ff: bool
+
+
+def _static_fwd_layer(
+    x: torch.Tensor,
+    binding: _LayerBinding,
+    attn_fn: _DirectFlashAttn3 | _DirectFlashAttn4,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    layer_seeds: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    fwd_arena: _ForwardTransientArena,
+    *,
+    save_x_mid: bool,
+    invert_post_ff: bool,
+    next_in_norm: tuple[torch.Tensor, float, torch.Tensor, float] | None,
+) -> tuple[torch.Tensor, _StaticLayerSaves]:
+    batch, seq_len, hidden = x.shape
+    tokens = batch * seq_len
+    dt = x.dtype
+    lc = binding.lora_cache
+    q_cols = binding.n_q_heads * binding.head_dim
+    k_cols = binding.n_kv_heads * binding.head_dim
+    inter = binding.inter_dim
+    seed_qkv, seed_o, seed_gu, seed_d = layer_seeds
+    x_2d = x.reshape(tokens, hidden)
+    window_size = _layer_window_size(binding.sliding_window, seq_len)
+    is_bw = _is_blackwell(x.device)
+
+    prefetched = fwd_arena.prefetched_h1
+    if prefetched is not None:
+        fwd_arena.prefetched_h1 = None
+        h1, h1_drop_pre, rstd_in = prefetched
+        use_h1_dual = h1_drop_pre is not None
+    else:
+        use_h1_dual = fwd_arena.h1_drop is not None and binding.drop_qkv > 0.0
+        h1_drop_pre = fwd_arena.h1_drop if use_h1_dual else None
+        h1, rstd_in = centered_rmsnorm_fwd(
+            x_2d,
+            binding.w_in,
+            binding.eps_in,
+            out=fwd_arena.h1,
+            drop_out=h1_drop_pre,
+            drop_p=(binding.drop_qkv if use_h1_dual else 0.0),
+            drop_seed=seed_qkv,
+        )
+    qkvg, h_q, h_k, h_v = _qkv_lora_forward(
+        h1,
+        binding,
+        q_cols,
+        k_cols,
+        seeds_qkv=(seed_qkv, seed_qkv, seed_qkv),
+        inplace_h1=not use_h1_dual,
+        h1_dropped=h1_drop_pre,
+        out=fwd_arena.qkvg,
+    )
+    q_rot, k_rot, v_out, q_rstd, k_rstd = fused_qkv_qk_norm_scale_rope_fwd(
+        qkvg,
+        cos,
+        sin,
+        batch=batch,
+        seq_len=seq_len,
+        n_q_heads=binding.n_q_heads,
+        n_kv_heads=binding.n_kv_heads,
+        head_dim=binding.head_dim,
+        qk_eps=binding.qk_eps,
+        qk_scale=binding.qk_scale,
+    )
+    attn_out, attn_lse = attn_fn.forward(q_rot, k_rot, v_out, binding.attn_scaling, window_size)
+    attn_out_2d = attn_out.reshape(tokens, q_cols)
+
+    use_o_aug = lc.w_o_aug is not None and (tokens >= 2048 or not is_bw)
+    gated_dst = fwd_arena.gated_aug[:, :q_cols] if use_o_aug else fwd_arena.gated_attn
+    use_o_dual = (
+        fwd_arena.o_drop_buf is not None
+        and fwd_arena.o_drop_disjoint_from_qkvg
+        and binding.drop_o > 0.0
+    )
+    o_dual_buf = fwd_arena.o_drop_buf if use_o_dual else None
+    gated_attn, gate_pre = fused_attn_sigmoid_gate_fwd(
+        attn_out_2d,
+        qkvg[:, q_cols + 2 * k_cols :],
+        save_gate=True,
+        gated_out=gated_dst,
+        drop_out=o_dual_buf,
+        drop_p=(binding.drop_o if use_o_dual else 0.0),
+        drop_seed=seed_o,
+    )
+    if use_o_aug:
+        if o_dual_buf is not None:
+            torch.mm(o_dual_buf, lc.a_o.t(), out=fwd_arena.gated_aug[:, q_cols:])
+        else:
+            fused_drop_mm_fwd(
+                gated_attn,
+                lc.a_o,
+                binding.drop_o,
+                seed_o,
+                inplace_x=False,
+                out=fwd_arena.gated_aug[:, q_cols:],
+                drop_buf=fwd_arena.o_drop_buf,
+            )
+        y_o = torch.mm(fwd_arena.gated_aug, lc.w_o_aug.t())
+        h_o = fwd_arena.gated_aug[:, q_cols:].clone()
+    else:
+        y_o = torch.mm(gated_attn, binding.w_o.t())
+        if o_dual_buf is not None:
+            h_o = torch.mm(o_dual_buf, lc.a_o.t())
+        else:
+            h_o = fused_drop_mm_fwd(gated_attn, lc.a_o, binding.drop_o, seed_o, inplace_x=True)
+        fused_lora_b_add_(y_o, h_o, lc.b_o, binding.lora_o.scaling)
+
+    use_gu_aug = lc.w_gu_aug is not None and fwd_arena.gu_aug_cols == lc.gu_aug_cols
+    use_h2_dual = (
+        fwd_arena.h2_drop_full is not None
+        and binding.drop_gu > 0.0
+        and (not use_gu_aug or not is_bw or tokens <= 4096)
+    )
+    h2_dual_buf = fwd_arena.h2_drop_full if use_h2_dual else None
+    x_mid, h2, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fwd(
+        x_2d,
+        y_o,
+        binding.w_post_attn,
+        binding.eps_post_attn,
+        binding.w_pre_ff,
+        binding.eps_pre_ff,
+        write_x_mid=True,
+        x_mid_out=(None if save_x_mid else fwd_arena.x_mid),
+        h_next_out=fwd_arena.h2,
+        h_next_drop_out=h2_dual_buf,
+        drop_p=(binding.drop_gu if use_h2_dual else 0.0),
+        drop_seed=seed_gu,
+    )
+    h2_in = fwd_arena.h2_aug if use_gu_aug else h2
+    gate_up, swiglu_out, h_g, h_u = _gu_lora_and_swiglu_forward(
+        h2_in,
+        binding,
+        inter,
+        seeds_gu=(seed_gu, seed_gu),
+        sw_out=fwd_arena.sw_buf[:tokens],
+        inplace_h2=(not use_gu_aug and not use_h2_dual),
+        h2_drop_buf=fwd_arena.h2_drop,
+        h2_dropped=h2_dual_buf,
+        need_h=True,
+    )
+    y_down = fwd_arena.y_down if invert_post_ff else torch.empty((tokens, hidden), device=x.device, dtype=dt)
+    torch.mm(swiglu_out, binding.w_down.t(), out=y_down)
+    h_d = fused_drop_mm_fwd(swiglu_out, lc.a_d, binding.drop_d, seed_d, inplace_x=True)
+    fused_lora_b_add_(y_down, h_d, lc.b_d, binding.lora_d.scaling)
+
+    if next_in_norm is not None:
+        next_w_in, next_eps_in, next_seed_qkv, next_drop_qkv = next_in_norm
+        next_use_h1_dual = (
+            next_drop_qkv > 0.0 and fwd_arena.h1_drop_disjoint_from_ydown and not fwd_arena.y_down_disjoint
+        )
+        next_h1_drop = fwd_arena.h1_drop if next_use_h1_dual else None
+        x_out, h1_next, rstd_post_ff, rstd_in_next = fused_post_norm_res_pre_norm_fwd(
+            x_mid,
+            y_down,
+            binding.w_post_ff,
+            binding.eps_post_ff,
+            next_w_in,
+            next_eps_in,
+            write_x_mid=True,
+            h_next_out=fwd_arena.h1,
+            h_next_drop_out=next_h1_drop,
+            drop_p=(next_drop_qkv if next_use_h1_dual else 0.0),
+            drop_seed=next_seed_qkv,
+        )
+        fwd_arena.prefetched_h1 = (h1_next, next_h1_drop, rstd_in_next)
+    else:
+        x_out, rstd_post_ff = fused_post_norm_res_fwd(x_mid, y_down, binding.w_post_ff, binding.eps_post_ff)
+
+    assert gate_pre is not None and h_g is not None and h_u is not None
+    save = _StaticLayerSaves(
+        x_in=x_2d,
+        rstd_in=rstd_in,
+        q_rot=q_rot,
+        k_rot=k_rot,
+        v_out=v_out,
+        q_rstd=q_rstd,
+        k_rstd=k_rstd,
+        attn_out=attn_out,
+        attn_lse=attn_lse,
+        gate_pre=gate_pre,
+        h_q=h_q,
+        h_k=h_k,
+        h_v=h_v,
+        h_o=h_o,
+        y_o=y_o,
+        x_mid=(x_mid if save_x_mid else None),
+        rstd_post_attn=rstd_post_attn,
+        rstd_pre_ff=rstd_pre_ff,
+        gate_up=gate_up,
+        h_g=h_g,
+        h_u=h_u,
+        h_d=h_d,
+        down_state=(x_out if invert_post_ff else y_down),
+        rstd_post_ff=rstd_post_ff,
+        invert_post_ff=invert_post_ff,
+    )
+    return x_out.view(batch, seq_len, hidden), save
+
+
+def _static_bwd_layer(
+    grad_out: torch.Tensor,
+    save: _StaticLayerSaves,
+    binding: _LayerBinding,
+    attn_fn: _DirectFlashAttn3 | _DirectFlashAttn4,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    layer_seeds: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    *,
+    dw_stream: torch.cuda.Stream | None,
+    overlap_mode: str,
+    needs_dx: bool,
+) -> torch.Tensor | None:
+    batch, seq_len, hidden = grad_out.shape
+    tokens = batch * seq_len
+    dt = grad_out.dtype
+    lc = binding.lora_cache
+    q_cols = binding.n_q_heads * binding.head_dim
+    k_cols = binding.n_kv_heads * binding.head_dim
+    inter = binding.inter_dim
+    r_q, r_k = lc.a_q.shape[0], lc.a_k.shape[0]
+    r_g = lc.a_g.shape[0]
+    seed_qkv, seed_o, seed_gu, seed_d = layer_seeds
+    dx_out = grad_out.reshape(tokens, hidden)
+    is_bw = _is_blackwell(grad_out.device)
+    window_size = _layer_window_size(binding.sliding_window, seq_len)
+    main_stream = torch.cuda.current_stream(grad_out.device)
+
+    def _acc_mm(dst: torch.Tensor, lhs: torch.Tensor, rhs: torch.Tensor, alpha: float = 1.0) -> None:
+        dst.addmm_(lhs, rhs, beta=1.0, alpha=alpha)
+
+    if save.x_mid is not None:
+        x_mid_val = save.x_mid
+    else:
+        x_mid_val, _ = fused_post_norm_res_pre_norm_recompute(
+            save.x_in,
+            save.y_o,
+            binding.w_post_attn,
+            save.rstd_post_attn,
+            binding.w_pre_ff,
+            save.rstd_pre_ff,
+            write_h_next=False,
+        )
+
+    # 1. Post-FF RMSNorm + MLP backward (overwrite save.gate_up in place -> 0 d_gate_up alloc!)
+    d_y_down = centered_rmsnorm_bwd_dx(
+        dx_out,
+        save.down_state,
+        binding.w_post_ff,
+        save.rstd_post_ff,
+        residual=(x_mid_val if save.invert_post_ff else None),
+    )
+    d_swiglu = torch.mm(d_y_down, binding.w_down)
+    d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
+    _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
+    d_gate_up = fused_swiglu_packed_bwd_with_out(
+        save.gate_up,
+        d_swiglu,
+        write_swiglu_inplace=True,
+        inplace_gate_up=True,
+        drop_p=binding.drop_d,
+        drop_seed=seed_d,
+    )
+
+    keep_until_join: list[torch.Tensor] = []
+    capturing = torch.cuda.is_current_stream_capturing()
+
+    def _protect_dw(*tensors: torch.Tensor) -> None:
+        keep_until_join.extend(tensors)
+
+    def _release_dw_temps() -> None:
+        if not capturing and dw_stream is not None:
+            dw_stream.synchronize()
+        keep_until_join.clear()
+
+    if dw_stream is not None and overlap_mode == "all":
+        _protect_dw(d_h_d, d_swiglu, d_y_down)
+        ev_down = torch.cuda.Event()
+        ev_down.record(main_stream)
+        with torch.cuda.stream(dw_stream):
+            dw_stream.wait_event(ev_down)
+            _acc_mm(binding.lora_d.a.grad, d_h_d.t(), d_swiglu)
+            _acc_mm(binding.lora_d.b.grad, d_y_down.t(), save.h_d, binding.lora_d.scaling)
+    else:
+        _acc_mm(binding.lora_d.a.grad, d_h_d.t(), d_swiglu)
+        _acc_mm(binding.lora_d.b.grad, d_y_down.t(), save.h_d, binding.lora_d.scaling)
+
+    use_gu_adjoint = lc.w_gu_aug is not None and tokens <= 4096
+    if use_gu_adjoint:
+        d_h2_aug = torch.mm(d_gate_up, lc.w_gu_aug)
+        d_h2 = d_h2_aug[:, :hidden]
+        dh_gu = d_h2_aug[:, hidden:]
+    else:
+        d_h2 = torch.mm(d_gate_up, binding.w_gu)
+        dy_n = d_gate_up.as_strided((2, tokens, inter), (inter, d_gate_up.stride(0), 1))
+        dh_gu = torch.empty((tokens, 2 * r_g), device=grad_out.device, dtype=dt)
+        dh_view = dh_gu.as_strided((2, tokens, r_g), (r_g, 2 * r_g, 1))
+        if lc.b_gu_scaled_view is not None:
+            torch.bmm(dy_n, lc.b_gu_scaled_view, out=dh_view)
+        else:
+            b_gu_b = torch.stack((lc.b_g, lc.b_u), dim=0)
+            torch.baddbmm(_zero_1x1x1(d_gate_up.device, dt), dy_n, b_gu_b, beta=0.0, alpha=binding.lora_g.scaling, out=dh_view)
+
+    def _run_db_gu() -> None:
+        dy_t = d_gate_up.as_strided((2, inter, tokens), (inter, 1, d_gate_up.stride(0)))
+        if (
+            save.h_g.untyped_storage().data_ptr() == save.h_u.untyped_storage().data_ptr()
+            and save.h_u.storage_offset() == save.h_g.storage_offset() + r_g
+            and save.h_g.stride(0) == save.h_u.stride(0)
+            and save.h_g.stride(1) == 1
+            and save.h_u.stride(1) == 1
+        ):
+            h_pair = save.h_g.as_strided(
+                (2, tokens, r_g), (r_g, save.h_g.stride(0), 1), storage_offset=save.h_g.storage_offset()
+            )
+        else:
+            h_pair = torch.stack((save.h_g, save.h_u), dim=0)
+        db_pair = torch.baddbmm(
+            _zero_1x1x1(d_gate_up.device, dt), dy_t, h_pair, beta=0.0, alpha=binding.lora_g.scaling
+        )
+        binding.lora_g.b.grad.add_(db_pair[0])
+        binding.lora_u.b.grad.add_(db_pair[1])
+
+    if dw_stream is not None and overlap_mode == "all":
+        _protect_dw(d_gate_up)
+        ev_gu = torch.cuda.Event()
+        ev_gu.record(main_stream)
+        with torch.cuda.stream(dw_stream):
+            dw_stream.wait_event(ev_gu)
+            _run_db_gu()
+    else:
+        _run_db_gu()
+
+    _add_dropped_mm_(d_h2, dh_gu, lc.a_gu_cat, binding.drop_gu, seed_gu)
+
+    # 2. Sandwich backward with in-place h2_drop
+    d_x_mid, d_y_o = fused_sandwich_bwd(
+        d_h2,
+        dx_out,
+        x_mid_val,
+        save.y_o,
+        binding.w_pre_ff,
+        save.rstd_pre_ff,
+        binding.w_post_attn,
+        save.rstd_post_attn,
+        h_pre_drop_out=d_h2,
+        drop_p=binding.drop_gu,
+        drop_seed=seed_gu,
+    )
+
+    def _run_da_gu() -> None:
+        d_a_gu = torch.mm(dh_gu.t(), d_h2)
+        binding.lora_g.a.grad.add_(d_a_gu[:r_g])
+        binding.lora_u.a.grad.add_(d_a_gu[r_g:])
+
+    if dw_stream is not None and overlap_mode == "all":
+        _protect_dw(dh_gu, d_h2)
+        ev_h2 = torch.cuda.Event()
+        ev_h2.record(main_stream)
+        with torch.cuda.stream(dw_stream):
+            dw_stream.wait_event(ev_h2)
+            _run_da_gu()
+    else:
+        _run_da_gu()
+
+    # 3. o_proj + sigmoid gate backward
+    use_o_adjoint = lc.w_o_aug is not None and (tokens <= 4096 or not is_bw)
+    if use_o_adjoint:
+        d_gated_aug = torch.mm(d_y_o, lc.w_o_aug)
+        d_gated = d_gated_aug[:, :q_cols]
+        d_h_o = d_gated_aug[:, q_cols:]
+    else:
+        d_gated = torch.mm(d_y_o, binding.w_o)
+        d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
+    _add_dropped_mm_(d_gated, d_h_o, lc.a_o, binding.drop_o, seed_o)
+
+    d_qkvg = torch.empty((tokens, q_cols + 2 * k_cols + q_cols), device=grad_out.device, dtype=dt)
+    d_attn_2d = fused_attn_sigmoid_gate_bwd(
+        d_gated,
+        save.attn_out.reshape(tokens, q_cols),
+        save.gate_pre,
+        d_qkvg[:, q_cols + 2 * k_cols :],
+        recompute_gated_inplace=True,
+        drop_p=binding.drop_o,
+        drop_seed=seed_o,
+    )
+
+    ev_o_done = None
+    if dw_stream is not None and overlap_mode in ("attn_only", "all"):
+        _protect_dw(d_y_o, d_h_o, d_gated)
+        ev_o = torch.cuda.Event()
+        ev_o.record(main_stream)
+        ev_o_done = torch.cuda.Event()
+        with torch.cuda.stream(dw_stream):
+            dw_stream.wait_event(ev_o)
+            _acc_mm(binding.lora_o.b.grad, d_y_o.t(), save.h_o, binding.lora_o.scaling)
+            _acc_mm(binding.lora_o.a.grad, d_h_o.t(), d_gated)
+            ev_o_done.record(dw_stream)
+    else:
+        _acc_mm(binding.lora_o.b.grad, d_y_o.t(), save.h_o, binding.lora_o.scaling)
+        _acc_mm(binding.lora_o.a.grad, d_h_o.t(), d_gated)
+
+    # 4. FlashAttention-4/3 backward + QK-norm/RoPE backward
+    d_attn_4d = d_attn_2d.view(batch, seq_len, binding.n_q_heads, binding.head_dim)
+    dq_rot, dk_rot, dv_out = attn_fn.backward(
+        d_attn_4d, save.q_rot, save.k_rot, save.v_out, save.attn_out, save.attn_lse, binding.attn_scaling, window_size
+    )
+    if ev_o_done is not None and overlap_mode == "attn_only":
+        main_stream.wait_event(ev_o_done)
+        _release_dw_temps()
+    fused_qkv_qk_norm_scale_rope_bwd(
+        dq_rot, dk_rot, dv_out, save.q_rot, save.k_rot, save.q_rstd, save.k_rstd, cos, sin, d_qkvg, qk_scale=binding.qk_scale
+    )
+
+    # 5. QKV LoRA backward + input_layernorm backward
+    def _run_db_qkv() -> None:
+        _acc_mm(binding.lora_q.b.grad, d_qkvg[:, :q_cols].t(), save.h_q, binding.lora_q.scaling)
+        kv_t = d_qkvg.as_strided((2, k_cols, tokens), (k_cols, 1, d_qkvg.stride(0)), storage_offset=q_cols)
+        h_kv_b = save.h_k.as_strided(
+            (2, tokens, r_k), (r_k, save.h_k.stride(0), 1), storage_offset=save.h_k.storage_offset()
+        )
+        db_kv = torch.baddbmm(
+            _zero_1x1x1(d_qkvg.device, dt), kv_t, h_kv_b, beta=0.0, alpha=binding.lora_k.scaling
+        )
+        binding.lora_k.b.grad.add_(db_kv[0])
+        binding.lora_v.b.grad.add_(db_kv[1])
+
+    if dw_stream is not None and overlap_mode == "all":
+        _protect_dw(d_qkvg)
+        ev_qkv = torch.cuda.Event()
+        ev_qkv.record(main_stream)
+        with torch.cuda.stream(dw_stream):
+            dw_stream.wait_event(ev_qkv)
+            _run_db_qkv()
+    else:
+        _run_db_qkv()
+
+    dh_qkv = torch.empty((tokens, r_q + 2 * r_k), device=grad_out.device, dtype=dt)
+    torch.mm(d_qkvg[:, :q_cols], lc.b_q, out=dh_qkv[:, :r_q])
+    if binding.lora_q.scaling != 1.0:
+        dh_qkv[:, :r_q].mul_(binding.lora_q.scaling)
+    kv_n = d_qkvg.as_strided((2, tokens, k_cols), (k_cols, d_qkvg.stride(0), 1), storage_offset=q_cols)
+    dh_kv_view = dh_qkv.as_strided((2, tokens, r_k), (r_k, dh_qkv.stride(0), 1), storage_offset=r_q)
+    torch.baddbmm(
+        _zero_1x1x1(d_qkvg.device, dt), kv_n, lc.b_kv_pair, beta=0.0, alpha=binding.lora_k.scaling, out=dh_kv_view
+    )
+
+    dx_in = None
+    if is_bw and needs_dx and binding.drop_qkv > 0.0:
+        d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
+        tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
+        dx_in = centered_rmsnorm_bwd_dx(
+            d_h1,
+            save.x_in,
+            binding.w_in,
+            save.rstd_in,
+            add_to=d_x_mid,
+            dy_add=tmp_h1,
+            dy_add_drop_p=binding.drop_qkv,
+            dy_add_seed=seed_qkv,
+            h_drop_out=tmp_h1,
+        ).view(batch, seq_len, hidden)
+
+        def _run_da_qkv() -> None:
+            d_a_qkv = torch.mm(dh_qkv.t(), tmp_h1)
+            binding.lora_q.a.grad.add_(d_a_qkv[:r_q])
+            binding.lora_k.a.grad.add_(d_a_qkv[r_q : r_q + r_k])
+            binding.lora_v.a.grad.add_(d_a_qkv[r_q + r_k :])
+
+        if dw_stream is not None and overlap_mode == "all":
+            _protect_dw(dh_qkv, tmp_h1)
+            ev_h1 = torch.cuda.Event()
+            ev_h1.record(main_stream)
+            with torch.cuda.stream(dw_stream):
+                dw_stream.wait_event(ev_h1)
+                _run_da_qkv()
+        else:
+            _run_da_qkv()
+    else:
+        h1_drop = centered_rmsnorm_recompute(
+            save.x_in, binding.w_in, save.rstd_in, drop_p=binding.drop_qkv, drop_seed=seed_qkv
+        )
+
+        def _run_da_qkv_h() -> None:
+            d_a_qkv = torch.mm(dh_qkv.t(), h1_drop)
+            binding.lora_q.a.grad.add_(d_a_qkv[:r_q])
+            binding.lora_k.a.grad.add_(d_a_qkv[r_q : r_q + r_k])
+            binding.lora_v.a.grad.add_(d_a_qkv[r_q + r_k :])
+
+        if dw_stream is not None and overlap_mode == "all":
+            _protect_dw(dh_qkv, h1_drop)
+            ev_h1 = torch.cuda.Event()
+            ev_h1.record(main_stream)
+            with torch.cuda.stream(dw_stream):
+                dw_stream.wait_event(ev_h1)
+                _run_da_qkv_h()
+        else:
+            _run_da_qkv_h()
+        if needs_dx:
+            d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
+            if (is_bw or tokens >= 2048) and binding.drop_qkv > 0.0:
+                tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
+                dx_in = centered_rmsnorm_bwd_dx(
+                    d_h1,
+                    save.x_in,
+                    binding.w_in,
+                    save.rstd_in,
+                    add_to=d_x_mid,
+                    dy_add=tmp_h1,
+                    dy_add_drop_p=binding.drop_qkv,
+                    dy_add_seed=seed_qkv,
+                ).view(batch, seq_len, hidden)
+            else:
+                _add_dropped_mm_(d_h1, dh_qkv, lc.a_qkv_cat, binding.drop_qkv, seed_qkv)
+                dx_in = centered_rmsnorm_bwd_dx(
+                    d_h1, save.x_in, binding.w_in, save.rstd_in, add_to=d_x_mid
+                ).view(batch, seq_len, hidden)
+
+    if dw_stream is not None and overlap_mode == "all":
+        ev_layer_done = torch.cuda.Event()
+        ev_layer_done.record(dw_stream)
+        main_stream.wait_event(ev_layer_done)
+        _release_dw_temps()
+    return dx_in
+
+
+def _binding_params(bindings: list[_LayerBinding]) -> list[nn.Parameter]:
+    params: list[nn.Parameter] = []
+    for b in bindings:
+        params.extend(
+            (
+                b.lora_q.a, b.lora_q.b,
+                b.lora_k.a, b.lora_k.b,
+                b.lora_v.a, b.lora_v.b,
+                b.lora_o.a, b.lora_o.b,
+                b.lora_g.a, b.lora_g.b,
+                b.lora_u.a, b.lora_u.b,
+                b.lora_d.a, b.lora_d.b,
+            )
+        )
+    return params
+
+
 def _build_text_model_forward(original):
     @functools.wraps(original)
     def fused_text_model_forward(
@@ -2491,8 +3077,19 @@ def _build_text_model_forward(original):
 
         hidden = int(hidden_states.shape[2])
         if position_ids is None:
-            position_ids = torch.arange(seq_len, device=hidden_states.device).unsqueeze(0)
-        cos, sin = self.rotary_emb(hidden_states, position_ids)
+            rot = self.rotary_emb
+            inv_f = getattr(rot, "inv_freq", None)
+            inv_ver = (inv_f.data_ptr(), inv_f._version) if isinstance(inv_f, torch.Tensor) else None
+            rot_key = (seq_len, hidden_states.device, hidden_states.dtype, inv_ver)
+            rot_cached = getattr(rot, "_halo_cos_sin_cache", None)
+            if rot_cached is not None and rot_cached[0] == rot_key:
+                cos, sin = rot_cached[1], rot_cached[2]
+            else:
+                pos_ids = torch.arange(seq_len, device=hidden_states.device).unsqueeze(0)
+                cos, sin = rot(hidden_states, pos_ids)
+                rot._halo_cos_sin_cache = (rot_key, cos, sin)
+        else:
+            cos, sin = self.rotary_emb(hidden_states, position_ids)
 
         b0 = bindings[0]
         tokens = batch * seq_len
@@ -2500,6 +3097,40 @@ def _build_text_model_forward(original):
         kv_dim = b0.n_kv_heads * b0.head_dim
         qkvg_dim = q_dim + 2 * kv_dim + q_dim
         lora_rank = max(b0.lora_q.a.shape[0], b0.lora_g.a.shape[0])
+
+        any_drop = any(
+            (b.drop_qkv > 0.0) or (b.drop_o > 0.0) or (b.drop_gu > 0.0) or (b.drop_d > 0.0) for b in bindings
+        )
+        graph_cache: StaticDecoderGraphCache | None = getattr(self, "_halo_static_graph_cache", None)
+        graph_fast_key = (
+            batch,
+            seq_len,
+            hidden_states.dtype,
+            hidden_states.device,
+            hidden_states.requires_grad,
+            len(bindings),
+            b0.w_qkvg.data_ptr(),
+            b0.lora_q.a.data_ptr(),
+            bindings[-1].lora_d.b.data_ptr(),
+        )
+        if (
+            static_decoder_graph_enabled()
+            and graph_cache is not None
+            and graph_cache._graph is not None
+            and graph_cache._key == graph_fast_key
+            and not graph_cache._graph.in_flight
+            and not any(p._backward_hooks for p in graph_cache._graph.grad_slab.params)
+        ):
+            seeds = _sample_layer_dropout_seeds(len(bindings), any_drop)
+            seeds_4 = [(s[0], s[3], s[4], s[6]) for s in seeds]
+            hidden_states = graph_cache._graph.apply(hidden_states, cos, sin, seeds_4)
+            if hidden_states.is_cuda and not _has_hooks(self.norm):
+                hidden_states = frozen_uncentered_rmsnorm(hidden_states, self.norm, trusted_uncentered=True)
+            else:
+                hidden_states = self.norm(hidden_states)
+            return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
+        if graph_cache is not None and graph_cache._graph is not None and graph_cache._key != graph_fast_key:
+            graph_cache.clear()
 
         use_fwd_arena = (
             hidden_states.is_cuda
@@ -2840,12 +3471,157 @@ def _build_text_model_forward(original):
                 int(fwd_arena is not None),
             )
 
-        any_drop = any(
-            (b.drop_qkv > 0.0) or (b.drop_o > 0.0) or (b.drop_gu > 0.0) or (b.drop_d > 0.0) for b in bindings
-        )
         seeds = _sample_layer_dropout_seeds(len(bindings), any_drop)
         rope_thetas = self.config.layer_rope_theta
         num_layers = len(bindings)
+
+        if (
+            static_decoder_graph_enabled()
+            and hidden_states.is_cuda
+            and get_global_world_size() == 1
+            and not torch.cuda.is_current_stream_capturing()
+            and isinstance(attn_fn, (_DirectFlashAttn3, _DirectFlashAttn4))
+            and all(t == TIER_FULL_SAVE for t in tiers)
+            and offload_session is None
+            and tokens >= 1024
+            and tokens <= static_graph_max_tokens(hidden_states.device)
+            and _shared_lora_dropout_enabled()
+            and all(
+                b.lora_g.a.shape[0] == b.lora_u.a.shape[0]
+                and b.lora_g.scaling == b.lora_u.scaling
+                and b.lora_k.a.shape[0] == b.lora_v.a.shape[0]
+                and b.lora_k.scaling == b.lora_v.scaling
+                and b.lora_cache.b_kv_pair is not None
+                for b in bindings
+            )
+        ):
+            graph_params = _binding_params(bindings)
+            if all(p.dtype == hidden_states.dtype and not p._backward_hooks for p in graph_params):
+                if graph_cache is None:
+                    graph_cache = StaticDecoderGraphCache()
+                    self._halo_static_graph_cache = graph_cache
+
+                use_rope_flags = tuple(bool(rope_thetas[i]) for i in range(num_layers))
+                x_mid_tuple = tuple(x_mid_flags)
+                inv_flags = tuple(i in invertible_post_mlp for i in range(num_layers))
+                gu_aug_max = max(b.lora_cache.gu_aug_cols for b in bindings)
+                o_aug_max = max(b.lora_cache.o_aug_cols for b in bindings)
+                needs_dx0 = bool(hidden_states.requires_grad)
+                overlap_mode = select_static_graph_overlap_mode(hidden_states.device, tokens)
+
+                def _build_static_graph() -> StaticCompiledDecoderGraph:
+                    def _run_fwd(x_in, cos_t, sin_t, seeds_dev):
+                        arena = _ForwardTransientArena(
+                            tokens=tokens,
+                            hidden=hidden,
+                            q_cols=q_dim,
+                            qkvg_cols=qkvg_dim,
+                            inter=b0.inter_dim,
+                            sw_rows=tokens,
+                            device=x_in.device,
+                            dtype=x_in.dtype,
+                            gu_aug_cols=gu_aug_max,
+                            o_aug_cols=o_aug_max,
+                        )
+                        cur = x_in
+                        saves: list[_StaticLayerSaves] = []
+                        for li, b in enumerate(bindings):
+                            l_seeds = (
+                                seeds_dev[li, 0],
+                                seeds_dev[li, 1],
+                                seeds_dev[li, 2],
+                                seeds_dev[li, 3],
+                            )
+                            if li + 1 < num_layers:
+                                nb = bindings[li + 1]
+                                nxt = (nb.w_in, nb.eps_in, seeds_dev[li + 1, 0], nb.drop_qkv)
+                            else:
+                                nxt = None
+                            cur, sv = _static_fwd_layer(
+                                cur,
+                                b,
+                                attn_fn,
+                                cos_t if use_rope_flags[li] else None,
+                                sin_t if use_rope_flags[li] else None,
+                                l_seeds,
+                                arena,
+                                save_x_mid=x_mid_tuple[li],
+                                invert_post_ff=inv_flags[li],
+                                next_in_norm=nxt,
+                            )
+                            saves.append(sv)
+                        del arena
+                        return cur, saves
+
+                    def _run_bwd(dy_top, saves, cos_t, sin_t, seeds_dev, dw_stream, ov_mode):
+                        dcur = dy_top
+                        for li in range(num_layers - 1, -1, -1):
+                            l_seeds = (
+                                seeds_dev[li, 0],
+                                seeds_dev[li, 1],
+                                seeds_dev[li, 2],
+                                seeds_dev[li, 3],
+                            )
+                            dcur = _static_bwd_layer(
+                                dcur,
+                                saves[li],
+                                bindings[li],
+                                attn_fn,
+                                cos_t if use_rope_flags[li] else None,
+                                sin_t if use_rope_flags[li] else None,
+                                l_seeds,
+                                dw_stream=dw_stream,
+                                overlap_mode=ov_mode,
+                                needs_dx=(li > 0 or needs_dx0),
+                            )
+                        return dcur
+
+                    return StaticCompiledDecoderGraph(
+                        params=graph_params,
+                        x_sample=hidden_states,
+                        cos_sample=cos,
+                        sin_sample=sin,
+                        num_layers=num_layers,
+                        seeds_per_layer=4,
+                        overlap_mode=overlap_mode,
+                        needs_dx_in=needs_dx0,
+                        run_fwd_layers=_run_fwd,
+                        run_bwd_layers=_run_bwd,
+                    )
+
+                # Release outer fwd_arena before capture so graph pool never competes with an unused slab.
+                del fwd_arena
+                fwd_arena = None
+                graph = graph_cache.get_or_build(graph_fast_key, _build_static_graph)
+                if graph is not None:
+                    logger.info(
+                        "Muse Glimmer static compiled graph active: shape=%dx%d, overlap=%s, layers=%d",
+                        batch,
+                        seq_len,
+                        overlap_mode,
+                        num_layers,
+                    )
+                    seeds_4 = [(s[0], s[3], s[4], s[6]) for s in seeds]
+                    hidden_states = graph.apply(hidden_states, cos, sin, seeds_4)
+                    if hidden_states.is_cuda and not _has_hooks(self.norm):
+                        hidden_states = frozen_uncentered_rmsnorm(hidden_states, self.norm, trusted_uncentered=True)
+                    else:
+                        hidden_states = self.norm(hidden_states)
+                    return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
+                if use_fwd_arena:
+                    fwd_arena = _ForwardTransientArena(
+                        tokens=tokens,
+                        hidden=hidden,
+                        q_cols=q_dim,
+                        qkvg_cols=qkvg_dim,
+                        inter=b0.inter_dim,
+                        sw_rows=(tokens if tokens <= 16384 else _MLP_TILE_TOKENS),
+                        device=hidden_states.device,
+                        dtype=hidden_states.dtype,
+                        gu_aug_cols=gu_aug_max,
+                        o_aug_cols=o_aug_max,
+                    )
+
         for i, binding in enumerate(bindings):
             use_rope = bool(rope_thetas[i])
             if fwd_arena is not None and i + 1 < num_layers:
