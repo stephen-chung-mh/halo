@@ -11,7 +11,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from halo.kernels.fused_glu import GluCombine, _glu_forward
+from halo.kernels.fused_glu import GluCombine, _glu_forward, _pdl_launch_kw
 from halo.kernels.masked_lora import (
     cpu_philox_mask,
     drop_threshold_u16,
@@ -181,6 +181,7 @@ def fused_lora_b_swiglu_fwd(
             BLOCK_K=block_k,
             num_warps=8,
             num_stages=2,
+            **_pdl_launch_kw(gate_up.device, rows),
         )
         return dst
 
@@ -305,6 +306,7 @@ def stateless_dropout(
             EVEN_WIDTH=(width % 2 == 0),
             BLOCK=_ELEM_BLOCK,
             num_warps=8,
+            **_pdl_launch_kw(x.device, rows),
         )
         return dst
     src = x.contiguous()
@@ -324,6 +326,7 @@ def stateless_dropout(
             EVEN_START=(base_elem % 2 == 0),
             BLOCK=_DROP_BLOCK,
             num_warps=8,
+            **_pdl_launch_kw(src.device, src.shape[0] if src.ndim >= 2 else n),
         )
         return dst
     keep = _cpu_stateless_dropout_mask(tuple(src.shape), p, seed, base_row=base_row).to(src.device)
@@ -354,6 +357,7 @@ def stateless_dropout_(x: torch.Tensor, p: float, seed: int, *, base_row: int = 
             EVEN_START=(base_elem % 2 == 0),
             BLOCK=_DROP_BLOCK,
             num_warps=8,
+            **_pdl_launch_kw(x.device, x.shape[0] if x.ndim >= 2 else n),
         )
         return x
     keep = _cpu_stateless_dropout_mask(tuple(x.shape), p, seed, base_row=base_row).to(x.device)
@@ -386,6 +390,7 @@ def stateless_dropout_add_(
             EVEN_WIDTH=(width % 2 == 0),
             BLOCK=_ELEM_BLOCK,
             num_warps=8,
+            **_pdl_launch_kw(dst.device, rows),
         )
         return dst
     src_c = src.contiguous()
@@ -404,6 +409,7 @@ def stateless_dropout_add_(
             EVEN_START=(base_elem % 2 == 0),
             BLOCK=_DROP_BLOCK,
             num_warps=8,
+            **_pdl_launch_kw(dst.device, dst.shape[0] if dst.ndim >= 2 else n),
         )
         return dst
     keep = _cpu_stateless_dropout_mask(tuple(src_c.shape), p, seed, base_row=base_row).to(dst.device)
@@ -539,6 +545,7 @@ def fused_qkv_lora_b_add_(
             BLOCK_K=block_k,
             num_warps=8,
             num_stages=2,
+            **_pdl_launch_kw(qkvg.device, rows),
         )
         return
     qkvg[:, :q_cols].addmm_(h_q, b_q.t(), alpha=s_q)
@@ -640,6 +647,7 @@ def fused_lora_b_add_(
             BLOCK_K=block_k,
             num_warps=8,
             num_stages=2,
+            **_pdl_launch_kw(y.device, rows),
         )
         return y
     y.addmm_(h, b_mat.t(), alpha=scaling)
@@ -793,6 +801,7 @@ def _launch_tma_drop_mm_fwd(
             K_STAGES=3,
             WARP_SPEC=warp_spec,
             num_warps=8,
+            **_pdl_launch_kw(x.device, rows),
         )
         return dst
     part = torch.empty((split_k, rows, r_dim), device=x.device, dtype=torch.float32)
@@ -818,6 +827,7 @@ def _launch_tma_drop_mm_fwd(
         K_STAGES=3,
         WARP_SPEC=warp_spec,
         num_warps=8,
+        **_pdl_launch_kw(x.device, rows),
     )
     reduced = part.sum(dim=0)
     if out is not None:
@@ -926,6 +936,7 @@ def fused_drop_mm_fwd(
             SPLIT_K=split_k,
             num_warps=4,
             num_stages=3,
+            **_pdl_launch_kw(x.device, rows),
         )
         if out is not None:
             out.copy_(out_f32)
@@ -1119,6 +1130,7 @@ def fused_add_dropout_mm_(
             WARP_SPEC=is_bw,
             num_warps=8,
             num_stages=1,
+            **_pdl_launch_kw(dst.device, rows),
         )
         return dst
     if (
@@ -1155,6 +1167,7 @@ def fused_add_dropout_mm_(
             BLOCK_K=block_k,
             num_warps=4,
             num_stages=(3 if is_hopper else 2),
+            **_pdl_launch_kw(dst.device, rows),
         )
         return dst
     if not dst.is_cuda and dh.dtype == torch.bfloat16:

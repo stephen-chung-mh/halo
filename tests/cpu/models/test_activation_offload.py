@@ -392,7 +392,7 @@ def test_optional_forward_slot_uses_only_surplus_host_slabs(slabs: int) -> None:
             session.commit_fwd_tile(layer, tile, rows)
             sent += tile in backed
     session.start_backward_prefetch()
-    assert len(session._gpu_stage) == 2
+    assert [s.data_ptr() for s in session._gpu_stage] == addresses
     for layer in (2, 0, 3, 1):
         for tile in range(4):
             rows = min(4, 15 - tile * 4)
@@ -402,10 +402,46 @@ def test_optional_forward_slot_uses_only_surplus_host_slabs(slabs: int) -> None:
             else:
                 view = session.acquire_bwd_tile(layer, tile, rows)
                 assert torch.all(view == 10 * layer + tile)
-            assert view.data_ptr() == addresses[tile % 2]
+            slot = 2 if len(addresses) == 3 and tile == 3 and not session.replays_tile(tile, layer) else tile % 2
+            assert view.data_ptr() == addresses[slot]
             session.release_bwd_tile(layer, tile)
         session.release_layer(layer)
     assert len(pool._gpu_d2h_slot) == 2 and not pool._stage_in_use
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_third_slot_restores_consecutive_layers_across_partial_backward(interrupt: bool) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    session = TileOffloadSession(
+        pool, [1, 0], tokens=15, tile_rows=4, cols=4, dtype=torch.float32,
+        max_host_bytes=6 * 64, pair_forward_tiles=True, three_tile_layers=frozenset({0, 1}),
+    )
+    third = pool._gpu_extra_slot
+    assert third is not None
+    for layer in (0, 1):
+        for tile in (0, 1, 3):
+            rows = 3 if tile == 3 else 4
+            session.acquire_fwd_slot(layer, tile, rows).fill_(10 * layer + tile)
+            session.commit_fwd_tile(layer, tile, rows)
+    session.start_backward_prefetch()
+    traversal = ((1, (0, 1, 3)), (0, (0, 1, 3)))
+    if interrupt:
+        # Displace the upper layer's terminal prefetch before its consumer runs.
+        traversal = ((1, (0,)), (0, (0, 1, 3)), (1, (1, 3)))
+    for layer, tiles in traversal:
+        for tile in tiles:
+            if tile == 3:
+                session.prefetch_after_resident_tile(layer, 2)
+            rows = 3 if tile == 3 else 4
+            restored = session.acquire_bwd_tile(layer, tile, rows)
+            assert torch.all(restored == 10 * layer + tile)
+            if tile == 3:
+                assert restored.data_ptr() == third.data_ptr()
+            session.release_bwd_tile(layer, tile, next_slot_free=tile == 0)
+            if tile == 0:
+                assert session._slot_keys[2] == (layer, 3)
+    session.release_all()
+    assert pool._gpu_extra_slot is third and not pool._stage_in_use
 
 
 def test_third_writer_allocation_failure_and_abandoned_forward(monkeypatch) -> None:
