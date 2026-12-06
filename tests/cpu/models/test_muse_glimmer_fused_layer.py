@@ -28,16 +28,18 @@ from halo.kernels.muse_glimmer import (
 )
 from halo.models.families import muse_glimmer
 from halo.models.families.muse_glimmer import (
+    _is_unpadded_contiguous_batch,
+    _offloadable_vision_submodules,
+    apply_muse_glimmer_patches,
+    run_fused_decoder_layer,
+)
+from halo.models.remat_planner import (
     TIER_ATTN_KEPT_DOWN_EXEMPT,
     TIER_DOWN_EXEMPT_CKPT,
     TIER_FULL_CKPT,
     TIER_FULL_SAVE,
-    _is_unpadded_contiguous_batch,
-    _offloadable_vision_submodules,
-    apply_muse_glimmer_patches,
     resolve_layer_tiers,
     resolve_x_mid_retention,
-    run_fused_decoder_layer,
     used_tier_bytes,
 )
 from halo.models.segment_markers import single_row_varlen_kwargs
@@ -1199,6 +1201,45 @@ def test_fused_attn_sigmoid_gate_fwd_dual_drop_parity():
     assert torch.equal(gated_dual, gated_ref)
     assert torch.equal(gate_save_dual, gate_save_ref)
     assert torch.equal(drop_out, drop_ref)
+
+
+def test_recompute_write_x_mid_false_and_tiled_inplace_d_h2_parity():
+    torch.manual_seed(43)
+    res = torch.randn(16, 64, dtype=torch.bfloat16)
+    y = torch.randn(16, 64, dtype=torch.bfloat16)
+    w_post = torch.randn(64, dtype=torch.bfloat16) * 0.1
+    w_pre = torch.randn(64, dtype=torch.bfloat16) * 0.1
+    x_mid_ref, h_next_ref, r_post, r_pre = muse_glimmer.fused_post_norm_res_pre_norm_fwd(
+        res, y, w_post, 1e-8, w_pre, 1e-5, write_x_mid=True
+    )
+    x_none, h_only = muse_glimmer.fused_post_norm_res_pre_norm_recompute(
+        res, y, w_post, r_post, w_pre, r_pre, write_x_mid=False, write_h_next=True
+    )
+    x_only, h_none = muse_glimmer.fused_post_norm_res_pre_norm_recompute(
+        res, y, w_post, r_post, w_pre, r_pre, write_x_mid=True, write_h_next=False
+    )
+    assert x_none is None and h_none is None
+    assert torch.equal(h_only, h_next_ref)
+    assert torch.equal(x_only, x_mid_ref)
+
+
+def test_cpu_shadow_offload_is_idempotent_and_restores_on_state_dict():
+    from halo.models.families.muse_glimmer import _offload_layer_bf16_shadow  # noqa: PLC0415
+
+    class _DummyBinding:
+        def __init__(self, w: torch.Tensor) -> None:
+            self.w_qkvg = self.w_o = self.w_gu = self.w_down = w
+
+    layer = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
+    w_orig = layer.weight.detach().clone()
+    binding = _DummyBinding(layer.weight)
+    assert _offload_layer_bf16_shadow(layer, binding) is True
+    assert layer.weight.untyped_storage().nbytes() == 0
+    # Second call must report False so callers never trigger repeated empty_cache() flushes per step.
+    assert _offload_layer_bf16_shadow(layer, binding) is False
+    sd = layer.state_dict()
+    assert layer.weight.untyped_storage().nbytes() > 0
+    assert torch.equal(sd["weight"], w_orig)
 
 
 if __name__ == "__main__":

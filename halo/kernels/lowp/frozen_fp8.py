@@ -365,7 +365,7 @@ def frozen_fp8_mm_nt(
     raw_w: torch.Tensor | None = None,
     *,
     out: torch.Tensor | None = None,
-    min_m: int = 1024,
+    min_m: int = 2048,
 ) -> torch.Tensor:
     """Compute ``x @ W^T`` (``[M, K] @ [K, N] -> [M, N]`` BF16) using cached or streamed frozen FP8 weights."""
     m, k = x.shape
@@ -376,7 +376,10 @@ def frozen_fp8_mm_nt(
         and x.dtype == torch.bfloat16
         and x.stride(1) == 1
         and m >= min_m
-        and (w_fp8 is not None and w_fp8.data_nt is not None or (raw_w is not None and _is_eligible_weight(raw_w, backend)))
+        and (
+            (w_fp8 is not None and w_fp8.data_nt is not None)
+            or (raw_w is not None and _is_eligible_weight(raw_w, backend))
+        )
     )
     if not can_fp8:
         assert raw_w is not None, "raw_w required when FP8 path is ineligible"
@@ -413,7 +416,7 @@ def frozen_fp8_mm_nn(
     raw_w: torch.Tensor | None = None,
     *,
     out: torch.Tensor | None = None,
-    min_m: int = 1024,
+    min_m: int = 2048,
 ) -> torch.Tensor:
     """Compute ``dy @ W`` (``[M, N] @ [N, K] -> [M, K]`` BF16) using cached or streamed frozen FP8 weights."""
     m, n = dy.shape
@@ -424,7 +427,10 @@ def frozen_fp8_mm_nn(
         and dy.dtype == torch.bfloat16
         and dy.stride(1) == 1
         and m >= min_m
-        and (w_fp8 is not None and w_fp8.data_nn is not None or (raw_w is not None and _is_eligible_weight(raw_w, backend)))
+        and (
+            (w_fp8 is not None and w_fp8.data_nn is not None)
+            or (raw_w is not None and _is_eligible_weight(raw_w, backend))
+        )
     )
     if not can_fp8:
         assert raw_w is not None, "raw_w required when FP8 path is ineligible"
@@ -516,7 +522,7 @@ class _FrozenFP8BaseLinear(nn.Linear):
         )
 
 
-def apply_frozen_fp8_to_peft_model(model: nn.Module, *, mode: str = "all", min_m: int = 1024) -> int:
+def apply_frozen_fp8_to_peft_model(model: nn.Module, *, mode: str = "all", min_m: int = 2048) -> int:
     """Retype eligible frozen ``base_layer`` modules inside PEFT ``LoraLinear`` to frozen-base FP8 compute.
 
     Leaves all LoRA adapters, biases, norms, and ``base_layer.weight`` parameters untouched for checkpoint and merge

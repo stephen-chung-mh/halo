@@ -315,9 +315,9 @@ def _restore_shadow_state_dict_pre_hook(module: nn.Module, *_args, **_kwargs) ->
 
 
 def _offload_layer_bf16_shadow(layer: nn.Module, binding: _LayerBinding) -> bool:
-    """Back up the 4 frozen BF16 base storages to CPU and release their GPU bytes while cached FP8 weights serve."""
+    """Back up the 4 frozen BF16 base storages to CPU once and release GPU bytes while cached FP8 weights serve."""
     if getattr(layer, _FP8_SHADOW_ATTR, None) is not None:
-        return True
+        return False
     if not getattr(layer, _FP8_SHADOW_HOOK_ATTR, False):
         layer.register_state_dict_pre_hook(_restore_shadow_state_dict_pre_hook)
         setattr(layer, _FP8_SHADOW_HOOK_ATTR, True)
@@ -402,7 +402,7 @@ def _attach_frozen_fp8_packs(
 ) -> list[_LayerBinding]:
     """Resolve dual-side versioned FP8 frozen-base packs (cached or 0-GiB streamed) across all decoder layers."""
     backend = frozen_fp8_backend(device) if mode != "off" else None
-    if mode == "off" or backend is None or tokens < 1024:
+    if mode == "off" or backend is None or tokens < 2048:
         restored = False
         for layer in layers:
             restored = _restore_layer_bf16_shadow(layer) or restored
@@ -410,13 +410,15 @@ def _attach_frozen_fp8_packs(
             torch.cuda.empty_cache()
         return bindings
     # In 'bwd' mode, cache weights on short/mid shapes (plenty of free HBM) and stream 0 GiB on 16k/32k.
-    # In 'all' mode, cache shared FP8 payloads and optionally CPU-shadow frozen BF16 base weights on >= 16k.
+    # In 'all' mode, cache shared FP8 payloads and optionally CPU-shadow frozen BF16 base weights.
     use_cached = (mode == "all") or (tokens <= 8192)
+    tail_rows = tokens % _MLP_TILE_TOKENS
+    tile_safe = (tokens <= _MLP_TILE_TOKENS) or (tail_rows == 0) or (tail_rows >= 2048)
     offload_base = (
         mode == "all"
         and use_cached
-        and tokens >= 16384
-        and (tokens % _MLP_TILE_TOKENS == 0)
+        and tokens >= 2048
+        and tile_safe
         and get_global_world_size() == 1
         and env_flag("HALO_MUSE_GLIMMER_FROZEN_FP8_OFFLOAD_BASE", True)
     )
@@ -1114,6 +1116,7 @@ def _mlp_tiled_backward(
     saved_h_g: torch.Tensor | None = None,
     saved_h_u: torch.Tensor | None = None,
     saved_h_d: torch.Tensor | None = None,
+    reuse_d_y_down: bool = False,
 ):
     """Stream MLP backward + gate/up replay (or async-prefetched / resident HBM tiles) in token tiles, accumulating
     LoRA gradients in fp32 with exact tile-invariant Philox dropout masks via global ``base_row`` offsets."""
@@ -1128,7 +1131,18 @@ def _mlp_tiled_backward(
     s_d = binding.lora_d.scaling
     s_gu = (s_g, s_u)
     has_saved_h_gu = saved_h_g is not None and saved_h_u is not None
-    d_h2 = torch.empty_like(h2)
+    # Each tile finishes reading d_y_down[t0:t1] before writing d_h2[t0:t1], so reusing d_y_down saves one hidden slab.
+    d_h2 = (
+        d_y_down
+        if (
+            reuse_d_y_down
+            and d_y_down.shape == h2.shape
+            and d_y_down.dtype == h2.dtype
+            and d_y_down.is_contiguous()
+            and d_y_down.data_ptr() != h2.data_ptr()
+        )
+        else torch.empty_like(h2)
+    )
     d_a_d = torch.zeros_like(binding.lora_d.a, dtype=torch.float32)
     if saved_h_d is not None:
         d_b_d_out = _scaled_mm_grad(d_y_down.t(), saved_h_d, s_d, b_d_dtype)
@@ -1779,6 +1793,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         dt = x_2d.dtype
         dx_out = grad_out.reshape(tokens, hidden).contiguous()
         use_tiled_mlp = tier >= TIER_ATTN_KEPT_DOWN_EXEMPT and tokens > mlp_tile
+        defer_x_mid = use_tiled_mlp and not ctx.invert_post_ff
         direct_fa3: bool = ctx.direct_fa3
         attn_lse = None
         h2 = None
@@ -1811,7 +1826,14 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 resident_tile_map = dict(zip(ctx.resident_tile_indices, saved[33 : 33 + n_res], strict=True))
             q_leaf, k_leaf, v_leaf, attn_out, attn_lse = saved[33 + n_res :]
             x_mid, h2 = fused_post_norm_res_pre_norm_recompute(
-                x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff, write_h_next=True
+                x_2d,
+                y_o,
+                binding.w_post_attn,
+                rstd_post_attn,
+                binding.w_pre_ff,
+                rstd_pre_ff,
+                write_x_mid=not defer_x_mid,
+                write_h_next=True,
             )
             if not use_tiled_mlp:
                 gate_up, _, _ = _gu_lora_forward(h2, binding, inter, seeds_gu=seeds_gu, need_h=False)
@@ -1849,7 +1871,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             del gated_attn
             x_mid, h2, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fwd(
                 x_2d, y_o, binding.w_post_attn, binding.eps_post_attn, binding.w_pre_ff, binding.eps_pre_ff,
-                write_x_mid=True,
+                write_x_mid=not defer_x_mid,
             )
             if tier == TIER_DOWN_EXEMPT_CKPT:
                 y_down, rstd_post_ff = saved[17], saved[18]
@@ -1896,6 +1918,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 resident_tiles=resident_tile_map,
                 inplace_resident_gu=can_inplace_gu,
                 saved_h_g=h_g, saved_h_u=h_u, saved_h_d=h_d,
+                reuse_d_y_down=True,
             )
             del d_y_down, h2, resident_tile_map, h_g, h_u, h_d
         else:
@@ -2074,6 +2097,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 del d_gate_up, d_h_g, d_h_u, h2, h_g, h_u
 
         # --- 3. Sandwich norm backward (pre_ff_norm + res + post_attn_norm) ---
+        if x_mid is None:
+            x_mid, _ = fused_post_norm_res_pre_norm_recompute(
+                x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff, write_h_next=False
+            )
         if deferred_dh_gu is not None:
             dh_gu_def, r_g_def = deferred_dh_gu
             d_x_mid, d_y_o = fused_sandwich_bwd(

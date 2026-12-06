@@ -13,11 +13,13 @@ from halo.kernels.lora_epilogues import (
 from halo.kernels.muse_glimmer import fused_swiglu_packed_bwd_with_out
 from halo.models.activation_offload import PinnedTileOffloadPool, TileOffloadSession
 from halo.models.families.muse_glimmer import (
-    TIER_ATTN_KEPT_DOWN_EXEMPT,
-    TIER_FULL_SAVE,
     _bind_layer,
     _MuseGlimmerFusedLayerFn,
-    _sync_lora_caches,
+)
+from halo.models.lora_cache import _sync_lora_caches
+from halo.models.remat_planner import (
+    TIER_ATTN_KEPT_DOWN_EXEMPT,
+    TIER_FULL_SAVE,
     resolve_layer_tiers,
     resolve_partial_resident_tiles,
     resolve_swa_fa_recompute_flags,
