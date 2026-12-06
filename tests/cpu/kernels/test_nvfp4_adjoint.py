@@ -9,11 +9,13 @@ from halo.env import env_pinned
 from halo.kernels.lowp.nvfp4_adjoint import (
     _encode_e2m1_ties_to_even,
     clear_nvfp4_bwd_cache,
+    estimate_nvfp4_weight_bytes,
     get_or_pack_nvfp4_weight,
     nvfp4_bwd_mode,
     nvfp4_bwd_uses,
     nvfp4_frozen_bwd_mm,
     pack_nvfp4_weight_mse,
+    set_nvfp4_bwd_cache_limit,
     supports_nvfp4_adjoint,
     swizzle_nvfp4_scales,
 )
@@ -140,6 +142,29 @@ def test_dual_side_version_invalidation_and_cpu_mm_fallback():
     assert torch.equal(actual, expected)
     assert returned is out_buf
     assert torch.equal(out_buf, expected)
+
+
+def test_bounded_lru_evicts_payloads_while_preserving_slot_state():
+    clear_nvfp4_bwd_cache()
+    torch.manual_seed(2)
+    w1 = torch.randn(64, 128, dtype=torch.bfloat16)
+    w2 = torch.randn(64, 128, dtype=torch.bfloat16)
+    w3 = torch.randn(64, 128, dtype=torch.bfloat16)
+    assert estimate_nvfp4_weight_bytes(w1) == 128 * 32 + 128 * 4
+
+    set_nvfp4_bwd_cache_limit(2)
+    e1 = get_or_pack_nvfp4_weight(w1)
+    e2 = get_or_pack_nvfp4_weight(w2)
+    # Re-touch w1 so w2 becomes least-recently-used.
+    assert get_or_pack_nvfp4_weight(w1) is e1
+    e3 = get_or_pack_nvfp4_weight(w3)
+    assert get_or_pack_nvfp4_weight(w1) is e1
+    assert get_or_pack_nvfp4_weight(w3) is e3
+    # w2 payload was evicted and repacked, while its lightweight slot state (ring + weight global scale) survived.
+    e2_repacked = get_or_pack_nvfp4_weight(w2)
+    assert e2_repacked is not e2
+    assert e2_repacked.slot is e2.slot
+    clear_nvfp4_bwd_cache()
 
 
 if __name__ == "__main__":

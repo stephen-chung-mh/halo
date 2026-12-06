@@ -2509,17 +2509,6 @@ def _build_text_model_forward(original):
             bindings.append(binding)
         _sync_lora_caches(b.lora_cache for b in bindings)
         _maybe_configure_hopper_cublaslt(hidden_states.device)
-        if nvfp4_bwd_enabled(hidden_states.device):
-            warm_nvfp4_bwd_weights(
-                (role, weight)
-                for b in bindings
-                for role, weight in (
-                    ("down", b.w_down),
-                    ("gu", b.w_gu),
-                    ("o", b.w_o),
-                    ("qkv", b.w_qkvg),
-                )
-            )
 
         # Detach dummy requires_grad installed by enable_input_require_grads() when embed_tokens is frozen so Layer 0
         # skips computing unused dx_in (never detaching caller-supplied trainable inputs_embeds or fallback paths).
@@ -2537,6 +2526,17 @@ def _build_text_model_forward(original):
 
         b0 = bindings[0]
         tokens = batch * seq_len
+        if nvfp4_bwd_enabled(hidden_states.device):
+            warm_nvfp4_bwd_weights(
+                (role, weight)
+                for b in bindings
+                for role, weight in (
+                    ("down", b.w_down),
+                    ("gu", b.w_gu),
+                    ("o", b.w_o),
+                    ("qkv", b.w_qkvg),
+                )
+            )
         q_dim = b0.n_q_heads * b0.head_dim
         kv_dim = b0.n_kv_heads * b0.head_dim
         qkvg_dim = q_dim + 2 * kv_dim + q_dim
