@@ -18,7 +18,7 @@ from halo.kernels.lora_epilogues import (
     stateless_dropout_add_,
     warm_lora_epilogue_kernels,
 )
-from halo.kernels.masked_lora import drop_threshold_u16, fmix32_pair_keep_row
+from halo.kernels.masked_lora import drop_threshold_u16, fmix32_pair_keep_row, resolve_seed_u32, split_drop_seed
 
 __all__ = [
     "centered_rmsnorm_bwd_dx",
@@ -67,6 +67,7 @@ def _centered_rmsnorm_fwd_1pass(
     out_ptr,
     drop_out_ptr,
     rstd_ptr,
+    seed_ptr,
     stride_x,
     stride_out,
     stride_drop,
@@ -76,6 +77,7 @@ def _centered_rmsnorm_fwd_1pass(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     HAS_DROP_OUT: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -90,8 +92,9 @@ def _centered_rmsnorm_fwd_1pass(
     y_dt = ((x * rstd) * (1.0 + w)).to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + row * stride_out + cols, y_dt, mask=mask)
     if HAS_DROP_OUT:
+        seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
         keep = fmix32_pair_keep_row(
-            base_row + row, 0, hidden, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+            base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
         )
         yd_dt = tl.where(keep, y_dt.to(tl.float32) * drop_scale, 0.0).to(drop_out_ptr.dtype.element_ty)
         tl.store(drop_out_ptr + row * stride_drop + cols, yd_dt, mask=mask)
@@ -103,6 +106,7 @@ def _centered_rmsnorm_fwd_with_rstd_1pass(
     w_ptr,
     rstd_ptr,
     out_ptr,
+    seed_ptr,
     stride_x,
     stride_out,
     hidden,
@@ -110,6 +114,7 @@ def _centered_rmsnorm_fwd_with_rstd_1pass(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -122,8 +127,9 @@ def _centered_rmsnorm_fwd_with_rstd_1pass(
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     y_dt = ((x * rstd) * (1.0 + w)).to(out_ptr.dtype.element_ty)
     if HAS_DROPOUT:
+        seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
         keep = fmix32_pair_keep_row(
-            base_row + row, 0, hidden, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+            base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
         )
         y_dt = tl.where(keep, y_dt.to(tl.float32) * drop_scale, 0.0).to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + row * stride_out + cols, y_dt, mask=mask)
@@ -140,6 +146,7 @@ def _centered_rmsnorm_bwd_dx_1pass(
     dy_add_ptr,
     dx_ptr,
     h_drop_ptr,
+    seed_ptr,
     stride_dy,
     stride_x,
     stride_add,
@@ -152,6 +159,7 @@ def _centered_rmsnorm_bwd_dx_1pass(
     dy_thresh_u16,
     dy_drop_scale,
     dy_drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     HAS_ADD: tl.constexpr,
     FROM_RESIDUAL: tl.constexpr,
     HAS_DY_ADD: tl.constexpr,
@@ -166,8 +174,9 @@ def _centered_rmsnorm_bwd_dx_1pass(
     rstd = tl.load(rstd_ptr + row)
     dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
     if DY_ADD_DROP:
+        seed_u32 = resolve_seed_u32(dy_drop_seed, seed_ptr, HAS_SEED_PTR)
         keep = fmix32_pair_keep_row(
-            dy_base_row + row, 0, hidden, dy_drop_seed.to(tl.uint32), dy_thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+            dy_base_row + row, 0, hidden, seed_u32, dy_thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
         )
     if HAS_DY_ADD:
         da = tl.load(dy_add_ptr + row * stride_dy_add + cols, mask=mask, other=0.0).to(tl.float32)
@@ -223,6 +232,7 @@ def _post_norm_res_pre_norm_fwd_1pass(
     h_next_drop_ptr,
     rstd_post_ptr,
     rstd_pre_ptr,
+    seed_ptr,
     stride_row,
     stride_h_next,
     stride_h_next_drop,
@@ -233,6 +243,7 @@ def _post_norm_res_pre_norm_fwd_1pass(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     USE_SAVED_RSTD: tl.constexpr,
     WRITE_X_MID: tl.constexpr,
     WRITE_H_NEXT: tl.constexpr,
@@ -269,15 +280,17 @@ def _post_norm_res_pre_norm_fwd_1pass(
         h_next_dt = ((x_mid * rstd_pre) * (1.0 + w_pre)).to(h_next_ptr.dtype.element_ty)
         if WRITE_H_NEXT_DROP:
             tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask)
+            seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
             keep = fmix32_pair_keep_row(
-                base_row + row, 0, hidden, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+                base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
             )
             h_drop_dt = tl.where(keep, h_next_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_drop_ptr.dtype.element_ty)
             tl.store(h_next_drop_ptr + row * stride_h_next_drop + cols, h_drop_dt, mask=mask)
         else:
             if HAS_DROPOUT_NEXT:
+                seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
                 keep = fmix32_pair_keep_row(
-                    base_row + row, 0, hidden, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+                    base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
                 )
                 h_next_dt = tl.where(keep, h_next_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_ptr.dtype.element_ty)
             tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask)
@@ -296,6 +309,7 @@ def _sandwich_bwd_1pass(
     dx_mid_out_ptr,
     dy_o_out_ptr,
     h_pre_drop_ptr,
+    seed_ptr,
     stride_dh2,
     stride_row,
     stride_h_pre,
@@ -304,6 +318,7 @@ def _sandwich_bwd_1pass(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     FROM_RESIDUAL: tl.constexpr,
     WRITE_H_PRE_DROP: tl.constexpr,
     HAS_DROP_PRE: tl.constexpr,
@@ -325,8 +340,9 @@ def _sandwich_bwd_1pass(
     if WRITE_H_PRE_DROP:
         h_pre_dt = ((x_mid * rstd_pre) * gain_pre).to(h_pre_drop_ptr.dtype.element_ty)
         if HAS_DROP_PRE:
+            seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
             keep = fmix32_pair_keep_row(
-                base_row + row, 0, hidden, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+                base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
             )
             h_pre_dt = tl.where(keep, h_pre_dt.to(tl.float32) * drop_scale, 0.0).to(h_pre_drop_ptr.dtype.element_ty)
         tl.store(h_pre_drop_ptr + row * stride_h_pre + cols, h_pre_dt, mask=mask)
@@ -361,7 +377,7 @@ def centered_rmsnorm_fwd(
     out: torch.Tensor | None = None,
     drop_out: torch.Tensor | None = None,
     drop_p: float = 0.0,
-    drop_seed: int = 0,
+    drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(y, rstd)`` for ``y = ((x * rstd) * (1 + w)).to(x.dtype)`` over ``[T, H]``, optionally emitting dropped output."""
@@ -371,12 +387,14 @@ def centered_rmsnorm_fwd(
         dst = torch.empty_like(x) if out is None else out
         rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
         drop_arg = drop_out if has_drop_out else dst
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, x.device)
         _centered_rmsnorm_fwd_1pass[(rows,)](
             x,
             weight,
             dst,
             drop_arg,
             rstd,
+            seed_ptr,
             x.stride(0),
             dst.stride(0),
             drop_arg.stride(0),
@@ -385,7 +403,8 @@ def centered_rmsnorm_fwd(
             int(base_row),
             drop_threshold_u16(drop_p) if has_drop_out else 0,
             float(1.0 / (1.0 - drop_p)) if has_drop_out else 1.0,
-            int(drop_seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             HAS_DROP_OUT=has_drop_out,
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
@@ -413,7 +432,7 @@ def centered_rmsnorm_recompute(
     rstd: torch.Tensor,
     *,
     drop_p: float = 0.0,
-    drop_seed: int = 0,
+    drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
 ) -> torch.Tensor:
     """Recompute ``y`` from saved ``x`` and ``rstd`` with zero reduction and optional fused Philox dropout."""
@@ -421,18 +440,21 @@ def centered_rmsnorm_recompute(
     has_drop = drop_p > 0.0
     if x.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
         out = torch.empty_like(x)
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, x.device)
         _centered_rmsnorm_fwd_with_rstd_1pass[(rows,)](
             x,
             weight,
             rstd,
             out,
+            seed_ptr,
             x.stride(0),
             out.stride(0),
             hidden,
             int(base_row),
             drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
-            int(drop_seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             HAS_DROPOUT=has_drop,
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
@@ -455,7 +477,7 @@ def centered_rmsnorm_bwd_dx(
     residual: torch.Tensor | None = None,
     dy_add: torch.Tensor | None = None,
     dy_add_drop_p: float = 0.0,
-    dy_add_seed: int = 0,
+    dy_add_seed: int | torch.Tensor = 0,
     dy_add_base_row: int = 0,
     h_drop_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -473,6 +495,7 @@ def centered_rmsnorm_bwd_dx(
         residual_arg = residual if residual is not None else x
         dy_add_arg = dy_add if has_dy_add else x
         h_drop_arg = h_drop_out if write_h_drop else x
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(dy_add_seed, x.device)
         _centered_rmsnorm_bwd_dx_1pass[(rows,)](
             dy,
             x,
@@ -483,6 +506,7 @@ def centered_rmsnorm_bwd_dx(
             dy_add_arg,
             dx,
             h_drop_arg,
+            seed_ptr,
             dy.stride(0),
             x.stride(0),
             add_arg.stride(0),
@@ -494,7 +518,8 @@ def centered_rmsnorm_bwd_dx(
             int(dy_add_base_row),
             drop_threshold_u16(dy_add_drop_p) if dy_add_drop else 0,
             float(1.0 / (1.0 - dy_add_drop_p)) if dy_add_drop else 1.0,
-            int(dy_add_seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             HAS_ADD=has_add,
             FROM_RESIDUAL=residual is not None,
             HAS_DY_ADD=has_dy_add,
@@ -568,7 +593,7 @@ def fused_post_norm_res_pre_norm_fwd(
     h_next_out: torch.Tensor | None = None,
     h_next_drop_out: torch.Tensor | None = None,
     drop_p: float = 0.0,
-    drop_seed: int = 0,
+    drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
 ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(x_mid_or_None, h_next, rstd_post, rstd_pre)`` in one register-resident pass, optionally filling
@@ -581,6 +606,7 @@ def fused_post_norm_res_pre_norm_fwd(
         h_drop = h_next_drop_out if write_drop else h_next
         rstd_post = torch.empty(rows, device=y.device, dtype=torch.float32)
         rstd_pre = torch.empty(rows, device=y.device, dtype=torch.float32)
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y.device)
         _post_norm_res_pre_norm_fwd_1pass[(rows,)](
             residual,
             y,
@@ -591,6 +617,7 @@ def fused_post_norm_res_pre_norm_fwd(
             h_drop,
             rstd_post,
             rstd_pre,
+            seed_ptr,
             y.stride(0),
             h_next.stride(0),
             h_drop.stride(0),
@@ -600,7 +627,8 @@ def fused_post_norm_res_pre_norm_fwd(
             int(base_row),
             drop_threshold_u16(drop_p) if write_drop else 0,
             float(1.0 / (1.0 - drop_p)) if write_drop else 1.0,
-            int(drop_seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             USE_SAVED_RSTD=False,
             WRITE_X_MID=write_x_mid,
             WRITE_H_NEXT=True,
@@ -639,7 +667,7 @@ def fused_post_norm_res_pre_norm_recompute(
     write_x_mid: bool = True,
     write_h_next: bool = True,
     drop_p: float = 0.0,
-    drop_seed: int = 0,
+    drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Recompute ``(x_mid_or_None, h_next_or_None)`` from saved ``residual``, ``y`` and ``rstd`` with no reductions."""
@@ -648,6 +676,7 @@ def fused_post_norm_res_pre_norm_recompute(
     if y.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
         x_mid = torch.empty_like(y) if write_x_mid else y
         h_next = torch.empty_like(y) if write_h_next else x_mid
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y.device)
         _post_norm_res_pre_norm_fwd_1pass[(rows,)](
             residual,
             y,
@@ -658,6 +687,7 @@ def fused_post_norm_res_pre_norm_recompute(
             h_next,
             rstd_post,
             rstd_pre,
+            seed_ptr,
             y.stride(0),
             h_next.stride(0),
             h_next.stride(0),
@@ -667,7 +697,8 @@ def fused_post_norm_res_pre_norm_recompute(
             int(base_row),
             drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
-            int(drop_seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             USE_SAVED_RSTD=True,
             WRITE_X_MID=write_x_mid,
             WRITE_H_NEXT=write_h_next,
@@ -698,7 +729,7 @@ def fused_sandwich_bwd(
     from_residual: bool = False,
     h_pre_drop_out: torch.Tensor | None = None,
     drop_p: float = 0.0,
-    drop_seed: int = 0,
+    drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(dx_mid, dy_o)`` for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` in one pass.
@@ -718,6 +749,7 @@ def fused_sandwich_bwd(
         dx_mid = torch.empty_like(y_o_c)
         dy_o = torch.empty_like(y_o_c)
         h_pre_arg = h_pre_drop_out if write_h_pre else y_o_c
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y_o.device)
         _sandwich_bwd_1pass[(rows,)](
             dh2_c,
             dx_res_c,
@@ -730,6 +762,7 @@ def fused_sandwich_bwd(
             dx_mid,
             dy_o,
             h_pre_arg,
+            seed_ptr,
             dh2_c.stride(0),
             y_o_c.stride(0),
             h_pre_arg.stride(0),
@@ -737,7 +770,8 @@ def fused_sandwich_bwd(
             int(base_row),
             drop_threshold_u16(drop_p) if has_drop_pre else 0,
             float(1.0 / (1.0 - drop_p)) if has_drop_pre else 1.0,
-            int(drop_seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             FROM_RESIDUAL=from_residual,
             WRITE_H_PRE_DROP=write_h_pre,
             HAS_DROP_PRE=has_drop_pre,
@@ -1391,6 +1425,7 @@ def _attn_sigmoid_gate_fwd_kernel(
     gated_out_ptr,
     gate_save_ptr,
     drop_out_ptr,
+    seed_ptr,
     stride_attn,
     stride_gate_in,
     stride_gated_out,
@@ -1401,6 +1436,7 @@ def _attn_sigmoid_gate_fwd_kernel(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     SAVE_GATE: tl.constexpr,
     WRITE_DROP: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
@@ -1419,8 +1455,9 @@ def _attn_sigmoid_gate_fwd_kernel(
     gated = (a * sig).to(gated_out_ptr.dtype.element_ty)
     tl.store(gated_out_ptr + row * stride_gated_out + cols, gated, mask=mask)
     if WRITE_DROP:
+        seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
         keep = fmix32_pair_keep_row(
-            base_row + row, col0, width, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+            base_row + row, col0, width, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
         )
         dropped = tl.where(keep, gated.to(tl.float32) * drop_scale, 0.0).to(drop_out_ptr.dtype.element_ty)
         tl.store(drop_out_ptr + row * stride_drop_out + cols, dropped, mask=mask)
@@ -1433,6 +1470,7 @@ def _attn_sigmoid_gate_bwd_kernel(
     gate_ptr,
     dattn_out_ptr,
     dgate_out_ptr,
+    seed_ptr,
     stride_dgated,
     stride_attn,
     stride_gate,
@@ -1443,6 +1481,7 @@ def _attn_sigmoid_gate_bwd_kernel(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     WRITE_RECOMP_GATED: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
@@ -1466,8 +1505,9 @@ def _attn_sigmoid_gate_bwd_kernel(
     if WRITE_RECOMP_GATED:
         recomp = (a * sig).to(dgated_ptr.dtype.element_ty)
         if HAS_DROPOUT:
+            seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
             keep = fmix32_pair_keep_row(
-                base_row + row, col0, width, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+                base_row + row, col0, width, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
             )
             recomp = tl.where(keep, recomp.to(tl.float32) * drop_scale, 0.0).to(dgated_ptr.dtype.element_ty)
         tl.store(dgated_ptr + row * stride_dgated + cols, recomp, mask=mask)
@@ -1481,7 +1521,7 @@ def fused_attn_sigmoid_gate_fwd(
     gated_out: torch.Tensor | None = None,
     drop_out: torch.Tensor | None = None,
     drop_p: float = 0.0,
-    drop_seed: int = 0,
+    drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
     _num_warps: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -1497,12 +1537,14 @@ def fused_attn_sigmoid_gate_fwd(
         gate_save_arg = gate_save if save_gate else gated
         drop_arg = drop_out if write_drop else gated
         warps = _num_warps if _num_warps is not None else (16 if (write_drop and rows >= 8192) else 8)
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, attn_out.device)
         _attn_sigmoid_gate_fwd_kernel[grid](
             attn_out,
             gate_view,
             gated,
             gate_save_arg,
             drop_arg,
+            seed_ptr,
             attn_out.stride(0),
             gate_view.stride(0),
             gated.stride(0),
@@ -1512,7 +1554,8 @@ def fused_attn_sigmoid_gate_fwd(
             int(base_row),
             drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)) if write_drop else 1.0,
-            int(drop_seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             SAVE_GATE=save_gate,
             WRITE_DROP=write_drop,
             EVEN_WIDTH=(width % 2 == 0),
@@ -1536,7 +1579,7 @@ def fused_attn_sigmoid_gate_bwd(
     *,
     recompute_gated_inplace: bool = True,
     drop_p: float = 0.0,
-    drop_seed: int = 0,
+    drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
 ) -> torch.Tensor:
     """Returns ``d_attn_out [T, Q]``, writes ``d_gate`` into ``d_gate_dest``, and optionally overwrites ``d_gated`` with
@@ -1547,12 +1590,14 @@ def fused_attn_sigmoid_gate_bwd(
     if attn_out.is_cuda:
         blk = 4096 if width >= 4096 else _ELEM_BLOCK
         grid = (rows, triton.cdiv(width, blk))
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, attn_out.device)
         _attn_sigmoid_gate_bwd_kernel[grid](
             d_gated,
             attn_out,
             gate_pre,
             d_attn,
             d_gate_dest,
+            seed_ptr,
             d_gated.stride(0),
             attn_out.stride(0),
             gate_pre.stride(0),
@@ -1562,7 +1607,8 @@ def fused_attn_sigmoid_gate_bwd(
             int(base_row),
             drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
-            int(drop_seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             WRITE_RECOMP_GATED=recompute_gated_inplace,
             HAS_DROPOUT=has_drop,
             EVEN_WIDTH=(width % 2 == 0),
@@ -1587,6 +1633,7 @@ def _swiglu_packed_bwd_with_out_kernel(
     gate_up_ptr,
     dy_ptr,
     dgate_up_ptr,
+    seed_ptr,
     stride_gu,
     stride_dy,
     stride_dgu,
@@ -1595,6 +1642,7 @@ def _swiglu_packed_bwd_with_out_kernel(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     WRITE_SWIGLU_INPLACE: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
@@ -1619,22 +1667,24 @@ def _swiglu_packed_bwd_with_out_kernel(
     if WRITE_SWIGLU_INPLACE:
         sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
         if HAS_DROPOUT:
+            seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
             keep = fmix32_pair_keep_row(
-                base_row + row, col0, inter_dim, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+                base_row + row, col0, inter_dim, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
             )
             sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
         tl.store(dy_ptr + row * stride_dy + cols, sw, mask=mask)
 
 
 def replay_dropped_swiglu_(
-    gate_up: torch.Tensor, out: torch.Tensor, drop_p: float, seed: int, tile_rows: int
+    gate_up: torch.Tensor, out: torch.Tensor, drop_p: float, seed: int | torch.Tensor, tile_rows: int
 ) -> None:
     """Recreate the resident backward's activation into an owned contiguous workspace."""
     rows, width = out.shape
     if out.is_cuda:
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(seed, out.device)
         _swiglu_packed_bwd_with_out_kernel[(rows, triton.cdiv(width, _ELEM_BLOCK))](
-            gate_up, out, out, gate_up.stride(0), width, width, width, 0, drop_threshold_u16(drop_p),
-            1.0 / (1.0 - drop_p) if drop_p else 1.0, int(seed) & 0x7FFFFFFF,
+            gate_up, out, out, seed_ptr, gate_up.stride(0), width, width, width, 0, drop_threshold_u16(drop_p),
+            1.0 / (1.0 - drop_p) if drop_p else 1.0, seed_i, HAS_SEED_PTR=has_seed_ptr,
             WRITE_SWIGLU_INPLACE=True, HAS_DROPOUT=drop_p > 0.0, EVEN_WIDTH=(width % 2 == 0),
             BLOCK=_ELEM_BLOCK, GRADIENT=False, num_warps=8,
         )
@@ -1657,6 +1707,7 @@ def expand_swiglu_derivative_(gate_up: torch.Tensor, packed: torch.Tensor, tile_
     width = two_i // 2
     dy = packed.view(-1)[: rows * width].view(rows, width)
     if packed.is_cuda:
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(0, packed.device)
         end = rows
         while end:
             start = (end + 1) // 2 if end > 1 else 0
@@ -1665,6 +1716,7 @@ def expand_swiglu_derivative_(gate_up: torch.Tensor, packed: torch.Tensor, tile_
                 gate_up[start:end],
                 dy[start:end],
                 packed[start:end],
+                seed_ptr,
                 gate_up.stride(0),
                 width,
                 packed.stride(0),
@@ -1672,7 +1724,8 @@ def expand_swiglu_derivative_(gate_up: torch.Tensor, packed: torch.Tensor, tile_
                 0,
                 0,
                 1.0,
-                0,
+                seed_i,
+                HAS_SEED_PTR=has_seed_ptr,
                 WRITE_SWIGLU_INPLACE=False,
                 HAS_DROPOUT=False,
                 EVEN_WIDTH=(width % 2 == 0),
@@ -1699,6 +1752,7 @@ def _swiglu_packed_bwd_colmajor_kernel(
     gate_up_ptr,
     dy_ptr,
     dgate_up_ptr,
+    seed_ptr,
     rows,
     stride_gu,
     stride_dy,
@@ -1708,6 +1762,7 @@ def _swiglu_packed_bwd_colmajor_kernel(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     WRITE_SWIGLU_INPLACE: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
@@ -1719,6 +1774,7 @@ def _swiglu_packed_bwd_colmajor_kernel(
     col0 = col_blk * BLOCK_N
     cols = col0 + tl.arange(0, BLOCK_N)
     cmask = cols < inter_dim
+    seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if (WRITE_SWIGLU_INPLACE and HAS_DROPOUT) else tl.full((), 0, tl.uint32)
     for r_i in tl.static_range(0, BLOCK_M):
         row = row_blk * BLOCK_M + r_i
         if row < rows:
@@ -1738,7 +1794,7 @@ def _swiglu_packed_bwd_colmajor_kernel(
                         base_row + row,
                         col0,
                         inter_dim,
-                        drop_seed.to(tl.uint32),
+                        seed_u32,
                         thresh_u16.to(tl.uint32),
                         BLOCK_N,
                         EVEN_WIDTH,
@@ -1754,7 +1810,7 @@ def fused_swiglu_packed_bwd_with_out(
     write_swiglu_inplace: bool = True,
     inplace_gate_up: bool = False,
     drop_p: float = 0.0,
-    drop_seed: int = 0,
+    drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
 ) -> torch.Tensor:
     """Computes ``d_gate_up [T, 2*I]`` from packed ``gate_up`` (optionally overwriting ``gate_up`` in place) and
@@ -1764,11 +1820,13 @@ def fused_swiglu_packed_bwd_with_out(
     d_gate_up = gate_up if inplace_gate_up else torch.empty_like(gate_up)
     has_drop = write_swiglu_inplace and drop_p > 0.0
     if gate_up.is_cuda:
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, gate_up.device)
         if rows >= 4 and inter >= 4096:
             _swiglu_packed_bwd_colmajor_kernel[(triton.cdiv(inter, 1024), triton.cdiv(rows, 4))](
                 gate_up,
                 d_swiglu,
                 d_gate_up,
+                seed_ptr,
                 rows,
                 gate_up.stride(0),
                 d_swiglu.stride(0),
@@ -1777,7 +1835,8 @@ def fused_swiglu_packed_bwd_with_out(
                 int(base_row),
                 drop_threshold_u16(drop_p),
                 float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
-                int(drop_seed) & 0x7FFFFFFF,
+                seed_i,
+                HAS_SEED_PTR=has_seed_ptr,
                 WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
                 HAS_DROPOUT=has_drop,
                 EVEN_WIDTH=(inter % 2 == 0),
@@ -1791,6 +1850,7 @@ def fused_swiglu_packed_bwd_with_out(
             gate_up,
             d_swiglu,
             d_gate_up,
+            seed_ptr,
             gate_up.stride(0),
             d_swiglu.stride(0),
             d_gate_up.stride(0),
@@ -1798,7 +1858,8 @@ def fused_swiglu_packed_bwd_with_out(
             int(base_row),
             drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
-            int(drop_seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
             HAS_DROPOUT=has_drop,
             EVEN_WIDTH=(inter % 2 == 0),

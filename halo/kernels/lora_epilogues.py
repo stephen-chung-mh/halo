@@ -19,6 +19,9 @@ from halo.kernels.masked_lora import (
     fmix32_pair_keep_1d,
     fmix32_pair_keep_2d,
     fmix32_pair_keep_row,
+    resolve_seed_u32,
+    scalar_seed_int,
+    split_drop_seed,
 )
 
 _ELEM_BLOCK = 2048
@@ -205,11 +208,13 @@ def fused_lora_b_swiglu_fwd(
 def _stateless_dropout_kernel(
     dst_ptr,
     src_ptr,
+    seed_ptr,
     n_elements,
     base_elem,
     thresh_u16,
     scale,
     seed,
+    HAS_SEED_PTR: tl.constexpr,
     ADD_TO_DST: tl.constexpr,
     EVEN_START: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -219,26 +224,31 @@ def _stateless_dropout_kernel(
     offs = start + tl.arange(0, BLOCK)
     mask = offs < n_elements
     x = tl.load(src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    keep = fmix32_pair_keep_1d(base_elem + start, seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_START)
+    seed_u32 = resolve_seed_u32(seed, seed_ptr, HAS_SEED_PTR)
+    keep = fmix32_pair_keep_1d(base_elem + start, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_START)
     y = tl.where(keep, x * scale, 0.0)
     if ADD_TO_DST:
         y = tl.load(dst_ptr + offs, mask=mask, other=0.0).to(tl.float32) + y
     tl.store(dst_ptr + offs, y.to(dst_ptr.dtype.element_ty), mask=mask)
 
 
-def _cpu_stateless_dropout_mask(shape: tuple[int, ...], p: float, seed: int, *, base_row: int = 0) -> torch.Tensor:
+def _cpu_stateless_dropout_mask(
+    shape: tuple[int, ...], p: float, seed: int | torch.Tensor, *, base_row: int = 0
+) -> torch.Tensor:
+    seed_i = scalar_seed_int(seed)
     if len(shape) == 2:
-        return cpu_philox_mask(shape[0], shape[1], p, seed, base_row=base_row)
+        return cpu_philox_mask(shape[0], shape[1], p, seed_i, base_row=base_row)
     total = 1
     for dim in shape:
         total *= dim
-    return cpu_philox_mask(1, total, p, seed, base_row=0).view(shape)
+    return cpu_philox_mask(1, total, p, seed_i, base_row=0).view(shape)
 
 
 @triton.jit(do_not_specialize=["base_row", "thresh_u16", "scale", "seed"])
 def _stateless_dropout_2d_strided_kernel(
     dst_ptr,
     src_ptr,
+    seed_ptr,
     stride_dst,
     stride_src,
     width,
@@ -246,6 +256,7 @@ def _stateless_dropout_2d_strided_kernel(
     thresh_u16,
     scale,
     seed,
+    HAS_SEED_PTR: tl.constexpr,
     ADD_TO_DST: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -256,8 +267,9 @@ def _stateless_dropout_2d_strided_kernel(
     cols = col0 + tl.arange(0, BLOCK)
     mask = cols < width
     x = tl.load(src_ptr + row * stride_src + cols, mask=mask, other=0.0).to(tl.float32)
+    seed_u32 = resolve_seed_u32(seed, seed_ptr, HAS_SEED_PTR)
     keep = fmix32_pair_keep_row(
-        base_row + row, col0, width, seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+        base_row + row, col0, width, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
     )
     y = tl.where(keep, x * scale, 0.0)
     if ADD_TO_DST:
@@ -268,7 +280,7 @@ def _stateless_dropout_2d_strided_kernel(
 def stateless_dropout(
     x: torch.Tensor,
     p: float,
-    seed: int,
+    seed: int | torch.Tensor,
     *,
     base_row: int = 0,
     out: torch.Tensor | None = None,
@@ -290,17 +302,20 @@ def stateless_dropout(
     ):
         rows, width = x.shape
         dst = torch.empty((rows, width), device=x.device, dtype=x.dtype) if out is None else out
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(seed, x.device)
         grid = (rows, triton.cdiv(width, _ELEM_BLOCK))
         _stateless_dropout_2d_strided_kernel[grid](
             dst,
             x,
+            seed_ptr,
             dst.stride(0),
             x.stride(0),
             width,
             int(base_row),
             drop_threshold_u16(p),
             scale,
-            int(seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             ADD_TO_DST=False,
             EVEN_WIDTH=(width % 2 == 0),
             BLOCK=_ELEM_BLOCK,
@@ -312,14 +327,17 @@ def stateless_dropout(
     if src.is_cuda:
         n = src.numel()
         base_elem = int(base_row) * (src.shape[1] if src.ndim == 2 else 1)
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(seed, src.device)
         _stateless_dropout_kernel[(triton.cdiv(n, _DROP_BLOCK),)](
             dst,
             src,
+            seed_ptr,
             n,
             base_elem,
             drop_threshold_u16(p),
             scale,
-            int(seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             ADD_TO_DST=False,
             EVEN_START=(base_elem % 2 == 0),
             BLOCK=_DROP_BLOCK,
@@ -331,7 +349,7 @@ def stateless_dropout(
     return dst
 
 
-def stateless_dropout_(x: torch.Tensor, p: float, seed: int, *, base_row: int = 0) -> torch.Tensor:
+def stateless_dropout_(x: torch.Tensor, p: float, seed: int | torch.Tensor, *, base_row: int = 0) -> torch.Tensor:
     """In-place deterministic dropout using paired-lane ``fmix32`` hash (0 saved mask bytes)."""
     if p <= 0.0:
         return x
@@ -342,14 +360,17 @@ def stateless_dropout_(x: torch.Tensor, p: float, seed: int, *, base_row: int = 
     if x.is_cuda:
         n = x.numel()
         base_elem = int(base_row) * (x.shape[1] if x.ndim == 2 else 1)
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(seed, x.device)
         _stateless_dropout_kernel[(triton.cdiv(n, _DROP_BLOCK),)](
             x,
             x,
+            seed_ptr,
             n,
             base_elem,
             drop_threshold_u16(p),
             scale,
-            int(seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             ADD_TO_DST=False,
             EVEN_START=(base_elem % 2 == 0),
             BLOCK=_DROP_BLOCK,
@@ -362,7 +383,7 @@ def stateless_dropout_(x: torch.Tensor, p: float, seed: int, *, base_row: int = 
 
 
 def stateless_dropout_add_(
-    dst: torch.Tensor, src: torch.Tensor, p: float, seed: int, *, base_row: int = 0
+    dst: torch.Tensor, src: torch.Tensor, p: float, seed: int | torch.Tensor, *, base_row: int = 0
 ) -> torch.Tensor:
     """In-place fused ``dst += stateless_dropout(src, p, seed)`` with 0 saved mask bytes."""
     if p <= 0.0:
@@ -371,17 +392,20 @@ def stateless_dropout_add_(
     if dst.is_cuda and dst.ndim == 2 and (not dst.is_contiguous() or not src.is_contiguous()) and dst.stride(1) == 1:
         src_2d = src if src.stride(1) == 1 else src.contiguous()
         rows, width = dst.shape
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(seed, dst.device)
         grid = (rows, triton.cdiv(width, _ELEM_BLOCK))
         _stateless_dropout_2d_strided_kernel[grid](
             dst,
             src_2d,
+            seed_ptr,
             dst.stride(0),
             src_2d.stride(0),
             width,
             int(base_row),
             drop_threshold_u16(p),
             scale,
-            int(seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             ADD_TO_DST=True,
             EVEN_WIDTH=(width % 2 == 0),
             BLOCK=_ELEM_BLOCK,
@@ -392,14 +416,17 @@ def stateless_dropout_add_(
     if dst.is_cuda and dst.is_contiguous():
         n = dst.numel()
         base_elem = int(base_row) * (dst.shape[1] if dst.ndim == 2 else 1)
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(seed, dst.device)
         _stateless_dropout_kernel[(triton.cdiv(n, _DROP_BLOCK),)](
             dst,
             src_c,
+            seed_ptr,
             n,
             base_elem,
             drop_threshold_u16(p),
             scale,
-            int(seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             ADD_TO_DST=True,
             EVEN_START=(base_elem % 2 == 0),
             BLOCK=_DROP_BLOCK,
@@ -651,6 +678,7 @@ def _drop_mm_fwd_splitk_kernel(
     x_ptr,
     a_ptr,
     out_f32_ptr,
+    seed_ptr,
     m_dim,
     n_dim: tl.constexpr,
     k_dim: tl.constexpr,
@@ -661,6 +689,7 @@ def _drop_mm_fwd_splitk_kernel(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -680,7 +709,7 @@ def _drop_mm_fwd_splitk_kernel(
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     dt = x_ptr.dtype.element_ty
     rm_u32 = (base_row + rm).to(tl.uint32)
-    seed_u32 = drop_seed.to(tl.uint32)
+    seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
     thr_u32 = thresh_u16.to(tl.uint32)
     for k0 in range(k_start, k_end, BLOCK_K):
         rk = k0 + tl.arange(0, BLOCK_K)
@@ -698,6 +727,7 @@ def _tma_drop_mm_fwd_kernel(
     x_ptr,
     a_ptr,
     out_ptr,
+    seed_ptr,
     m_dim,
     n_dim: tl.constexpr,
     k_dim: tl.constexpr,
@@ -709,6 +739,7 @@ def _tma_drop_mm_fwd_kernel(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -734,7 +765,7 @@ def _tma_drop_mm_fwd_kernel(
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     dt = x_ptr.dtype.element_ty
     rm_u32 = (base_row + off_m).to(tl.uint32) + tl.arange(0, BLOCK_M).to(tl.uint32)
-    seed_u32 = drop_seed.to(tl.uint32)
+    seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
     thr_u32 = thresh_u16.to(tl.uint32)
     for k0 in tl.range(k_start, k_end, BLOCK_K, num_stages=K_STAGES, warp_specialize=WARP_SPEC):
         x = desc_x.load([off_m, k0])
@@ -753,7 +784,7 @@ def _launch_tma_drop_mm_fwd(
     x: torch.Tensor,
     a_mat: torch.Tensor,
     drop_p: float,
-    seed: int,
+    seed: int | torch.Tensor,
     base_row: int,
     *,
     block_m: int,
@@ -768,13 +799,14 @@ def _launch_tma_drop_mm_fwd(
     grid = (triton.cdiv(rows, block_m), triton.cdiv(r_dim, block_n), split_k)
     thresh = drop_threshold_u16(drop_p)
     scale = float(1.0 / (1.0 - drop_p))
-    seed_i = int(seed) & 0x7FFFFFFF
+    seed_i, seed_ptr, has_seed_ptr = split_drop_seed(seed, x.device)
     if split_k == 1:
         dst = torch.empty((rows, r_dim), device=x.device, dtype=x.dtype) if out is None else out
         _tma_drop_mm_fwd_kernel[grid](
             x,
             a_mat,
             dst,
+            seed_ptr,
             rows,
             r_dim,
             k_dim,
@@ -786,6 +818,7 @@ def _launch_tma_drop_mm_fwd(
             thresh,
             scale,
             seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_K=128,
@@ -800,6 +833,7 @@ def _launch_tma_drop_mm_fwd(
         x,
         a_mat,
         part,
+        seed_ptr,
         rows,
         r_dim,
         k_dim,
@@ -811,6 +845,7 @@ def _launch_tma_drop_mm_fwd(
         thresh,
         scale,
         seed_i,
+        HAS_SEED_PTR=has_seed_ptr,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=128,
@@ -830,7 +865,7 @@ def fused_drop_mm_fwd(
     x: torch.Tensor,
     a_mat: torch.Tensor,
     drop_p: float,
-    seed: int,
+    seed: int | torch.Tensor,
     *,
     base_row: int = 0,
     inplace_x: bool = False,
@@ -904,11 +939,13 @@ def fused_drop_mm_fwd(
         out_f32 = torch.zeros((rows, r_dim), device=x.device, dtype=torch.float32)
         block_n = max(16, triton.next_power_of_2(r_dim))
         split_k = 8
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(seed, x.device)
         grid = (triton.cdiv(rows, 64), split_k)
         _drop_mm_fwd_splitk_kernel[grid](
             x,
             a_mat,
             out_f32,
+            seed_ptr,
             rows,
             r_dim,
             k_dim,
@@ -918,7 +955,8 @@ def fused_drop_mm_fwd(
             int(base_row),
             drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)),
-            int(seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             EVEN_WIDTH=(k_dim % 2 == 0),
             BLOCK_M=64,
             BLOCK_N=block_n,
@@ -953,6 +991,7 @@ def _fused_add_dropout_mm_kernel(
     dst_ptr,
     dh_ptr,
     a_ptr,
+    seed_ptr,
     m_dim,
     n_dim: tl.constexpr,
     k_dim: tl.constexpr,
@@ -963,6 +1002,7 @@ def _fused_add_dropout_mm_kernel(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -987,8 +1027,9 @@ def _fused_add_dropout_mm_kernel(
     dst_ptrs = dst_ptr + rm[:, None] * stride_dm + rn[None, :]
     dst_val = tl.load(dst_ptrs, mask=mask_mn, other=0.0).to(tl.float32)
     rm_u32 = (base_row + rm).to(tl.uint32)
+    seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
     keep = fmix32_pair_keep_2d(
-        rm_u32, col0, n_dim, drop_seed.to(tl.uint32), thresh_u16.to(tl.uint32), BLOCK_N, EVEN_WIDTH
+        rm_u32, col0, n_dim, seed_u32, thresh_u16.to(tl.uint32), BLOCK_N, EVEN_WIDTH
     )
     out = dst_val + tl.where(keep, acc * drop_scale, 0.0)
     tl.store(dst_ptrs, out.to(dst_ptr.dtype.element_ty), mask=mask_mn)
@@ -999,6 +1040,7 @@ def _tma_add_dropout_mm_kernel(
     dst_ptr,
     dh_ptr,
     a_ptr,
+    seed_ptr,
     m_dim,
     n_dim: tl.constexpr,
     k_dim: tl.constexpr,
@@ -1009,6 +1051,7 @@ def _tma_add_dropout_mm_kernel(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -1030,7 +1073,7 @@ def _tma_add_dropout_mm_kernel(
     num_m = tl.cdiv(m_dim, BLOCK_M)
     num_n = tl.cdiv(n_dim, BLOCK_N)
     total = num_m * num_n
-    seed_u32 = drop_seed.to(tl.uint32)
+    seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
     thr_u32 = thresh_u16.to(tl.uint32)
     for tid in tl.range(start_pid, total, PERSIST_SMS, num_stages=LOOP_STAGES, warp_specialize=WARP_SPEC):
         pid_m = tid // num_n
@@ -1052,7 +1095,7 @@ def fused_add_dropout_mm_(
     dh: torch.Tensor,
     a_mat: torch.Tensor,
     drop_p: float,
-    seed: int,
+    seed: int | torch.Tensor,
     *,
     base_row: int = 0,
     scratch: torch.Tensor | None = None,
@@ -1097,10 +1140,12 @@ def fused_add_dropout_mm_(
             bm, bn = (64, 128) if k_dim == 128 else (128, 128)
         num_sms = _device_num_sms(dst.device)
         n_tiles = triton.cdiv(rows, bm) * triton.cdiv(n_dim, bn)
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(seed, dst.device)
         _tma_add_dropout_mm_kernel[(min(n_tiles, num_sms),)](
             dst,
             dh,
             a_mat,
+            seed_ptr,
             rows,
             n_dim,
             k_dim,
@@ -1110,7 +1155,8 @@ def fused_add_dropout_mm_(
             int(base_row),
             drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)),
-            int(seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             BLOCK_M=bm,
             BLOCK_N=bn,
             BLOCK_K=k_dim,
@@ -1134,11 +1180,13 @@ def fused_add_dropout_mm_(
     ):
         block_k = min(64, triton.next_power_of_2(k_dim))
         bm = 64 if is_hopper else 32
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(seed, dst.device)
         grid = (triton.cdiv(rows, bm), triton.cdiv(n_dim, 128))
         _fused_add_dropout_mm_kernel[grid](
             dst,
             dh,
             a_mat,
+            seed_ptr,
             rows,
             n_dim,
             k_dim,
@@ -1148,7 +1196,8 @@ def fused_add_dropout_mm_(
             int(base_row),
             drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)),
-            int(seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             EVEN_WIDTH=(n_dim % 2 == 0),
             BLOCK_M=bm,
             BLOCK_N=128,
@@ -1448,20 +1497,22 @@ def warm_lora_epilogue_kernels(
             if _tma_available() and lora_rank == 64 and torch.cuda.get_device_capability(device)[0] >= 9:
                 _ensure_tma_allocator()
                 nsms = _device_num_sms(device)
+                seed_i, seed_ptr, has_seed_ptr = split_drop_seed(1, device)
                 for n_w, k_w, bm_w in ((inter, 64, 128), (q_cols, 64, 128), (hidden_size, 128, 64)):
                     if n_w >= 256 and n_w % 8 == 0:
                         d_w = torch.zeros((bm_w, n_w), device=device, dtype=dtype)
                         h_w = torch.zeros((bm_w, k_w), device=device, dtype=dtype)
                         a_w = torch.zeros((k_w, n_w), device=device, dtype=dtype)
                         _tma_add_dropout_mm_kernel[(1,)](
-                            d_w, h_w, a_w, bm_w, n_w, k_w, d_w.stride(0), h_w.stride(0), a_w.stride(0),
-                            0, drop_threshold_u16(0.05), 1.0 / 0.95, 1,
+                            d_w, h_w, a_w, seed_ptr, bm_w, n_w, k_w, d_w.stride(0), h_w.stride(0), a_w.stride(0),
+                            0, drop_threshold_u16(0.05), 1.0 / 0.95, seed_i, HAS_SEED_PTR=has_seed_ptr,
                             BLOCK_M=bm_w, BLOCK_N=128, BLOCK_K=k_w, PERSIST_SMS=nsms, LOOP_STAGES=3,
                             WARP_SPEC=False, num_warps=8, num_stages=1,
                         )
         elif _tma_available() and lora_rank == 64:
             _ensure_tma_allocator()
             nsms = _device_num_sms(device)
+            seed_i, seed_ptr, has_seed_ptr = split_drop_seed(1, device)
             sw_128 = torch.zeros((128, inter), device=device, dtype=dtype)
             a_i64 = torch.zeros((64, inter), device=device, dtype=dtype)
             h_r128 = torch.zeros((128, 64), device=device, dtype=dtype)
@@ -1478,8 +1529,8 @@ def warm_lora_epilogue_kernels(
             ):
                 if n_w >= 256 and n_w % 8 == 0:
                     _tma_add_dropout_mm_kernel[(1,)](
-                        d_w, h_w, a_w, 128, n_w, k_w, d_w.stride(0), h_w.stride(0), a_w.stride(0),
-                        0, drop_threshold_u16(0.05), 1.0 / 0.95, 1,
+                        d_w, h_w, a_w, seed_ptr, 128, n_w, k_w, d_w.stride(0), h_w.stride(0), a_w.stride(0),
+                        0, drop_threshold_u16(0.05), 1.0 / 0.95, seed_i, HAS_SEED_PTR=has_seed_ptr,
                         BLOCK_M=bm_w, BLOCK_N=bn_w, BLOCK_K=k_w, PERSIST_SMS=nsms, LOOP_STAGES=3,
                         WARP_SPEC=True, num_warps=8, num_stages=1,
                     )

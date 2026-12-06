@@ -44,6 +44,8 @@ _CacheKey = tuple[int, int, tuple[int, int], tuple[int, int], torch.dtype, torch
 _device_support_cache: dict[int, bool] = {}
 _packed_weight_cache: OrderedDict[_CacheKey, PackedNvfp4Weight] = OrderedDict()
 _slot_state_cache: dict[_CacheKey, _WeightSlotState] = {}
+_const_ring_steps: dict[int, torch.Tensor] = {}
+_graph_ring_step: dict[int, torch.Tensor] = {}
 _cache_max_entries: list[int | None] = [None]
 _warned_modes: set[str] = set()
 
@@ -438,12 +440,10 @@ def _quant_nvfp4_ptx_delayed_kernel(
     out_sf_ptr,
     ring_ptr,
     out_s_glob_ptr,
+    step_ptr,
     M,
     K,
     stride_xm,
-    read_idx,
-    write_idx,
-    clear_idx,
     HEADROOM: tl.constexpr,
     K_SF_PAD: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -451,11 +451,16 @@ def _quant_nvfp4_ptx_delayed_kernel(
 ):
     """Single-pass Blackwell PTX NVFP4 quantizer with a lock-free 3-slot ``atomic_max`` delayed-scale ring.
 
-    Each call reads ``ring[read_idx]`` (previous call's exact ``amax``), records the current call's ``amax`` via a
-    monotonic-filtered ``atomic_max`` into ``ring[write_idx]``, and CTA ``(0, 0)`` writes ``s_glob`` and clears the
-    disjoint slot ``ring[clear_idx]`` for the next step without extra kernel launches or host syncs."""
+    Reads an on-device step counter from ``step_ptr`` (so CUDA Graph replays advance modulo-3 slots without
+    host sync or recapturing), reads ``ring[step % 3]``, records the current call's ``amax`` into
+    ``ring[(step + 1) % 3]``, and CTA ``(0, 0)`` writes ``s_glob`` and clears ``ring[(step + 2) % 3]``."""
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
+
+    step = tl.load(step_ptr) & 0x7FFFFFFF
+    read_idx = step % 3
+    write_idx = (step + 1) % 3
+    clear_idx = (step + 2) % 3
 
     prev_amax_i32 = tl.load(ring_ptr + read_idx)
     prev_amax = prev_amax_i32.to(tl.float32, bitcast=True)
@@ -662,10 +667,64 @@ def warm_nvfp4_bwd_weights(role_weights: Iterable[tuple[str, torch.Tensor]]) -> 
     return packed
 
 
+def _const_step_ptr(device: torch.device, mod3: int) -> torch.Tensor:
+    idx = device.index or 0
+    tbl = _const_ring_steps.get(idx)
+    if tbl is None:
+        tbl = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+        _const_ring_steps[idx] = tbl
+    return tbl[mod3 : mod3 + 1]
+
+
+def _graph_step_ptr(device: torch.device) -> torch.Tensor:
+    idx = device.index or 0
+    buf = _graph_ring_step.get(idx)
+    if buf is None:
+        buf = torch.zeros((1,), dtype=torch.int32, device=device)
+        _graph_ring_step[idx] = buf
+    return buf
+
+
+def snapshot_nvfp4_rings(device: torch.device) -> tuple[torch.device, list[tuple[_WeightSlotState, torch.Tensor, int, bool]]]:
+    """Snapshot all active delayed-scale rings on ``device`` so CUDA Graph side-stream warmup leaves step state intact."""
+    entries: list[tuple[_WeightSlotState, torch.Tensor, int, bool]] = []
+    for slot in _slot_state_cache.values():
+        if slot.amax_ring.device == device and slot.ring_initialized:
+            entries.append((slot, slot.amax_ring.clone(), slot.ring_step, slot.ring_initialized))
+    return (device, entries)
+
+
+def restore_nvfp4_rings(
+    snapshot: tuple[torch.device, list[tuple[_WeightSlotState, torch.Tensor, int, bool]]],
+) -> None:
+    """Restore snapshotted delayed-scale rings and align the on-device graph step counter before capture."""
+    device, entries = snapshot
+    if not entries:
+        return
+    base_step = entries[0][2]
+    for slot, ring_copy, step_val, init_val in entries:
+        slot.amax_ring.copy_(ring_copy)
+        slot.ring_step = step_val
+        slot.ring_initialized = init_val
+    # Initialize to (base_step - 1) mod 3 so the first replay's advance_nvfp4_ring_step lands on base_step.
+    _graph_step_ptr(device).fill_((base_step - 1) % 3)
+
+
+def advance_nvfp4_ring_step(device: torch.device) -> None:
+    """Advance the on-device modulo-3 delayed-scale ring counter right before a CUDA Graph backward replay."""
+    if device.type != "cuda":
+        return
+    buf = _graph_ring_step.get(device.index or 0)
+    if buf is not None:
+        buf.add_(1)
+
+
 def clear_nvfp4_bwd_cache() -> None:
     """Release all cached NVFP4 backward weight payloads, slot states, and reset cache bounds."""
     _packed_weight_cache.clear()
     _slot_state_cache.clear()
+    _const_ring_steps.clear()
+    _graph_ring_step.clear()
     _cache_max_entries[0] = None
 
 
@@ -749,21 +808,17 @@ def nvfp4_frozen_bwd_mm(
             slot.ring_step = 0
             slot.ring_initialized = True
         step = slot.ring_step
-        read_idx = step % 3
-        write_idx = (step + 1) % 3
-        clear_idx = (step + 2) % 3
+        step_ptr = _graph_step_ptr(grad_out.device) if capturing else _const_step_ptr(grad_out.device, step % 3)
         _quant_nvfp4_ptx_delayed_kernel[grid](
             grad_out,
             out_q,
             out_sf,
             slot.amax_ring,
             slot.s_glob_a_buf,
+            step_ptr,
             m_dim,
             k_dim,
             grad_out.stride(0),
-            read_idx,
-            write_idx,
-            clear_idx,
             HEADROOM=_DELAYED_HEADROOM,
             K_SF_PAD=k_sf_pad,
             BLOCK_M=32,
