@@ -28,16 +28,18 @@ from halo.kernels.muse_glimmer import (
 )
 from halo.models.families import muse_glimmer
 from halo.models.families.muse_glimmer import (
+    _is_unpadded_contiguous_batch,
+    _offloadable_vision_submodules,
+    apply_muse_glimmer_patches,
+    run_fused_decoder_layer,
+)
+from halo.models.remat_planner import (
     TIER_ATTN_KEPT_DOWN_EXEMPT,
     TIER_DOWN_EXEMPT_CKPT,
     TIER_FULL_CKPT,
     TIER_FULL_SAVE,
-    _is_unpadded_contiguous_batch,
-    _offloadable_vision_submodules,
-    apply_muse_glimmer_patches,
     resolve_layer_tiers,
     resolve_x_mid_retention,
-    run_fused_decoder_layer,
     used_tier_bytes,
 )
 from halo.models.segment_markers import single_row_varlen_kwargs

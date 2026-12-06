@@ -30,6 +30,12 @@ from halo.kernels.lora_epilogues import (
     stateless_dropout,
     stateless_dropout_,
 )
+from halo.kernels.lowp.nvfp4_adjoint import (
+    nvfp4_bwd_enabled,
+    nvfp4_bwd_uses,
+    nvfp4_frozen_bwd_mm,
+    warm_nvfp4_bwd_weights,
+)
 from halo.kernels.masked_lora import (
     fused_masked_lora_a_fwd,
     fused_masked_lora_dx_add_,
@@ -960,7 +966,7 @@ def _mlp_tiled_backward(
             gu_t, hg_t, hu_t = _gu_lora_forward(
                 h2_t, binding, inter, seeds_gu=seeds_gu, base_row=t0, out=dest, inplace_h2=shared_gu
             )
-        d_sw_t = torch.mm(dyd_t, binding.w_down)
+        d_sw_t = nvfp4_frozen_bwd_mm(dyd_t, binding.w_down, role="down")
         d_hd_t = _scaled_mm_grad(dyd_t, lc.b_d, s_d, dt)
         _add_dropped_mm_(d_sw_t, d_hd_t, lc.a_d, binding.drop_d, seed_d, base_row=t0)
         if gu_t.dtype == torch.uint8:
@@ -998,7 +1004,7 @@ def _mlp_tiled_backward(
         del d_hd_t, sw_t
 
         dh2_t = d_h2[t0:t1]
-        torch.mm(d_gu_t, binding.w_gu, out=dh2_t)
+        nvfp4_frozen_bwd_mm(d_gu_t, binding.w_gu, role="gu", out=dh2_t)
         if shared_gu:
             if (
                 d_gu_t.is_cuda
@@ -1705,14 +1711,14 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 replay_dropped_swiglu_(gate_up, d_swiglu, binding.drop_d, seed_d, mlp_tile)
                 d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
                 d_a_d = _mm_to_dtype(d_h_d.t(), d_swiglu, a_d.dtype)
-                torch.mm(d_y_down, binding.w_down, out=d_swiglu)
+                nvfp4_frozen_bwd_mm(d_y_down, binding.w_down, role="down", out=d_swiglu)
                 d_swiglu_scratch = d_gate_up.view(-1)[tokens * inter :].view(tokens, inter)
                 _add_dropped_mm_(
                     d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d, scratch=d_swiglu_scratch
                 )
                 expand_swiglu_derivative_(gate_up, d_gate_up, mlp_tile)
             else:
-                d_swiglu = torch.mm(d_y_down, binding.w_down)
+                d_swiglu = nvfp4_frozen_bwd_mm(d_y_down, binding.w_down, role="down")
                 d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
                 _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
                 d_gate_up = fused_swiglu_packed_bwd_with_out(
@@ -1734,6 +1740,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             use_gu_adjoint = (
                 shared_gu
                 and lc.w_gu_aug is not None
+                and not nvfp4_bwd_uses("gu", d_gate_up.device)
                 and (d_gate_up.is_cuda or _force_w_aug_override is True)
                 and tokens <= 4096
             )
@@ -1743,7 +1750,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 dh_gu = d_h2_aug[:, hidden:]
                 del d_h2_aug
             else:
-                d_h2 = torch.mm(d_gate_up, binding.w_gu)
+                d_h2 = nvfp4_frozen_bwd_mm(d_gate_up, binding.w_gu, role="gu")
                 dh_gu = None
             r_g = lc.a_g.shape[0]
             r_u = lc.a_u.shape[0]
@@ -1904,6 +1911,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
         use_o_adjoint = (
             lc.w_o_aug is not None
+            and not nvfp4_bwd_uses("o", d_y_o.device)
             and (d_y_o.is_cuda or _force_w_aug_override is True)
             and (tokens <= 4096 or not (d_y_o.is_cuda and _is_blackwell(d_y_o.device)))
         )
@@ -1913,7 +1921,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             d_h_o = d_gated_aug[:, q_cols:]
             del d_gated_aug
         else:
-            d_gated = torch.mm(d_y_o, binding.w_o)
+            d_gated = nvfp4_frozen_bwd_mm(d_y_o, binding.w_o, role="o")
             d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
         _add_dropped_mm_(d_gated, d_h_o, lc.a_o, binding.drop_o, seed_o)
 
@@ -2060,7 +2068,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
             if use_fused_h1_drop:
                 # Reuse dy_add's paired-lane dropout keep mask to emit h1_drop in-place over tmp_h1 (0 bit diffs, -51 launches).
-                d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
+                d_h1 = nvfp4_frozen_bwd_mm(d_qkvg, binding.w_qkvg, role="qkv")
                 del d_qkvg
                 tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
                 dx_in = centered_rmsnorm_bwd_dx(
@@ -2099,7 +2107,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 d_a_v = d_a_qkv[r_q + r_k :] if d_a_qkv.dtype == a_v.dtype else d_a_qkv[r_q + r_k :].to(a_v.dtype)
                 del h1_drop
                 if ctx.needs_input_grad[0]:
-                    d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
+                    d_h1 = nvfp4_frozen_bwd_mm(d_qkvg, binding.w_qkvg, role="qkv")
                     if (
                         d_h1.is_cuda
                         and (_is_blackwell(d_h1.device) or tokens >= 2048)
@@ -2150,7 +2158,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 out_dtypes=(a_q.dtype, a_k.dtype, a_v.dtype),
             )
             if ctx.needs_input_grad[0]:
-                d_h1 = torch.mm(d_qkvg, binding.w_qkvg)
+                d_h1 = nvfp4_frozen_bwd_mm(d_qkvg, binding.w_qkvg, role="qkv")
                 fused_masked_lora_dx_add_(
                     d_h1, (d_h_q, d_h_k, d_h_v), (lc.a_q, lc.a_k, lc.a_v), s_qkv, drop_p=binding.drop_qkv, seeds=seeds_qkv
                 )
@@ -2501,6 +2509,17 @@ def _build_text_model_forward(original):
             bindings.append(binding)
         _sync_lora_caches(b.lora_cache for b in bindings)
         _maybe_configure_hopper_cublaslt(hidden_states.device)
+        if nvfp4_bwd_enabled(hidden_states.device):
+            warm_nvfp4_bwd_weights(
+                (role, weight)
+                for b in bindings
+                for role, weight in (
+                    ("down", b.w_down),
+                    ("gu", b.w_gu),
+                    ("o", b.w_o),
+                    ("qkv", b.w_qkvg),
+                )
+            )
 
         # Detach dummy requires_grad installed by enable_input_require_grads() when embed_tokens is frozen so Layer 0
         # skips computing unused dx_in (never detaching caller-supplied trainable inputs_embeds or fallback paths).
