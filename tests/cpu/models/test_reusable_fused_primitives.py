@@ -11,6 +11,7 @@ import torch
 from peft import LoraConfig, get_peft_model
 from torch import nn
 
+from halo.kernels.muse_glimmer import _select_1tok_qk_chunk, fused_swiglu_packed_bwd_with_out
 from halo.models.direct_flash import (
     _adapt_flash_func,
     _DirectFlashAttn4,
@@ -89,15 +90,23 @@ def test_direct_flash4_bwd_pack_gqa_swa_regime_dispatch(monkeypatch):
     monkeypatch.delenv("HALO_FA4_BWD_PACK_GQA_SWA", raising=False)
     q_big = torch.empty((1, 8192, 32, 1), dtype=torch.bfloat16)
     k_gqa = torch.empty((1, 8192, 2, 1), dtype=torch.bfloat16)
-    k_mha = torch.empty((1, 8192, 16, 1), dtype=torch.bfloat16)
+    k_mha = torch.empty((1, 8192, 32, 1), dtype=torch.bfloat16)
     q_small = torch.empty((1, 4096, 32, 1), dtype=torch.bfloat16)
     k_small = torch.empty((1, 4096, 2, 1), dtype=torch.bfloat16)
-    # Sliding-window + high-GQA (>=4:1) + B*S >= 8192 enables bwd pack_gqa; full/small/low-GQA/det stay off.
-    assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (511, 511), False) is True
-    assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (-1, -1), False) is False
-    assert _want_fa4_bwd_pack_gqa(q_small, k_small, (511, 511), False) is False
-    assert _want_fa4_bwd_pack_gqa(q_big, k_mha, (511, 511), False) is False
-    assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (511, 511), True) is False
+    # Small SWA window (w511) at 8k+ enables pack_gqa; full/small/MHA/deterministic stay off.
+    assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (511, 511), False, sm_count=148) is True
+    assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (-1, -1), False, sm_count=148) is False
+    assert _want_fa4_bwd_pack_gqa(q_small, k_small, (511, 511), False, sm_count=148) is False
+    assert _want_fa4_bwd_pack_gqa(q_big, k_mha, (511, 511), False, sm_count=148) is False
+    assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (511, 511), True, sm_count=148) is False
+    # Exact LPT wave-imbalance separation on W=2048 (Muse-Glimmer) & W=4096 (Mistral):
+    # same 512 CTAs: 8192x4 (rho=1.023) -> True, 16384x2 (rho=1.228) -> False; 32768x2 (rho=1.042) -> True.
+    assert _want_fa4_bwd_pack_gqa(torch.empty((4, 8192, 32, 1)), torch.empty((4, 8192, 2, 1)), (2047, 2047), False, sm_count=148) is True
+    assert _want_fa4_bwd_pack_gqa(torch.empty((2, 16384, 32, 1)), torch.empty((2, 16384, 2, 1)), (2047, 2047), False, sm_count=148) is False
+    assert _want_fa4_bwd_pack_gqa(torch.empty((1, 16384, 32, 1)), torch.empty((1, 16384, 2, 1)), (2047, 2047), False, sm_count=148) is False
+    assert _want_fa4_bwd_pack_gqa(torch.empty((2, 32768, 32, 1)), torch.empty((2, 32768, 2, 1)), (2047, 2047), False, sm_count=148) is True
+    assert _want_fa4_bwd_pack_gqa(torch.empty((1, 16384, 32, 1)), torch.empty((1, 16384, 2, 1)), (4095, 4095), False, sm_count=148) is False
+    assert _want_fa4_bwd_pack_gqa(torch.empty((1, 16384, 32, 1)), torch.empty((1, 16384, 8, 1)), (4095, 4095), False, sm_count=148) is True
     # Explicit user env or opt-out switch disables automatic override.
     monkeypatch.setenv("HALO_FA4_BWD_PACK_GQA_SWA", "0")
     assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (511, 511), False) is False
@@ -268,6 +277,27 @@ def test_lora_cache_packing_sync_and_state_dict_clone_on_generic_block(adapter_d
     ptrs = [v.untyped_storage().data_ptr() for v in sd.values() if torch.is_tensor(v)]
     assert all(v.is_contiguous() for v in sd.values() if torch.is_tensor(v))
     assert len(ptrs) == len(set(ptrs))
+
+
+def test_swiglu_bwd_row_amax_and_empty_rows():
+    torch.manual_seed(42)
+    gu = torch.randn((5, 32), dtype=torch.bfloat16)
+    dy = torch.randn((5, 16), dtype=torch.bfloat16)
+    amax = torch.full((5,), -1, dtype=torch.int32)
+    dgu = fused_swiglu_packed_bwd_with_out(gu, dy.clone(), write_swiglu_inplace=True, row_amax_out=amax)
+    expected = dgu.abs().amax(dim=-1).float().view(torch.int32)
+    assert torch.equal(amax, expected)
+
+    # R14 empty-row fast path
+    amax0 = torch.empty((0,), dtype=torch.int32)
+    dgu0 = fused_swiglu_packed_bwd_with_out(
+        torch.empty((0, 32), dtype=torch.bfloat16),
+        torch.empty((0, 16), dtype=torch.bfloat16),
+        row_amax_out=amax0,
+    )
+    assert dgu0.shape == (0, 32)
+    assert _select_1tok_qk_chunk(32, torch.device("cpu"), 4096, is_bwd=True) == (32, 8)
+    assert _select_1tok_qk_chunk(32, torch.device("cpu"), 4096, is_bwd=False, force_chunk=4) == (4, 2)
 
 
 if __name__ == "__main__":

@@ -1243,14 +1243,38 @@ def _alloc_producer_fp8_buf(
 def _can_hopper_regime3_swiglu_down(
     binding: _LayerBinding, rows: int, inter: int, device: torch.device, dtype: torch.dtype
 ) -> bool:
-    lc = binding.lora_cache
+    # Disabled: 2D LoRA-B+SwiGLU-fwd (100->128->132 regs at 8 warps, 64 KiB smem) hits an SM90
+    # register-occupancy cliff against the widened 2-pass rowwise FP8 cast (-1.06 to -12.71 ms/step).
+    del binding, rows, inter, device, dtype
+    return False
+
+
+def _can_hopper_regime3_swiglu_bwd(
+    binding: _LayerBinding, rows: int, two_i: int, device: torch.device, dtype: torch.dtype
+) -> bool:
     return (
         rows >= 16
+        and two_i > 8192
+        and (two_i // 2) >= 4096
         and not _is_blackwell(device)
-        and lc.a_g.shape[0] == lc.a_u.shape[0]
-        and lc.a_g.shape[0] >= 16
-        and _can_hopper_rowfp8(binding, rows, inter, "down", device, dtype)
+        and not nvfp4_bwd_uses("gu", device)
+        and _can_hopper_rowfp8(binding, rows, two_i, "gu", device, dtype, is_bwd=True)
     )
+
+
+def _hopper_regime3_gu_bwd(
+    d_gate_up: torch.Tensor,
+    row_amax: torch.Tensor,
+    binding: _LayerBinding,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-pass Hopper rowwise FP8 quantization from producer-emitted ``row_amax``, then frozen ``gu`` bwd."""
+    assert binding.fp8 is not None and binding.fp8.gu is not None
+    dgu_q, dgu_s = rowwise_fp8_from_amax_and_drop(d_gate_up, row_amax, drop_p=0.0)
+    res = frozen_fp8_mm_nn_prequant_rowwise(dgu_q, dgu_s, binding.fp8.gu, out=out)
+    del dgu_q, dgu_s
+    return res
 
 
 def _can_fused_swiglu_fp8_down(binding: _LayerBinding, rows: int, inter: int, device: torch.device, dtype: torch.dtype) -> bool:
@@ -1694,6 +1718,7 @@ def _mlp_tiled_backward(
         d_sw_t = _base_mm_nn(dyd_t, binding.w_down, binding.fp8, "down")
         d_hd_t = _scaled_mm_grad(dyd_t, lc.b_d, s_d, dt)
         _add_dropped_mm_(d_sw_t, d_hd_t, lc.a_d, binding.drop_d, seed_d, base_row=t0)
+        dgu_amax_t: torch.Tensor | None = None
         if gu_t.dtype == torch.uint8:
             d_gu_t = fused_b128_swiglu_packed_bwd_with_out(
                 gu_t,
@@ -1704,6 +1729,8 @@ def _mlp_tiled_backward(
                 base_row=t0,
             )
         else:
+            if _can_hopper_regime3_swiglu_bwd(binding, rows, 2 * inter, h2.device, dt):
+                dgu_amax_t = torch.empty((rows,), device=h2.device, dtype=torch.int32)
             d_gu_t = fused_swiglu_packed_bwd_with_out(
                 gu_t,
                 d_sw_t,
@@ -1712,6 +1739,7 @@ def _mlp_tiled_backward(
                 drop_p=binding.drop_d,
                 drop_seed=seed_d,
                 base_row=t0,
+                row_amax_out=dgu_amax_t,
             )
         sw_t = d_sw_t
         del d_sw_t
@@ -1729,7 +1757,11 @@ def _mlp_tiled_backward(
         del d_hd_t, sw_t
 
         dh2_t = d_h2[t0:t1]
-        _base_mm_nn(d_gu_t, binding.w_gu, binding.fp8, "gu", out=dh2_t)
+        if dgu_amax_t is not None:
+            _hopper_regime3_gu_bwd(d_gu_t, dgu_amax_t, binding, out=dh2_t)
+            del dgu_amax_t
+        else:
+            _base_mm_nn(d_gu_t, binding.w_gu, binding.fp8, "gu", out=dh2_t)
         if shared_gu:
             if (
                 d_gu_t.is_cuda
@@ -2569,6 +2601,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 or tokens >= 32768
                 or torch.cuda.get_device_properties(gate_up.device).total_memory < _LARGE_VRAM_BYTES
             )
+            dgu_amax: torch.Tensor | None = None
             if pack_derivatives:
                 d_y_down = centered_rmsnorm_bwd_dx(
                     dx_out, down_state, post_ff_weight, rstd_post_ff, residual=x_mid if ctx.invert_post_ff else None
@@ -2597,6 +2630,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 del down_state, rstd_post_ff, grad_out
                 d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
                 _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
+                if _can_hopper_regime3_swiglu_bwd(binding, tokens, 2 * inter, d_swiglu.device, dt):
+                    dgu_amax = torch.empty((tokens,), device=d_swiglu.device, dtype=torch.int32)
                 d_gate_up = fused_swiglu_packed_bwd_with_out(
                     gate_up,
                     d_swiglu,
@@ -2604,6 +2639,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                     inplace_gate_up=inplace_tier0_gu,
                     drop_p=binding.drop_d,
                     drop_seed=seed_d,
+                    row_amax_out=dgu_amax,
                 )
                 if h_d is None:
                     h_d = torch.mm(d_swiglu, lc.a_d.t())
@@ -2626,6 +2662,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 d_h2 = d_h2_aug[:, :hidden]
                 dh_gu = d_h2_aug[:, hidden:]
                 del d_h2_aug
+            elif dgu_amax is not None:
+                d_h2 = _hopper_regime3_gu_bwd(d_gate_up, dgu_amax, binding)
+                del dgu_amax
+                dh_gu = None
             else:
                 d_h2 = _base_mm_nn(d_gate_up, binding.w_gu, binding.fp8, "gu")
                 dh_gu = None
@@ -3491,6 +3531,11 @@ def _static_bwd_layer(
     )
     d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
     _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
+    dgu_amax: torch.Tensor | None = (
+        torch.empty((tokens,), device=grad_out.device, dtype=torch.int32)
+        if _can_hopper_regime3_swiglu_bwd(binding, tokens, 2 * inter, grad_out.device, dt)
+        else None
+    )
     d_gate_up = fused_swiglu_packed_bwd_with_out(
         save.gate_up,
         d_swiglu,
@@ -3498,6 +3543,7 @@ def _static_bwd_layer(
         inplace_gate_up=True,
         drop_p=binding.drop_d,
         drop_seed=seed_d,
+        row_amax_out=dgu_amax,
     )
 
     keep_until_join: list[torch.Tensor] = []
@@ -3543,7 +3589,11 @@ def _static_bwd_layer(
         d_h2 = d_h2_aug[:, :hidden]
         dh_gu = d_h2_aug[:, hidden:]
     else:
-        d_h2 = _base_mm_nn(d_gate_up, binding.w_gu, binding.fp8, "gu")
+        if dgu_amax is not None:
+            d_h2 = _hopper_regime3_gu_bwd(d_gate_up, dgu_amax, binding)
+            del dgu_amax
+        else:
+            d_h2 = _base_mm_nn(d_gate_up, binding.w_gu, binding.fp8, "gu")
         dy_n = d_gate_up.as_strided((2, tokens, inter), (inter, d_gate_up.stride(0), 1))
         dh_gu = torch.empty((tokens, 2 * r_g), device=grad_out.device, dtype=dt)
         dh_view = dh_gu.as_strided((2, tokens, r_g), (r_g, 2 * r_g, 1))

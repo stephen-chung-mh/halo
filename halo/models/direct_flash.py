@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import functools
+import heapq
 import importlib
 import inspect
+import math
 import os
 
 import torch
@@ -81,16 +84,38 @@ class _DirectFlashAttn3:
         return self.forward(q, k, v, scaling, window_size)[0]
 
 
+@functools.lru_cache(maxsize=256)
+def _fa4_bwd_lpt_imbalance(batch: int, seq_len: int, kv_heads: int, win_eff: int, sm_count: int) -> tuple[float, int]:
+    """Return ``(lpt_makespan / mean_sm_work, packed_ctas)`` for causal sliding-window KV tiles on ``sm_count`` SMs."""
+    n_tiles = math.ceil(seq_len / 128)
+    packed_ctas = batch * n_tiles * kv_heads
+    if packed_ctas == 0 or sm_count <= 0:
+        return float("inf"), 0
+    tiles = sorted(
+        (min(win_eff, seq_len - j * 128) for j in range(n_tiles) for _ in range(batch * kv_heads)),
+        reverse=True,
+    )
+    sm_loads = [0.0] * sm_count
+    for work in tiles:
+        heapq.heappush(sm_loads, heapq.heappop(sm_loads) + work)
+    mean_work = sum(tiles) / sm_count
+    return max(sm_loads) / max(mean_work, 1e-12), packed_ctas
+
+
 def _want_fa4_bwd_pack_gqa(
     q: torch.Tensor,
     k: torch.Tensor,
     window_size: tuple[int, int],
     deterministic: bool,
+    *,
+    sm_count: int | None = None,
 ) -> bool:
-    """Enable FA4 backward GQA packing on large-token sliding-window layers with high GQA ratio.
+    """Enable FA4 backward GQA packing on sliding-window layers when packing beats SM wave-quantization imbalance.
 
-    Sliding-window layers have uniform O(W) per-KV-tile work so packing GQA heads cuts K/V HBM traffic
-    without triangular causal load imbalance, whereas full-causal layers and small-token shapes regress.
+    Packing groups ``G = H_q / H_kv`` query heads per KV-tile CTA, reducing K/V HBM traffic and ``dK/dV``
+    reductions by ``O(1/W)`` while dividing total CTAs by ``G``. Using the exact cached longest-processing-
+    time (LPT) makespan imbalance ``rho = LPT_makespan / mean_sm_work`` on ``sm_count`` SMs selects the
+    profitable ``(B, S, H_kv, W)`` regime across arbitrary SWA GQA models and avoids wave-cliff troughs.
     """
     if deterministic or window_size[0] < 0 or "FLASH_ATTENTION_BWD_PACK_GQA" in os.environ:
         return False
@@ -98,7 +123,18 @@ def _want_fa4_bwd_pack_gqa(
         return False
     if q.ndim != 4 or k.ndim != 4 or k.shape[2] <= 0:
         return False
-    return (q.shape[2] // k.shape[2]) >= 4 and (q.shape[0] * q.shape[1]) >= 8192
+    gqa = q.shape[2] // k.shape[2]
+    if gqa < 2:
+        return False
+    batch, seq_len = int(q.shape[0]), int(q.shape[1])
+    win_eff = int(window_size[0]) + 1
+    if win_eff <= 0 or win_eff >= seq_len:
+        return False
+    sms = sm_count if sm_count is not None else (
+        int(torch.cuda.get_device_properties(q.device).multi_processor_count) if q.device.type == "cuda" else 148
+    )
+    rho, packed_ctas = _fa4_bwd_lpt_imbalance(batch, seq_len, int(k.shape[2]), win_eff, sms)
+    return packed_ctas >= 128 and rho <= 1.06 + 0.16 * (512.0 / win_eff)
 
 
 class _DirectFlashAttn4:

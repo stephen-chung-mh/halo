@@ -1554,9 +1554,10 @@ def _qkv_qk_norm_scale_rope_fwd_1tok_kernel(
     HAS_ROPE: tl.constexpr,
     N_Q_HEADS: tl.constexpr,
     N_KV_HEADS: tl.constexpr,
+    CHUNK_H: tl.constexpr,
     HALF_D: tl.constexpr,
 ):
-    """One-block-per-token fused Q/K RMSNorm + scale + RoPE + V copy, loading ``cos``/``sin`` once per token."""
+    """One-block-per-token fused Q/K RMSNorm + scale + RoPE + V copy with sub-frame head chunking."""
     tok = tl.program_id(0).to(tl.int64)
     d = 2 * HALF_D
     idx = tl.arange(0, HALF_D)[None, :]
@@ -1564,33 +1565,34 @@ def _qkv_qk_norm_scale_rope_fwd_1tok_kernel(
         b = tok // seq_len
         s = tok % seq_len
         c_off = b * cos_stride_b + s * cos_stride_s + idx
-        c = tl.load(cos_ptr + c_off).to(tl.float32)
-        sn = tl.load(sin_ptr + c_off).to(tl.float32)
+        c = tl.load(cos_ptr + c_off, eviction_policy="evict_last").to(tl.float32)
+        sn = tl.load(sin_ptr + c_off, eviction_policy="evict_last").to(tl.float32)
 
-    q_heads = tl.arange(0, N_Q_HEADS)
-    q_base = tok * stride_qkvg + q_heads[:, None] * d
-    qx1 = tl.load(qkvg_ptr + q_base + idx).to(tl.float32)
-    qx2 = tl.load(qkvg_ptr + q_base + HALF_D + idx).to(tl.float32)
-    q_rstd = tl.rsqrt((tl.sum(qx1 * qx1, axis=1) + tl.sum(qx2 * qx2, axis=1)) / d + qk_eps)
-    tl.store(q_rstd_ptr + tok * N_Q_HEADS + q_heads, q_rstd)
-    qs = (q_rstd * qk_scale)[:, None]
-    qu1 = qx1 * qs
-    qu2 = qx2 * qs
-    if HAS_ROPE:
-        qy1 = qu1 * c - qu2 * sn
-        qy2 = qu2 * c + qu1 * sn
-    else:
-        qy1, qy2 = qu1, qu2
-    q_out_base = (tok * N_Q_HEADS + q_heads[:, None]) * d
-    tl.store(q_out_ptr + q_out_base + idx, qy1.to(q_out_ptr.dtype.element_ty))
-    tl.store(q_out_ptr + q_out_base + HALF_D + idx, qy2.to(q_out_ptr.dtype.element_ty))
+    for h0 in tl.static_range(0, N_Q_HEADS, CHUNK_H):
+        q_heads = h0 + tl.arange(0, CHUNK_H)
+        q_base = tok * stride_qkvg + q_heads[:, None] * d
+        qx1 = tl.load(qkvg_ptr + q_base + idx, eviction_policy="evict_first").to(tl.float32)
+        qx2 = tl.load(qkvg_ptr + q_base + HALF_D + idx, eviction_policy="evict_first").to(tl.float32)
+        q_rstd = tl.rsqrt((tl.sum(qx1 * qx1, axis=1) + tl.sum(qx2 * qx2, axis=1)) / d + qk_eps)
+        tl.store(q_rstd_ptr + tok * N_Q_HEADS + q_heads, q_rstd)
+        qs = (q_rstd * qk_scale)[:, None]
+        qu1 = qx1 * qs
+        qu2 = qx2 * qs
+        if HAS_ROPE:
+            qy1 = qu1 * c - qu2 * sn
+            qy2 = qu2 * c + qu1 * sn
+        else:
+            qy1, qy2 = qu1, qu2
+        q_out_base = (tok * N_Q_HEADS + q_heads[:, None]) * d
+        tl.store(q_out_ptr + q_out_base + idx, qy1.to(q_out_ptr.dtype.element_ty), eviction_policy="evict_first")
+        tl.store(q_out_ptr + q_out_base + HALF_D + idx, qy2.to(q_out_ptr.dtype.element_ty), eviction_policy="evict_first")
 
     kv_heads = tl.arange(0, N_KV_HEADS)
     q_cols = N_Q_HEADS * d
     k_cols = N_KV_HEADS * d
     k_base = tok * stride_qkvg + q_cols + kv_heads[:, None] * d
-    kx1 = tl.load(qkvg_ptr + k_base + idx).to(tl.float32)
-    kx2 = tl.load(qkvg_ptr + k_base + HALF_D + idx).to(tl.float32)
+    kx1 = tl.load(qkvg_ptr + k_base + idx, eviction_policy="evict_first").to(tl.float32)
+    kx2 = tl.load(qkvg_ptr + k_base + HALF_D + idx, eviction_policy="evict_first").to(tl.float32)
     k_rstd = tl.rsqrt((tl.sum(kx1 * kx1, axis=1) + tl.sum(kx2 * kx2, axis=1)) / d + qk_eps)
     tl.store(k_rstd_ptr + tok * N_KV_HEADS + kv_heads, k_rstd)
     ku1 = kx1 * k_rstd[:, None]
@@ -1601,12 +1603,20 @@ def _qkv_qk_norm_scale_rope_fwd_1tok_kernel(
     else:
         ky1, ky2 = ku1, ku2
     kv_out_base = (tok * N_KV_HEADS + kv_heads[:, None]) * d
-    tl.store(k_out_ptr + kv_out_base + idx, ky1.to(k_out_ptr.dtype.element_ty))
-    tl.store(k_out_ptr + kv_out_base + HALF_D + idx, ky2.to(k_out_ptr.dtype.element_ty))
+    tl.store(k_out_ptr + kv_out_base + idx, ky1.to(k_out_ptr.dtype.element_ty), eviction_policy="evict_first")
+    tl.store(k_out_ptr + kv_out_base + HALF_D + idx, ky2.to(k_out_ptr.dtype.element_ty), eviction_policy="evict_first")
 
     v_base = tok * stride_qkvg + q_cols + k_cols + kv_heads[:, None] * d
-    tl.store(v_out_ptr + kv_out_base + idx, tl.load(qkvg_ptr + v_base + idx))
-    tl.store(v_out_ptr + kv_out_base + HALF_D + idx, tl.load(qkvg_ptr + v_base + HALF_D + idx))
+    tl.store(
+        v_out_ptr + kv_out_base + idx,
+        tl.load(qkvg_ptr + v_base + idx, eviction_policy="evict_first"),
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        v_out_ptr + kv_out_base + HALF_D + idx,
+        tl.load(qkvg_ptr + v_base + HALF_D + idx, eviction_policy="evict_first"),
+        eviction_policy="evict_first",
+    )
 
 
 @triton.jit
@@ -1630,9 +1640,10 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
     HAS_ROPE: tl.constexpr,
     N_Q_HEADS: tl.constexpr,
     N_KV_HEADS: tl.constexpr,
+    CHUNK_H: tl.constexpr,
     HALF_D: tl.constexpr,
 ):
-    """One-block-per-token fused inverse-RoPE + Q/K RMSNorm backward + dV scatter directly into ``dqkvg``."""
+    """One-block-per-token fused inverse-RoPE + Q/K RMSNorm backward + dV scatter with sub-frame head chunking."""
     tok = tl.program_id(0).to(tl.int64)
     d = 2 * HALF_D
     idx = tl.arange(0, HALF_D)[None, :]
@@ -1640,41 +1651,50 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
         b = tok // seq_len
         s = tok % seq_len
         c_off = b * cos_stride_b + s * cos_stride_s + idx
-        c = tl.load(cos_ptr + c_off).to(tl.float32)
-        sn = tl.load(sin_ptr + c_off).to(tl.float32)
+        c = tl.load(cos_ptr + c_off, eviction_policy="evict_last").to(tl.float32)
+        sn = tl.load(sin_ptr + c_off, eviction_policy="evict_last").to(tl.float32)
         inv_r2 = 1.0 / (c * c + sn * sn)
 
-    q_heads = tl.arange(0, N_Q_HEADS)
-    q_in_base = (tok * N_Q_HEADS + q_heads[:, None]) * d
-    dy1 = tl.load(dq_rot_ptr + q_in_base + idx).to(tl.float32)
-    dy2 = tl.load(dq_rot_ptr + q_in_base + HALF_D + idx).to(tl.float32)
-    y1 = tl.load(q_rot_ptr + q_in_base + idx).to(tl.float32)
-    y2 = tl.load(q_rot_ptr + q_in_base + HALF_D + idx).to(tl.float32)
-    rstd = tl.load(q_rstd_ptr + tok * N_Q_HEADS + q_heads)[:, None]
-    if HAS_ROPE:
-        dv1 = dy1 * c + dy2 * sn
-        dv2 = dy2 * c - dy1 * sn
-        v1 = (y1 * c + y2 * sn) * inv_r2
-        v2 = (y2 * c - y1 * sn) * inv_r2
-    else:
-        dv1, dv2, v1, v2 = dy1, dy2, y1, y2
-    du1 = dv1 * qk_scale
-    du2 = dv2 * qk_scale
-    u1 = v1 * inv_qk_scale
-    u2 = v2 * inv_qk_scale
-    dot = ((tl.sum(du1 * u1, axis=1) + tl.sum(du2 * u2, axis=1)) / d)[:, None]
-    q_out_base = tok * stride_dqkvg + q_heads[:, None] * d
-    tl.store(dqkvg_ptr + q_out_base + idx, (rstd * (du1 - u1 * dot)).to(dqkvg_ptr.dtype.element_ty))
-    tl.store(dqkvg_ptr + q_out_base + HALF_D + idx, (rstd * (du2 - u2 * dot)).to(dqkvg_ptr.dtype.element_ty))
+    for h0 in tl.static_range(0, N_Q_HEADS, CHUNK_H):
+        q_heads = h0 + tl.arange(0, CHUNK_H)
+        q_in_base = (tok * N_Q_HEADS + q_heads[:, None]) * d
+        dy1 = tl.load(dq_rot_ptr + q_in_base + idx, eviction_policy="evict_first").to(tl.float32)
+        dy2 = tl.load(dq_rot_ptr + q_in_base + HALF_D + idx, eviction_policy="evict_first").to(tl.float32)
+        y1 = tl.load(q_rot_ptr + q_in_base + idx, eviction_policy="evict_first").to(tl.float32)
+        y2 = tl.load(q_rot_ptr + q_in_base + HALF_D + idx, eviction_policy="evict_first").to(tl.float32)
+        rstd = tl.load(q_rstd_ptr + tok * N_Q_HEADS + q_heads)[:, None]
+        if HAS_ROPE:
+            dv1 = dy1 * c + dy2 * sn
+            dv2 = dy2 * c - dy1 * sn
+            v1 = (y1 * c + y2 * sn) * inv_r2
+            v2 = (y2 * c - y1 * sn) * inv_r2
+        else:
+            dv1, dv2, v1, v2 = dy1, dy2, y1, y2
+        du1 = dv1 * qk_scale
+        du2 = dv2 * qk_scale
+        u1 = v1 * inv_qk_scale
+        u2 = v2 * inv_qk_scale
+        dot = ((tl.sum(du1 * u1, axis=1) + tl.sum(du2 * u2, axis=1)) / d)[:, None]
+        q_out_base = tok * stride_dqkvg + q_heads[:, None] * d
+        tl.store(
+            dqkvg_ptr + q_out_base + idx,
+            (rstd * (du1 - u1 * dot)).to(dqkvg_ptr.dtype.element_ty),
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            dqkvg_ptr + q_out_base + HALF_D + idx,
+            (rstd * (du2 - u2 * dot)).to(dqkvg_ptr.dtype.element_ty),
+            eviction_policy="evict_first",
+        )
 
     kv_heads = tl.arange(0, N_KV_HEADS)
     q_cols = N_Q_HEADS * d
     k_cols = N_KV_HEADS * d
     kv_in_base = (tok * N_KV_HEADS + kv_heads[:, None]) * d
-    kdy1 = tl.load(dk_rot_ptr + kv_in_base + idx).to(tl.float32)
-    kdy2 = tl.load(dk_rot_ptr + kv_in_base + HALF_D + idx).to(tl.float32)
-    ky1 = tl.load(k_rot_ptr + kv_in_base + idx).to(tl.float32)
-    ky2 = tl.load(k_rot_ptr + kv_in_base + HALF_D + idx).to(tl.float32)
+    kdy1 = tl.load(dk_rot_ptr + kv_in_base + idx, eviction_policy="evict_first").to(tl.float32)
+    kdy2 = tl.load(dk_rot_ptr + kv_in_base + HALF_D + idx, eviction_policy="evict_first").to(tl.float32)
+    ky1 = tl.load(k_rot_ptr + kv_in_base + idx, eviction_policy="evict_first").to(tl.float32)
+    ky2 = tl.load(k_rot_ptr + kv_in_base + HALF_D + idx, eviction_policy="evict_first").to(tl.float32)
     krstd = tl.load(k_rstd_ptr + tok * N_KV_HEADS + kv_heads)[:, None]
     if HAS_ROPE:
         kdu1 = kdy1 * c + kdy2 * sn
@@ -1685,12 +1705,47 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
         kdu1, kdu2, ku1, ku2 = kdy1, kdy2, ky1, ky2
     kdot = ((tl.sum(kdu1 * ku1, axis=1) + tl.sum(kdu2 * ku2, axis=1)) / d)[:, None]
     k_out_base = tok * stride_dqkvg + q_cols + kv_heads[:, None] * d
-    tl.store(dqkvg_ptr + k_out_base + idx, (krstd * (kdu1 - ku1 * kdot)).to(dqkvg_ptr.dtype.element_ty))
-    tl.store(dqkvg_ptr + k_out_base + HALF_D + idx, (krstd * (kdu2 - ku2 * kdot)).to(dqkvg_ptr.dtype.element_ty))
+    tl.store(
+        dqkvg_ptr + k_out_base + idx,
+        (krstd * (kdu1 - ku1 * kdot)).to(dqkvg_ptr.dtype.element_ty),
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        dqkvg_ptr + k_out_base + HALF_D + idx,
+        (krstd * (kdu2 - ku2 * kdot)).to(dqkvg_ptr.dtype.element_ty),
+        eviction_policy="evict_first",
+    )
 
     v_out_base = tok * stride_dqkvg + q_cols + k_cols + kv_heads[:, None] * d
-    tl.store(dqkvg_ptr + v_out_base + idx, tl.load(dv_out_ptr + kv_in_base + idx))
-    tl.store(dqkvg_ptr + v_out_base + HALF_D + idx, tl.load(dv_out_ptr + kv_in_base + HALF_D + idx))
+    tl.store(
+        dqkvg_ptr + v_out_base + idx,
+        tl.load(dv_out_ptr + kv_in_base + idx, eviction_policy="evict_first"),
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        dqkvg_ptr + v_out_base + HALF_D + idx,
+        tl.load(dv_out_ptr + kv_in_base + HALF_D + idx, eviction_policy="evict_first"),
+        eviction_policy="evict_first",
+    )
+
+
+def _select_1tok_qk_chunk(
+    n_q_heads: int,
+    device: torch.device | None,
+    tokens: int,
+    *,
+    is_bwd: bool,
+    force_chunk: int = 0,
+) -> tuple[int, int]:
+    """Select sub-frame head chunk size and warp count for 1-token QK-Norm + RoPE."""
+    if force_chunk > 0 and n_q_heads % force_chunk == 0:
+        return force_chunk, (2 if force_chunk <= 4 else 4)
+    if device is not None and _is_blackwell(device):
+        if ((is_bwd and tokens >= 4096) or (not is_bwd and tokens >= 8192)) and n_q_heads >= 4 and n_q_heads % 4 == 0:
+            return 4, 2
+        if n_q_heads >= 16 and n_q_heads % 16 == 0:
+            return 16, 4
+    return n_q_heads, (8 if is_bwd else 4)
 
 
 def _can_use_1tok_qk_rope(
@@ -1702,15 +1757,9 @@ def _can_use_1tok_qk_rope(
     tokens: int = 0,
     force_1tok: bool = False,
 ) -> bool:
-    if (
-        not force_1tok
-        and device is not None
-        and _is_blackwell(device)
-        and tokens < 2048
-    ):
-        return False
     return (
-        head_dim >= 4
+        tokens > 0
+        and head_dim >= 4
         and head_dim <= 256
         and (head_dim & (head_dim - 1)) == 0
         and 1 <= n_q_heads <= 32
@@ -1733,6 +1782,7 @@ def fused_qkv_qk_norm_scale_rope_fwd(
     qk_eps: float,
     qk_scale: float,
     _force_1tok: bool = False,
+    _force_chunk_h: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(q_rot, k_rot, v, q_rstd, k_rstd)`` in native ``[B, S, H, D]`` layout directly from packed ``[T, Q+K+V+G]``."""
     tokens = batch * seq_len
@@ -1742,6 +1792,8 @@ def fused_qkv_qk_norm_scale_rope_fwd(
     v_out = torch.empty((batch, seq_len, n_kv_heads, head_dim), device=device, dtype=dtype)
     q_rstd = torch.empty((tokens, n_q_heads), device=device, dtype=torch.float32)
     k_rstd = torch.empty((tokens, n_kv_heads), device=device, dtype=torch.float32)
+    if tokens == 0:
+        return q_out, k_out, v_out, q_rstd, k_rstd
 
     if qkvg.is_cuda and (head_dim & (head_dim - 1)) == 0 and head_dim >= 4:
         has_rope = cos is not None and sin is not None
@@ -1752,6 +1804,9 @@ def fused_qkv_qk_norm_scale_rope_fwd(
         if _can_use_1tok_qk_rope(
             n_q_heads, n_kv_heads, head_dim, device=device, tokens=tokens, force_1tok=_force_1tok
         ):
+            chunk_h, n_warps = _select_1tok_qk_chunk(
+                n_q_heads, device, tokens, is_bwd=False, force_chunk=_force_chunk_h
+            )
             _qkv_qk_norm_scale_rope_fwd_1tok_kernel[(tokens,)](
                 qkvg,
                 cos_arg,
@@ -1770,8 +1825,9 @@ def fused_qkv_qk_norm_scale_rope_fwd(
                 HAS_ROPE=has_rope,
                 N_Q_HEADS=n_q_heads,
                 N_KV_HEADS=n_kv_heads,
+                CHUNK_H=chunk_h,
                 HALF_D=head_dim // 2,
-                num_warps=4,
+                num_warps=n_warps,
             )
             return q_out, k_out, v_out, q_rstd, k_rstd
         q_blocks = triton.cdiv(n_q_heads, _QK_BLOCK_H)
@@ -1841,11 +1897,14 @@ def fused_qkv_qk_norm_scale_rope_bwd(
     *,
     qk_scale: float,
     _force_1tok: bool = False,
+    _force_chunk_h: int = 0,
 ) -> None:
     """Write ``(dQ_raw, dK_raw, dV)`` directly into the leading slices of ``dqkvg [T, Q+K+V+G]``."""
     batch, seq_len, n_q_heads, head_dim = dq_rot.shape
     n_kv_heads = dk_rot.shape[2]
     tokens = batch * seq_len
+    if tokens == 0:
+        return
     if dqkvg.is_cuda and (head_dim & (head_dim - 1)) == 0 and head_dim >= 4:
         has_rope = cos is not None and sin is not None
         cos_arg = cos.contiguous() if has_rope else dqkvg
@@ -1855,6 +1914,9 @@ def fused_qkv_qk_norm_scale_rope_bwd(
         if _can_use_1tok_qk_rope(
             n_q_heads, n_kv_heads, head_dim, device=dqkvg.device, tokens=tokens, force_1tok=_force_1tok
         ):
+            chunk_h, n_warps = _select_1tok_qk_chunk(
+                n_q_heads, dqkvg.device, tokens, is_bwd=True, force_chunk=_force_chunk_h
+            )
             _qkv_qk_norm_scale_rope_bwd_1tok_kernel[(tokens,)](
                 dq_rot.contiguous(),
                 dk_rot.contiguous(),
@@ -1875,8 +1937,9 @@ def fused_qkv_qk_norm_scale_rope_bwd(
                 HAS_ROPE=has_rope,
                 N_Q_HEADS=n_q_heads,
                 N_KV_HEADS=n_kv_heads,
+                CHUNK_H=chunk_h,
                 HALF_D=head_dim // 2,
-                num_warps=8,
+                num_warps=n_warps,
             )
             return
         q_blocks = triton.cdiv(n_q_heads, _QK_BLOCK_H)
@@ -2305,6 +2368,7 @@ def _swiglu_packed_bwd_colmajor_kernel(
     gate_up_ptr,
     dy_ptr,
     dgate_up_ptr,
+    row_amax_ptr,
     seed_ptr,
     rows,
     stride_gu,
@@ -2318,6 +2382,7 @@ def _swiglu_packed_bwd_colmajor_kernel(
     HAS_SEED_PTR: tl.constexpr,
     WRITE_SWIGLU_INPLACE: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
+    EMIT_AMAX: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -2328,6 +2393,7 @@ def _swiglu_packed_bwd_colmajor_kernel(
     cols = col0 + tl.arange(0, BLOCK_N)
     cmask = cols < inter_dim
     seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if (WRITE_SWIGLU_INPLACE and HAS_DROPOUT) else tl.full((), 0, tl.uint32)
+    out_dt = dgate_up_ptr.dtype.element_ty
     for r_i in tl.static_range(0, BLOCK_M):
         row = row_blk * BLOCK_M + r_i
         if row < rows:
@@ -2336,10 +2402,19 @@ def _swiglu_packed_bwd_colmajor_kernel(
             dy = tl.load(dy_ptr + row * stride_dy + cols, mask=cmask, other=0.0).to(tl.float32)
             sig = tl.sigmoid(g)
             silu_g = g * sig
-            du = dy * silu_g
-            dg = dy * u * sig * (1.0 + g * (1.0 - sig))
-            tl.store(dgate_up_ptr + row * stride_dgu + cols, dg.to(dgate_up_ptr.dtype.element_ty), mask=cmask)
-            tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du.to(dgate_up_ptr.dtype.element_ty), mask=cmask)
+            du_dt = (dy * silu_g).to(out_dt)
+            dg_dt = (dy * u * sig * (1.0 + g * (1.0 - sig))).to(out_dt)
+            tl.store(dgate_up_ptr + row * stride_dgu + cols, dg_dt, mask=cmask)
+            tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du_dt, mask=cmask)
+            if EMIT_AMAX:
+                rmax = tl.maximum(
+                    tl.max(tl.where(cmask, tl.abs(dg_dt.to(tl.float32)), 0.0), axis=0),
+                    tl.max(tl.where(cmask, tl.abs(du_dt.to(tl.float32)), 0.0), axis=0),
+                )
+                rmax_i32 = rmax.to(tl.int32, bitcast=True)
+                cur_i32 = tl.load(row_amax_ptr + row, cache_modifier=".cg")
+                if rmax_i32 > cur_i32:
+                    tl.atomic_max(row_amax_ptr + row, rmax_i32)
             if WRITE_SWIGLU_INPLACE:
                 sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
                 if HAS_DROPOUT:
@@ -2365,20 +2440,33 @@ def fused_swiglu_packed_bwd_with_out(
     drop_p: float = 0.0,
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
+    row_amax_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Computes ``d_gate_up [T, 2*I]`` from packed ``gate_up`` (optionally overwriting ``gate_up`` in place) and
-    optionally overwrites ``d_swiglu`` in place with recomputed ``silu(gate) * up`` (optionally ``fmix32``-dropped)."""
+    optionally overwrites ``d_swiglu`` in place with recomputed ``silu(gate) * up`` (optionally ``fmix32``-dropped).
+    When ``row_amax_out`` (``int32[T]``) is provided, populates per-row ``absmax(d_gate_up)`` bit-cast to int32."""
     rows, two_i = gate_up.shape
     inter = two_i // 2
     d_gate_up = gate_up if inplace_gate_up else torch.empty_like(gate_up)
+    if rows == 0:
+        if row_amax_out is not None:
+            row_amax_out.zero_()
+        return d_gate_up
     has_drop = write_swiglu_inplace and drop_p > 0.0
     if gate_up.is_cuda:
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, gate_up.device)
         if rows >= 4 and inter >= 4096:
+            emit_amax = row_amax_out is not None
+            if emit_amax:
+                row_amax_out.zero_()
+                amax_arg = row_amax_out
+            else:
+                amax_arg = seed_ptr
             _swiglu_packed_bwd_colmajor_kernel[(triton.cdiv(inter, 1024), triton.cdiv(rows, 4))](
                 gate_up,
                 d_swiglu,
                 d_gate_up,
+                amax_arg,
                 seed_ptr,
                 rows,
                 gate_up.stride(0),
@@ -2392,6 +2480,7 @@ def fused_swiglu_packed_bwd_with_out(
                 HAS_SEED_PTR=has_seed_ptr,
                 WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
                 HAS_DROPOUT=has_drop,
+                EMIT_AMAX=emit_amax,
                 EVEN_WIDTH=(inter % 2 == 0),
                 BLOCK_N=1024,
                 BLOCK_M=4,
@@ -2419,6 +2508,8 @@ def fused_swiglu_packed_bwd_with_out(
             BLOCK=_ELEM_BLOCK,
             num_warps=8,
         )
+        if row_amax_out is not None:
+            row_amax_out.copy_(d_gate_up.abs().amax(dim=-1).float().view(torch.int32))
         return d_gate_up
     g = gate_up[:, :inter].float()
     u = gate_up[:, inter:].float()
@@ -2430,6 +2521,8 @@ def fused_swiglu_packed_bwd_with_out(
     du = (dy * silu_g).to(gate_up.dtype)
     d_gate_up[:, :inter] = dg
     d_gate_up[:, inter:] = du
+    if row_amax_out is not None:
+        row_amax_out.copy_(d_gate_up.abs().amax(dim=-1).float().view(torch.int32))
     if sw is not None:
         d_swiglu.copy_(sw)
         if has_drop:
@@ -2500,23 +2593,27 @@ def warm_muse_glimmer_kernels(
         dqkvg = torch.empty_like(qkvg)
         fused_qkv_qk_norm_scale_rope_bwd(qr, kr, vr, qr, kr, q_rs, k_rs, c_arg, s_arg, dqkvg, qk_scale=3.87)
         if is_blackwell:
-            # Also warm the 1-token kernel used at tokens >= 2048 on Blackwell.
-            qr, kr, vr, q_rs, k_rs = fused_qkv_qk_norm_scale_rope_fwd(
-                qkvg,
-                c_arg,
-                s_arg,
-                batch=2,
-                seq_len=2,
-                n_q_heads=n_q_heads,
-                n_kv_heads=n_kv_heads,
-                head_dim=head_dim,
-                qk_eps=1e-6,
-                qk_scale=3.87,
-                _force_1tok=True,
-            )
-            fused_qkv_qk_norm_scale_rope_bwd(
-                qr, kr, vr, qr, kr, q_rs, k_rs, c_arg, s_arg, dqkvg, qk_scale=3.87, _force_1tok=True
-            )
+            # Warm both Blackwell sub-frame head chunk sizes (16@<=2k/4k-fwd, 4@>=4k-bwd/8k-fwd).
+            for chunk_h in (4, 16):
+                if n_q_heads % chunk_h != 0:
+                    continue
+                qr, kr, vr, q_rs, k_rs = fused_qkv_qk_norm_scale_rope_fwd(
+                    qkvg,
+                    c_arg,
+                    s_arg,
+                    batch=2,
+                    seq_len=2,
+                    n_q_heads=n_q_heads,
+                    n_kv_heads=n_kv_heads,
+                    head_dim=head_dim,
+                    qk_eps=1e-6,
+                    qk_scale=3.87,
+                    _force_1tok=True,
+                    _force_chunk_h=chunk_h,
+                )
+                fused_qkv_qk_norm_scale_rope_bwd(
+                    qr, kr, vr, qr, kr, q_rs, k_rs, c_arg, s_arg, dqkvg, qk_scale=3.87, _force_1tok=True, _force_chunk_h=chunk_h
+                )
 
     attn_2d = torch.zeros((1, q_cols), device=device, dtype=dtype)
     qkvg_1 = qkvg[:1]
@@ -2546,6 +2643,10 @@ def warm_muse_glimmer_kernels(
     fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True)
     fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
     fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=False)
+    if not is_blackwell:
+        amax4 = torch.zeros((4,), device=device, dtype=torch.int32)
+        fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1, row_amax_out=amax4)
+        fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, row_amax_out=amax4)
     replay_dropped_swiglu_(gu[:1], dy[:1], 0.05, 1, 1)
     expand_swiglu_derivative_(gu[:1], gu[:1].clone(), 1)
     if supports_nvfp4_adjoint(device) and hidden_size % 16 == 0:
