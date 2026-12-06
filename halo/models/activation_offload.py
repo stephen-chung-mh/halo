@@ -273,6 +273,7 @@ class TileOffloadSession:
         pair_forward_tiles: bool = False,
         three_tile_layers: frozenset[int] = frozenset(),
         swa_host_first: bool = False,
+        host_first_tile_only: bool = False,
     ) -> None:
         self.pool = pool
         self.device = pool.device
@@ -281,9 +282,13 @@ class TileOffloadSession:
         self.cols = cols
         self.dtype = dtype
         self.n_tiles = math.ceil(tokens / tile_rows)
-        self._pair_forward_tiles = pair_forward_tiles and self.n_tiles == 4
+        self._host_first_tile_only = host_first_tile_only and self.n_tiles >= 2
+        self._pair_forward_tiles = (not self._host_first_tile_only) and pair_forward_tiles and self.n_tiles == 4
         self._swa_host_first = swa_host_first and self._pair_forward_tiles
-        if self._pair_forward_tiles:
+        if self._host_first_tile_only:
+            # Back only tile 0 on host in slot 0 while tiles 1..n-1 share slot 1, giving full-layer D2H/H2D overlap.
+            self._host_tiles = range(0, 1)
+        elif self._pair_forward_tiles:
             # Tiles 1 and 3 can use host backing. Each pair of writers shares an outgoing staging address.
             self._host_tiles = range(1, 4, 2)
         else:
@@ -311,7 +316,9 @@ class TileOffloadSession:
         self._owns_stage = True
         try:
             self._prepare(
-                offloaded_layers, max_host_bytes, replay_before_streamed and self.n_tiles == 2 and not host_tail_only,
+                offloaded_layers,
+                max_host_bytes,
+                replay_before_streamed and self.n_tiles == 2 and not host_tail_only and not self._host_first_tile_only,
                 three_tile_layers if self._pair_forward_tiles else frozenset(),
             )
         except BaseException:
@@ -418,6 +425,8 @@ class TileOffloadSession:
     def _forward_slot(self, tile_idx: int) -> int:
         if self._next_writer_slot is not None:
             return self._next_writer_slot
+        if self._host_first_tile_only:
+            return 0 if tile_idx == 0 else 1
         return tile_idx // 2 if self._pair_forward_tiles else tile_idx & 1
 
     def acquire_fwd_slot(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:

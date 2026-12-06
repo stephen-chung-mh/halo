@@ -503,5 +503,55 @@ def test_partial_host_allocation_is_reusable_after_failure(monkeypatch) -> None:
     assert TileOffloadSession(pool, [0], **spec).active_layers == {0}
     assert pool.total_pinned_bytes == 96
 
+@pytest.mark.parametrize("tile2_resident", [True, False])
+def test_host_first_tile_only_isolates_slot0_and_prefetches_full_layer(tile2_resident: bool) -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    layers = [0, 1, 2]
+    session = TileOffloadSession(
+        pool,
+        layers,
+        tokens=16,
+        tile_rows=4,
+        cols=4,
+        dtype=torch.float32,
+        pair_forward_tiles=True,
+        keep_terminal_tiles=True,
+        host_first_tile_only=True,
+        max_host_bytes=1024,
+    )
+    assert session.active_layers == {0, 1, 2}
+    # Exactly 1 host slab per layer (tile 0 only).
+    assert pool.total_pinned_bytes == 3 * 4 * 4 * 4
+    for layer in layers:
+        writers = []
+        for tile in session.forward_tiles(layer):
+            assert session.replays_tile(tile, layer) == (tile != 0)
+            slot = session.acquire_fwd_slot(layer, tile, 4)
+            writers.append(slot.data_ptr())
+            slot.fill_(10 * layer + tile)
+            session.commit_fwd_tile(layer, tile, 4)
+        # Tile 0 owns slot 0 exclusively while tiles 1..3 share slot 1.
+        assert writers[0] != writers[1] and writers[1] == writers[2] == writers[3]
+
+    session.start_backward_prefetch()
+    assert session._slot_keys[0] == (2, 0)
+    for layer in reversed(layers):
+        restored = session.acquire_bwd_tile(layer, 0, 4)
+        assert torch.all(restored == 10 * layer)
+        session.release_bwd_tile(layer, 0, next_slot_free=tile2_resident)
+        if tile2_resident and layer > 0:
+            # Immediately prefetches previous layer's tile 0 behind tiles 1..3 + attention backward.
+            assert session._slot_keys[0] == (layer - 1, 0)
+        for tile in (1, 2, 3):
+            if tile2_resident:
+                session.prefetch_after_resident_tile(layer, tile)
+            else:
+                stage = session.acquire_replay_slot(layer, tile, 4)
+                stage.fill_(-1)
+                session.release_bwd_tile(layer, tile)
+        session.release_layer(layer)
+    assert not pool._stage_in_use
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -2995,8 +2995,37 @@ def _build_text_model_forward(original):
                 # On datacenter Blackwell the projections outrun the host link during long tiled MLPs.
                 # With four full tiles, successive pairs of writers leave time for each outgoing copy.
                 paired = blackwell and tokens == 4 * _MLP_TILE_TOKENS
+                host_first_only = False
+                if (
+                    paired
+                    and override is None
+                    and partial_resident_tiles_enabled()
+                    and int8_partial_tiles_enabled()
+                    and b0.inter_dim % 128 == 0
+                    and len(offload_candidates) == len(layers)
+                    and all(t == TIER_ATTN_KEPT_DOWN_EXEMPT for t in offload_tiers)
+                ):
+                    used_t1_est = used_tier_bytes(
+                        offload_tiers,
+                        layer_types,
+                        tokens=tokens,
+                        hidden_size=hidden,
+                        q_dim=q_dim,
+                        kv_dim=kv_dim,
+                        inter_dim=b0.inter_dim,
+                        n_q_heads=b0.n_q_heads,
+                        element_size=hidden_states.element_size(),
+                        lora_rank=lora_rank,
+                        invertible_post_mlp=invertible_post_mlp,
+                        swa_fa_recompute=swa_fa_recompute,
+                        save_tier1_lora_h=save_tier1_lora_h,
+                    )
+                    int8_tile_b = b128_int8_packed_tile_bytes(_MLP_TILE_TOKENS, b0.inter_dim)
+                    # When HBM can retain >=2.75 INT8 tiles/layer (e.g. under low-precision weight storage),
+                    # cap PCIe offload to tile 0 per layer (1 slab/layer) so D2H/H2D never outruns compute.
+                    host_first_only = max(0, remaining - used_t1_est) >= int(2.75 * len(layers)) * int8_tile_b
                 three_tile_layers: frozenset[int] = frozenset()
-                if paired and override is None:
+                if paired and not host_first_only and override is None:
                     # The third forward slot must fit alongside all retained activations.
                     after_slot = remaining - (0 if had_extra_slot else slot_bytes)
                     minimum = len(layers) * tokens * hidden * hidden_states.element_size()
@@ -3026,6 +3055,7 @@ def _build_text_model_forward(original):
                     pair_forward_tiles=paired,
                     three_tile_layers=three_tile_layers,
                     swa_host_first=partial_resident_tiles_enabled() and _swa_host_first_enabled(),
+                    host_first_tile_only=host_first_only,
                 )
                 if offload_session.active_layers:
                     tiers = offload_tiers
