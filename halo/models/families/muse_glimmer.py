@@ -3825,6 +3825,7 @@ def _build_text_model_forward(original):
             override is None
             and max_tier0 is None
             and not swa_fa_recompute
+            and not activation_offload_enabled()
             and hidden_states.is_cuda
             and tokens > _MLP_TILE_TOKENS
             and partial_resident_tiles_enabled()
@@ -3833,11 +3834,9 @@ def _build_text_model_forward(original):
             and not all(t == TIER_FULL_SAVE for t in tiers)
             and all(t <= TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers)
         ):
-            stage_deduct = 0
-            if activation_offload_enabled():
-                pool_chk = get_offload_pool(hidden_states.device)
-                if not pool_chk.has_gpu_stage(_MLP_TILE_TOKENS, offload_cols, offload_dtype):
-                    stage_deduct = 2 * slot_bytes
+            # When async host offload is unavailable, HBM-first B128 INT8 residency avoids gate_up recomputation.
+            # When host offload is active, F9-A INT8 offload hides PCIe latency behind Hopper/Blackwell compute,
+            # so retaining maximum uncompressed BF16 Tier-0 layers wins (+23.9 ms on H200 16384x1 A/B).
             mixed_cap, max_offload_layers = resolve_mixed_int8_tier0_cap(
                 tiers,
                 layer_types,
@@ -3852,7 +3851,7 @@ def _build_text_model_forward(original):
                 available_bytes=avail_bytes,
                 raw_tile_bytes=raw_tile_bytes,
                 int8_tile_bytes=b128_int8_packed_tile_bytes(_MLP_TILE_TOKENS, b0.inter_dim),
-                stage_deduct_bytes=stage_deduct,
+                stage_deduct_bytes=0,
                 lora_rank=lora_rank,
                 invertible_post_mlp=invertible_post_mlp,
                 save_tier1_lora_h=save_tier1_lora_h,
