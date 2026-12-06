@@ -636,16 +636,17 @@ def fused_post_norm_res_pre_norm_recompute(
     w_pre: torch.Tensor,
     rstd_pre: torch.Tensor,
     *,
+    write_x_mid: bool = True,
     write_h_next: bool = True,
     drop_p: float = 0.0,
     drop_seed: int = 0,
     base_row: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Recompute ``(x_mid, h_next_or_None)`` from saved ``residual``, ``y`` and ``rstd`` pair with zero reductions."""
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Recompute ``(x_mid_or_None, h_next_or_None)`` from saved ``residual``, ``y`` and ``rstd`` with no reductions."""
     rows, hidden = y.shape
     has_drop = write_h_next and drop_p > 0.0
     if y.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
-        x_mid = torch.empty_like(y)
+        x_mid = torch.empty_like(y) if write_x_mid else y
         h_next = torch.empty_like(y) if write_h_next else x_mid
         _post_norm_res_pre_norm_fwd_1pass[(rows,)](
             residual,
@@ -668,7 +669,7 @@ def fused_post_norm_res_pre_norm_recompute(
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
             int(drop_seed) & 0x7FFFFFFF,
             USE_SAVED_RSTD=True,
-            WRITE_X_MID=True,
+            WRITE_X_MID=write_x_mid,
             WRITE_H_NEXT=write_h_next,
             HAS_DROPOUT_NEXT=has_drop,
             WRITE_H_NEXT_DROP=False,
@@ -676,12 +677,12 @@ def fused_post_norm_res_pre_norm_recompute(
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
         )
-        return x_mid, (h_next if write_h_next else None)
+        return (x_mid if write_x_mid else None), (h_next if write_h_next else None)
     x_mid = residual + centered_rmsnorm_recompute(y, w_post, rstd_post)
     if not write_h_next:
-        return x_mid, None
+        return (x_mid if write_x_mid else None), None
     h_next = centered_rmsnorm_recompute(x_mid, w_pre, rstd_pre, drop_p=drop_p, drop_seed=drop_seed, base_row=base_row)
-    return x_mid, h_next
+    return (x_mid if write_x_mid else None), h_next
 
 
 def fused_sandwich_bwd(
@@ -1854,6 +1855,8 @@ def warm_muse_glimmer_kernels(
     )
     fused_post_norm_res_pre_norm_fwd(x, y, w, 1e-6, w, 1e-6, write_x_mid=False)
     fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2)
+    fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2, write_x_mid=False)
+    fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2, write_h_next=False)
     fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2, drop_p=0.05, drop_seed=1)
     centered_rmsnorm_bwd_dx(h_next, x, w, r1, add_to=x_out, dy_add=y, dy_add_drop_p=0.05, dy_add_seed=1, h_drop_out=y)
     fused_sandwich_bwd(h_next, x_out, x_mid, y, w, r2, w, r1)

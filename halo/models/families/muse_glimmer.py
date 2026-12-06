@@ -887,6 +887,7 @@ def _mlp_tiled_backward(
     saved_h_g: torch.Tensor | None = None,
     saved_h_u: torch.Tensor | None = None,
     saved_h_d: torch.Tensor | None = None,
+    reuse_d_y_down: bool = False,
 ):
     """Stream MLP backward + gate/up replay (or async-prefetched / resident HBM tiles) in token tiles, accumulating
     LoRA gradients in fp32 with exact tile-invariant Philox dropout masks via global ``base_row`` offsets."""
@@ -901,7 +902,18 @@ def _mlp_tiled_backward(
     s_d = binding.lora_d.scaling
     s_gu = (s_g, s_u)
     has_saved_h_gu = saved_h_g is not None and saved_h_u is not None
-    d_h2 = torch.empty_like(h2)
+    # Each tile finishes reading d_y_down[t0:t1] before writing d_h2[t0:t1], so reusing d_y_down saves one hidden slab.
+    d_h2 = (
+        d_y_down
+        if (
+            reuse_d_y_down
+            and d_y_down.shape == h2.shape
+            and d_y_down.dtype == h2.dtype
+            and d_y_down.is_contiguous()
+            and d_y_down.data_ptr() != h2.data_ptr()
+        )
+        else torch.empty_like(h2)
+    )
     d_a_d = torch.zeros_like(binding.lora_d.a, dtype=torch.float32)
     if saved_h_d is not None:
         d_b_d_out = _scaled_mm_grad(d_y_down.t(), saved_h_d, s_d, b_d_dtype)
@@ -1555,6 +1567,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         dt = x_2d.dtype
         dx_out = grad_out.reshape(tokens, hidden).contiguous()
         use_tiled_mlp = tier >= TIER_ATTN_KEPT_DOWN_EXEMPT and tokens > mlp_tile
+        defer_x_mid = use_tiled_mlp and not ctx.invert_post_ff
         direct_fa3: bool = ctx.direct_fa3
         attn_lse = None
         h2 = None
@@ -1587,7 +1600,14 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 resident_tile_map = dict(zip(ctx.resident_tile_indices, saved[33 : 33 + n_res], strict=True))
             q_leaf, k_leaf, v_leaf, attn_out, attn_lse = saved[33 + n_res :]
             x_mid, h2 = fused_post_norm_res_pre_norm_recompute(
-                x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff, write_h_next=True
+                x_2d,
+                y_o,
+                binding.w_post_attn,
+                rstd_post_attn,
+                binding.w_pre_ff,
+                rstd_pre_ff,
+                write_x_mid=not defer_x_mid,
+                write_h_next=True,
             )
             if not use_tiled_mlp:
                 gate_up, _, _ = _gu_lora_forward(h2, binding, inter, seeds_gu=seeds_gu, need_h=False)
@@ -1625,7 +1645,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             del gated_attn
             x_mid, h2, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fwd(
                 x_2d, y_o, binding.w_post_attn, binding.eps_post_attn, binding.w_pre_ff, binding.eps_pre_ff,
-                write_x_mid=True,
+                write_x_mid=not defer_x_mid,
             )
             if tier == TIER_DOWN_EXEMPT_CKPT:
                 y_down, rstd_post_ff = saved[17], saved[18]
@@ -1672,6 +1692,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 resident_tiles=resident_tile_map,
                 inplace_resident_gu=can_inplace_gu,
                 saved_h_g=h_g, saved_h_u=h_u, saved_h_d=h_d,
+                reuse_d_y_down=True,
             )
             del d_y_down, h2, resident_tile_map, h_g, h_u, h_d
         else:
@@ -1849,6 +1870,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 del d_gate_up, d_h_g, d_h_u, h2, h_g, h_u
 
         # --- 3. Sandwich norm backward (pre_ff_norm + res + post_attn_norm) ---
+        if x_mid is None:
+            x_mid, _ = fused_post_norm_res_pre_norm_recompute(
+                x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff, write_h_next=False
+            )
         if deferred_dh_gu is not None:
             dh_gu_def, r_g_def = deferred_dh_gu
             d_x_mid, d_y_o = fused_sandwich_bwd(

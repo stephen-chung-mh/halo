@@ -380,6 +380,28 @@ def resolve_x_mid_retention(
     return save_x_mid
 
 
+def _prefix_liveness_workspace_bytes(
+    *,
+    tokens: int,
+    hidden_size: int,
+    q_dim: int,
+    kv_dim: int,
+    inter_dim: int,
+    vocab_size: int,
+    element_size: int,
+    device: torch.device | None = None,
+) -> int:
+    """Peak transient scratch across time-disjoint CE, attention-backward, and tiled-MLP-backward phases."""
+    ce_rows = _chunk_rows(tokens, vocab_size, total_tokens=tokens, device=device)
+    ce_scratch = ce_rows * vocab_size * element_size + 2 * tokens * hidden_size * element_size
+    attn_bwd_scratch = tokens * (5 * q_dim + 2 * kv_dim) * element_size
+    # With in-place d_h2=d_y_down and deferred terminal x_mid, peak tiled MLP holds tile d_sw+d_gu plus 2 hidden slabs.
+    mlp_tile_scratch = (
+        min(tokens, _MLP_TILE_TOKENS) * 3 * inter_dim * element_size + 2 * tokens * hidden_size * element_size
+    )
+    return max(ce_scratch, attn_bwd_scratch, mlp_tile_scratch)
+
+
 def _available_activation_bytes(
     device: torch.device,
     *,
@@ -396,13 +418,19 @@ def _available_activation_bytes(
         return 1 << 60
     total = torch.cuda.get_device_properties(device).total_memory
     allocated = torch.cuda.memory_allocated(device)
-    ce_rows = _chunk_rows(tokens, vocab_size, total_tokens=tokens, device=device)
-    ce_scratch = ce_rows * vocab_size * element_size + 2 * tokens * hidden_size * element_size
-    attn_bwd_scratch = tokens * (5 * q_dim + 2 * kv_dim) * element_size
-    mlp_tile_scratch = min(tokens, _MLP_TILE_TOKENS) * 5 * inter_dim * element_size
+    peak_scratch = _prefix_liveness_workspace_bytes(
+        tokens=tokens,
+        hidden_size=hidden_size,
+        q_dim=q_dim,
+        kv_dim=kv_dim,
+        inter_dim=inter_dim,
+        vocab_size=vocab_size,
+        element_size=element_size,
+        device=device,
+    )
     if compact_margin:
         base_margin = max(_COMPACT_MIN_HEADROOM_BYTES, int(total * _COMPACT_HEADROOM_FRACTION))
     else:
         base_margin = max(_MIN_HEADROOM_BYTES, int(total * _HEADROOM_FRACTION))
-    headroom = base_margin + ce_scratch + attn_bwd_scratch + mlp_tile_scratch
+    headroom = base_margin + peak_scratch
     return max(0, total - allocated - headroom)

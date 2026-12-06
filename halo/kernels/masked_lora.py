@@ -16,15 +16,6 @@ _DROP_BLOCK = 4096
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 
 
-def drop_threshold_u32(drop_p: float) -> int:
-    """Unsigned 32-bit integer threshold ``floor(drop_p * 2^32)`` matching GPU ``uint32`` comparisons."""
-    if drop_p <= 0.0:
-        return 0
-    if drop_p >= 1.0:
-        return 0x100000000
-    return int(drop_p * 4294967296.0)
-
-
 def drop_threshold_u16(drop_p: float) -> int:
     """Unsigned 16-bit threshold ``round(drop_p * 2^16)`` for paired-lane ``fmix32`` dropout."""
     if drop_p <= 0.0:
