@@ -608,7 +608,7 @@ def frozen_fp8_mm_nt_prequant_rowwise(
 ) -> torch.Tensor:
     """Compute Hopper ``torch._scaled_mm`` ``x @ W^T`` directly from caller-quantized rowwise FP8 ``(aq, asf)``."""
     assert w_fp8.backend == "scaled_mm" and w_fp8.data_nt is not None and w_fp8.sf_nt is not None
-    if out is not None and out.is_contiguous() and aq.shape[1] <= 8192:
+    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16 and aq.shape[1] <= 8192:
         torch._scaled_mm(aq, w_fp8.data_nt.t(), scale_a=asf, scale_b=w_fp8.sf_nt, out_dtype=torch.bfloat16, out=out)
         return out
     res = torch._scaled_mm(aq, w_fp8.data_nt.t(), scale_a=asf, scale_b=w_fp8.sf_nt, out_dtype=torch.bfloat16)
@@ -627,7 +627,7 @@ def frozen_fp8_mm_nn_prequant_rowwise(
 ) -> torch.Tensor:
     """Compute Hopper ``torch._scaled_mm`` ``dy @ W`` directly from caller-quantized rowwise FP8 ``(aq, asf)``."""
     assert w_fp8.backend == "scaled_mm" and w_fp8.data_nn is not None and w_fp8.sf_nn is not None
-    if out is not None and out.is_contiguous() and aq.shape[1] <= 8192:
+    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16 and aq.shape[1] <= 8192:
         torch._scaled_mm(aq, w_fp8.data_nn.t(), scale_a=asf, scale_b=w_fp8.sf_nn, out_dtype=torch.bfloat16, out=out)
         return out
     res = torch._scaled_mm(aq, w_fp8.data_nn.t(), scale_a=asf, scale_b=w_fp8.sf_nn, out_dtype=torch.bfloat16)
@@ -691,7 +691,7 @@ def frozen_fp8_mm_nt(
         res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)[:m]
     else:
         aq, asf = cast_rowwise_fp8(x)
-        if out is not None and out.is_contiguous() and k <= 8192:
+        if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16 and k <= 8192:
             torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
             return out
         res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)

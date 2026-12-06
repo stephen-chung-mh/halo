@@ -635,6 +635,8 @@ def centered_rmsnorm_bwd_dx(
             num_warps=warps,
         )
         return dx
+    if emit_nvfp4 or emit_row_fp8:
+        raise ValueError("nvfp4_plan and row_fp8_out require CUDA with hidden <= 8192")
     dy_eff = dy
     if has_dy_add:
         dy_eff = dy.clone()
@@ -755,6 +757,8 @@ def fused_post_norm_res_pre_norm_fwd(
             num_warps=8,
         )
         return (x_mid if write_x_mid else None), h_next, rstd_post, rstd_pre
+    if emit_row_fp8:
+        raise ValueError("row_fp8_out requires CUDA with hidden <= 8192")
     x_mid, rstd_post = fused_post_norm_res_fwd(residual, y, w_post, eps_post)
     if write_x_mid and x_mid_out is not None:
         x_mid_out.copy_(x_mid)
@@ -1671,7 +1675,9 @@ def fused_attn_sigmoid_gate_fwd(
     ``drop_out = stateless_dropout(gated, drop_p, drop_seed)`` and Hopper rowwise FP8 ``row_fp8_out`` from registers."""
     rows, width = attn_out.shape
     write_drop = drop_out is not None and drop_p > 0.0
-    emit_row_fp8 = row_fp8_out is not None and attn_out.is_cuda and width <= _MAX_SINGLE_PASS_HIDDEN
+    if row_fp8_out is not None and not (attn_out.is_cuda and width <= _MAX_SINGLE_PASS_HIDDEN):
+        raise ValueError("row_fp8_out requires CUDA with width <= 8192")
+    emit_row_fp8 = row_fp8_out is not None
     gated = (
         gated_out
         if gated_out is not None

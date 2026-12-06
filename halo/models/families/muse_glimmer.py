@@ -1113,11 +1113,43 @@ def _can_hopper_rowfp8(
     )
 
 
-def _alloc_rowfp8_buf(rows: int, width: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    return (
-        torch.empty((rows, width), device=device, dtype=torch.float8_e4m3fn),
-        torch.empty((rows, 1), device=device, dtype=torch.float32),
-    )
+def _tensor_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    start = tensor.data_ptr()
+    if tensor.numel() == 0:
+        return start, start
+    max_off = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride(), strict=True) if size > 0)
+    return start, start + (max_off + 1) * tensor.element_size()
+
+
+def _tensors_overlap(lhs: torch.Tensor, rhs: torch.Tensor) -> bool:
+    if lhs.device != rhs.device or lhs.numel() == 0 or rhs.numel() == 0:
+        return False
+    a0, a1 = _tensor_byte_span(lhs)
+    b0, b1 = _tensor_byte_span(rhs)
+    return a0 < b1 and b0 < a1
+
+
+def _alloc_rowfp8_buf(
+    rows: int,
+    width: int,
+    device: torch.device,
+    *,
+    alias_buf: torch.Tensor | None = None,
+    forbidden: tuple[torch.Tensor | None, ...] = (),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    nbytes = rows * width
+    q_buf: torch.Tensor | None = None
+    if (
+        alias_buf is not None
+        and alias_buf.device == device
+        and alias_buf.is_contiguous()
+        and alias_buf.nbytes >= nbytes
+        and not any(other is not None and _tensors_overlap(alias_buf, other) for other in forbidden)
+    ):
+        q_buf = alias_buf.reshape(-1).view(torch.uint8)[:nbytes].view(torch.float8_e4m3fn).view(rows, width)
+    if q_buf is None:
+        q_buf = torch.empty((rows, width), device=device, dtype=torch.float8_e4m3fn)
+    return q_buf, torch.empty((rows, 1), device=device, dtype=torch.float32)
 
 
 def _can_hopper_regime3_swiglu_down(
@@ -1183,6 +1215,7 @@ def _hopper_regime3_down_forward(
         swiglu_out, row_amax, drop_p=binding.drop_d, drop_seed=seed_d, base_row=base_row
     )
     frozen_fp8_mm_nt_prequant_rowwise(sw_q, sw_s, binding.fp8.down, out=y_down)
+    del sw_q, sw_s
     h_d = torch.mm(swiglu_out, binding.lora_cache.a_d.t())
     fused_lora_b_add_(y_down, h_d, binding.lora_cache.b_d, binding.lora_d.scaling)
     return h_d
@@ -1815,10 +1848,21 @@ def _post_attn_pre_ff_norm_fwd(
         and not (fwd_arena is not None and tokens > fwd_arena.sw_rows)
         and _can_hopper_rowfp8(binding, tokens, hidden, "gu", x_2d.device, x_2d.dtype)
     )
-    h2_row_fp8 = _alloc_rowfp8_buf(tokens, hidden, x_2d.device) if want_h2_rowfp8 else None
+    x_mid_dst = fwd_arena.x_mid if (fwd_arena is not None and not keep_x_mid) else None
+    h2_row_fp8 = (
+        _alloc_rowfp8_buf(
+            tokens,
+            hidden,
+            x_2d.device,
+            alias_buf=(fwd_arena.h2 if (use_h2_dual and fwd_arena is not None) else None),
+            forbidden=(x_2d, y_o, x_mid_dst, h2_dual_buf),
+        )
+        if want_h2_rowfp8
+        else None
+    )
     x_mid, h2, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fwd(
         x_2d, y_o, binding.w_post_attn, binding.eps_post_attn, binding.w_pre_ff, binding.eps_pre_ff,
-        write_x_mid=True, x_mid_out=(fwd_arena.x_mid if (fwd_arena is not None and not keep_x_mid) else None),
+        write_x_mid=True, x_mid_out=x_mid_dst,
         h_next_out=h2_dst, h_next_drop_out=h2_dual_buf,
         drop_p=(binding.drop_gu if use_h2_dual else 0.0), drop_seed=seed_gu,
         row_fp8_out=h2_row_fp8,
@@ -1844,7 +1888,17 @@ def _post_ff_norm_fwd(
         want_h1_rowfp8 = _can_hopper_rowfp8(
             binding, x_mid.shape[0], x_mid.shape[1], "qkvg", x_mid.device, x_mid.dtype
         )
-        h1_row_fp8 = _alloc_rowfp8_buf(x_mid.shape[0], x_mid.shape[1], x_mid.device) if want_h1_rowfp8 else None
+        h1_row_fp8 = (
+            _alloc_rowfp8_buf(
+                x_mid.shape[0],
+                x_mid.shape[1],
+                x_mid.device,
+                alias_buf=(fwd_arena.h1 if next_use_h1_dual else None),
+                forbidden=(x_mid, y_down, next_h1_drop, fwd_arena.qkvg),
+            )
+            if want_h1_rowfp8
+            else None
+        )
         x_out, h1_next, rstd_post_ff, rstd_in_next = fused_post_norm_res_pre_norm_fwd(
             x_mid, y_down, binding.w_post_ff, binding.eps_post_ff, next_w_in, next_eps_in,
             write_x_mid=True, h_next_out=fwd_arena.h1, h_next_drop_out=next_h1_drop,
@@ -1869,7 +1923,11 @@ def _post_ff_norm_bwd_and_down_mm(
     tokens, hidden = dx_out.shape
     fp8 = binding.fp8
     down_nvfp4_entry = fp8.nvfp4_down if fp8 is not None else None
-    down_nvfp4_plan = prepare_nvfp4_delayed_prequant(down_nvfp4_entry, tokens, role="down", device=dx_out.device)
+    down_nvfp4_plan = (
+        prepare_nvfp4_delayed_prequant(down_nvfp4_entry, tokens, role="down", device=dx_out.device)
+        if hidden <= 8192
+        else None
+    )
     if down_nvfp4_plan is not None and down_nvfp4_entry is not None:
         d_y_down = centered_rmsnorm_bwd_dx(
             dx_out, down_state, w_post_ff, rstd_post_ff, residual=residual, nvfp4_plan=down_nvfp4_plan
@@ -2002,7 +2060,17 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         )
         o_dual_buf = fwd_arena.o_drop_buf if use_o_gate_dual else None
         want_o_rowfp8 = (not use_o_aug) and _can_hopper_rowfp8(binding, tokens, q_cols, "o", x_2d.device, dt)
-        o_row_fp8 = _alloc_rowfp8_buf(tokens, q_cols, x_2d.device) if want_o_rowfp8 else None
+        o_row_fp8 = (
+            _alloc_rowfp8_buf(
+                tokens,
+                q_cols,
+                x_2d.device,
+                alias_buf=(fwd_arena.gated_attn if (use_o_gate_dual and fwd_arena is not None) else None),
+                forbidden=(attn_out_2d, qkvg, o_dual_buf),
+            )
+            if want_o_rowfp8
+            else None
+        )
         gated_attn, gate_pre = fused_attn_sigmoid_gate_fwd(
             attn_out_2d,
             qkvg[:, q_cols + 2 * k_cols :],
@@ -3211,7 +3279,17 @@ def _static_fwd_layer(
     use_o_dual = fwd_arena.o_drop_buf is not None and fwd_arena.o_drop_disjoint_from_qkvg and binding.drop_o > 0.0
     o_dual_buf = fwd_arena.o_drop_buf if use_o_dual else None
     want_o_rowfp8 = (not use_o_aug) and _can_hopper_rowfp8(binding, tokens, q_cols, "o", x.device, dt)
-    o_row_fp8 = _alloc_rowfp8_buf(tokens, q_cols, x.device) if want_o_rowfp8 else None
+    o_row_fp8 = (
+        _alloc_rowfp8_buf(
+            tokens,
+            q_cols,
+            x.device,
+            alias_buf=(fwd_arena.gated_attn if use_o_dual else None),
+            forbidden=(attn_out, qkvg, o_dual_buf),
+        )
+        if want_o_rowfp8
+        else None
+    )
     gated_attn, gate_pre = fused_attn_sigmoid_gate_fwd(
         attn_out.reshape(tokens, q_cols), qkvg[:, q_cols + 2 * k_cols :], save_gate=True,
         gated_out=(gated_aug[:, :q_cols] if gated_aug is not None else fwd_arena.gated_attn),
