@@ -33,6 +33,7 @@ from halo.kernels.lora_epilogues import (
 from halo.kernels.lowp.frozen_fp8 import (
     FrozenFP8Weight,
     frozen_fp8_backend,
+    frozen_fp8_min_m,
     frozen_fp8_mm_nn,
     frozen_fp8_mm_nt,
     frozen_fp8_mode,
@@ -284,6 +285,7 @@ class _FrozenFP8Pack:
     o: FrozenFP8Weight | None = None
     gu: FrozenFP8Weight | None = None
     down: FrozenFP8Weight | None = None
+    min_m: int = 2048
     nvfp4_mode: str = "off"
     nvfp4_qkvg: PackedNvfp4Weight | None = None
     nvfp4_o: PackedNvfp4Weight | None = None
@@ -300,7 +302,7 @@ def _base_mm_nt(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if fp8 is not None and fp8.mode == "all":
-        return frozen_fp8_mm_nt(x, getattr(fp8, slot), w, out=out)
+        return frozen_fp8_mm_nt(x, getattr(fp8, slot), w, out=out, min_m=fp8.min_m)
     return torch.mm(x, w.t(), out=out) if out is not None else torch.mm(x, w.t())
 
 
@@ -316,7 +318,7 @@ def _base_mm_nn(
         packed = getattr(fp8, f"nvfp4_{slot}") if fp8 is not None else None
         return nvfp4_frozen_bwd_mm(dy, w, role=slot, packed=packed, out=out)
     if fp8 is not None:
-        return frozen_fp8_mm_nn(dy, getattr(fp8, slot), w, out=out)
+        return frozen_fp8_mm_nn(dy, getattr(fp8, slot), w, out=out, min_m=fp8.min_m)
     return torch.mm(dy, w, out=out) if out is not None else torch.mm(dy, w)
 
 
@@ -426,7 +428,13 @@ def _attach_frozen_fp8_packs(
 ) -> list[_LayerBinding]:
     """Resolve dual-side versioned FP8 frozen-base packs (cached or 0-GiB streamed) across all decoder layers."""
     backend = frozen_fp8_backend(device) if mode != "off" else None
-    if mode == "off" or backend is None or tokens < 2048:
+    auto_min_m = (
+        1024
+        if (backend == "deepgemm" and static_decoder_graph_enabled() and get_global_world_size() == 1)
+        else 2048
+    )
+    min_m = frozen_fp8_min_m(default=auto_min_m)
+    if mode == "off" or backend is None or tokens < min_m:
         restored = False
         for layer in layers:
             restored = _restore_layer_bf16_shadow(layer) or restored
@@ -437,11 +445,11 @@ def _attach_frozen_fp8_packs(
     # In 'all' mode, cache shared FP8 payloads and optionally CPU-shadow frozen BF16 base weights.
     use_cached = (mode == "all") or (tokens <= 8192)
     tail_rows = tokens % _MLP_TILE_TOKENS
-    tile_safe = (tokens <= _MLP_TILE_TOKENS) or (tail_rows == 0) or (tail_rows >= 2048)
+    tile_safe = (tokens <= _MLP_TILE_TOKENS) or (tail_rows == 0) or (tail_rows >= min_m)
     offload_base = (
         mode == "all"
         and use_cached
-        and tokens >= 2048
+        and tokens >= min_m
         and tile_safe
         and get_global_world_size() == 1
         and env_flag("HALO_MUSE_GLIMMER_FROZEN_FP8_OFFLOAD_BASE", True)
@@ -461,13 +469,14 @@ def _attach_frozen_fp8_packs(
             shadow_active
             and cached is not None
             and cached[1].mode == mode
+            and cached[1].min_m == min_m
             and cached[1].nvfp4_mode == nvfp4_mode
         )
         if shadow_active and (not offload_base or not shadow_valid):
             _restore_layer_bf16_shadow(layer)
             shadow_active = False
         if not use_cached:
-            pack = _FrozenFP8Pack(mode=mode, nvfp4_mode=nvfp4_mode)
+            pack = _FrozenFP8Pack(mode=mode, min_m=min_m, nvfp4_mode=nvfp4_mode)
         else:
             qkvg_s, o_s, gu_s, down_s = _layer_base_sources(layer)
             if shadow_active and shadow_valid:
@@ -475,6 +484,7 @@ def _attach_frozen_fp8_packs(
             else:
                 vkey = (
                     mode,
+                    min_m,
                     nvfp4_mode,
                     frozen_weight_version_key(binding.w_qkvg, qkvg_s),
                     frozen_weight_version_key(binding.w_o, o_s),
@@ -498,6 +508,7 @@ def _attach_frozen_fp8_packs(
                         down=pack_frozen_weight_fp8(
                             binding.w_down, sources=down_s, need_fwd=need_fwd, need_bwd=(not nvfp4_down_on)
                         ),
+                        min_m=min_m,
                         nvfp4_mode=nvfp4_mode,
                         nvfp4_qkvg=pack_nvfp4_adjoint_weight(binding.w_qkvg) if nvfp4_qkvg_on else None,
                         nvfp4_o=pack_nvfp4_adjoint_weight(binding.w_o) if nvfp4_o_on else None,

@@ -12,7 +12,7 @@ import triton
 import triton.language as tl
 from torch import nn
 
-from halo.env import env_str
+from halo.env import env_int, env_str
 from halo.kernels.lowp.quantization import E4M3_MAX
 
 __all__ = [
@@ -21,6 +21,7 @@ __all__ = [
     "cast_1x128_packed_ue8m0",
     "cast_rowwise_fp8",
     "frozen_fp8_backend",
+    "frozen_fp8_min_m",
     "frozen_fp8_mm_nn",
     "frozen_fp8_mm_nt",
     "frozen_fp8_mode",
@@ -41,6 +42,16 @@ def frozen_fp8_mode() -> str:
     if raw not in _VALID_MODES:
         raise ValueError(f"HALO_MUSE_GLIMMER_FROZEN_FP8 must be one of {sorted(_VALID_MODES)}, got {raw!r}")
     return raw
+
+
+def frozen_fp8_min_m(default: int = 2048) -> int:
+    """Return minimum row count ``M`` before frozen-base FP8 GEMMs activate (``0`` = auto ``default``)."""
+    val = env_int("HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M", 0)
+    if val == 0:
+        return default
+    if val < 128:
+        raise ValueError(f"HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M must be 0 (auto) or >= 128, got {val}")
+    return val
 
 
 def _device_sm(device: torch.device) -> tuple[int, int]:
@@ -365,17 +376,18 @@ def frozen_fp8_mm_nt(
     raw_w: torch.Tensor | None = None,
     *,
     out: torch.Tensor | None = None,
-    min_m: int = 2048,
+    min_m: int | None = None,
 ) -> torch.Tensor:
     """Compute ``x @ W^T`` (``[M, K] @ [K, N] -> [M, N]`` BF16) using cached or streamed frozen FP8 weights."""
     m, k = x.shape
+    min_m_eff = frozen_fp8_min_m() if min_m is None else min_m
     backend = w_fp8.backend if w_fp8 is not None else (frozen_fp8_backend(x.device) if raw_w is not None else None)
     can_fp8 = (
         backend is not None
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.stride(1) == 1
-        and m >= min_m
+        and m >= min_m_eff
         and (
             (w_fp8 is not None and w_fp8.data_nt is not None)
             or (raw_w is not None and _is_eligible_weight(raw_w, backend))
@@ -416,17 +428,18 @@ def frozen_fp8_mm_nn(
     raw_w: torch.Tensor | None = None,
     *,
     out: torch.Tensor | None = None,
-    min_m: int = 2048,
+    min_m: int | None = None,
 ) -> torch.Tensor:
     """Compute ``dy @ W`` (``[M, N] @ [N, K] -> [M, K]`` BF16) using cached or streamed frozen FP8 weights."""
     m, n = dy.shape
+    min_m_eff = frozen_fp8_min_m() if min_m is None else min_m
     backend = w_fp8.backend if w_fp8 is not None else (frozen_fp8_backend(dy.device) if raw_w is not None else None)
     can_fp8 = (
         backend is not None
         and dy.is_cuda
         and dy.dtype == torch.bfloat16
         and dy.stride(1) == 1
-        and m >= min_m
+        and m >= min_m_eff
         and (
             (w_fp8 is not None and w_fp8.data_nn is not None)
             or (raw_w is not None and _is_eligible_weight(raw_w, backend))
