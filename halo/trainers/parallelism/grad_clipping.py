@@ -16,6 +16,7 @@ from torch.distributed.tensor import DTensor
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.kernels.multi_tensor_norm import multi_tensor_l2_norm_sq
+from halo.models.static_graph import contiguous_grad_slab_if_exact
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -53,6 +54,9 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    slab = contiguous_grad_slab_if_exact(shards)
+    if slab is not None:
+        return torch.linalg.vector_norm(slab, dtype=torch.float32).pow(2).to(device)
     if len(shards) >= 8:
         fused = multi_tensor_l2_norm_sq(shards, device=device)
         if fused is not None:

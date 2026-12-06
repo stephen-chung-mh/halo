@@ -110,5 +110,18 @@ def test_apply_frozen_fp8_to_non_muse_peft_model_parity_and_merge() -> None:
     cand_model.unmerge_adapter()
 
 
+def test_frozen_fp8_min_m_auto_and_override(monkeypatch):
+    from halo.kernels.lowp.frozen_fp8 import frozen_fp8_min_m  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M", raising=False)
+    assert frozen_fp8_min_m(default=1024) == 1024
+    assert frozen_fp8_min_m(default=2048) == 2048
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M", "1536")
+    assert frozen_fp8_min_m(default=1024) == 1536
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M", "64")
+    with pytest.raises(ValueError, match=">= 128"):
+        frozen_fp8_min_m()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
