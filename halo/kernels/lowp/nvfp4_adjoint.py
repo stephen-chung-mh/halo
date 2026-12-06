@@ -428,8 +428,14 @@ def _quant_nvfp4_ptx_dyn_kernel(
         mask=m_mask[:, None] & (qk_offs[None, :] < (K // 2)),
     )
 
-    tile_base = ((pid_m // 4) * (K_SF_PAD // 4) + pid_k) * 512 + (pid_m % 4) * 4
-    sf_idx = tile_base + m_local[:, None] * 16 + g_local[None, :]
+    g_tile = g_offs // 4
+    g_in = g_offs % 4
+    sf_idx = (
+        ((pid_m // 4) * (K_SF_PAD // 4) + g_tile[None, :]) * 512
+        + (pid_m % 4) * 4
+        + m_local[:, None] * 16
+        + g_in[None, :]
+    )
     tl.store(out_sf_ptr + sf_idx, s_f8, mask=m_mask[:, None] & g_mask[None, :])
 
 
@@ -515,8 +521,14 @@ def _quant_nvfp4_ptx_delayed_kernel(
         mask=m_mask[:, None] & (qk_offs[None, :] < (K // 2)),
     )
 
-    tile_base = ((pid_m // 4) * (K_SF_PAD // 4) + pid_k) * 512 + (pid_m % 4) * 4
-    sf_idx = tile_base + m_local[:, None] * 16 + g_local[None, :]
+    g_tile = g_offs // 4
+    g_in = g_offs % 4
+    sf_idx = (
+        ((pid_m // 4) * (K_SF_PAD // 4) + g_tile[None, :]) * 512
+        + (pid_m % 4) * 4
+        + m_local[:, None] * 16
+        + g_in[None, :]
+    )
     tl.store(out_sf_ptr + sf_idx, s_f8, mask=m_mask[:, None] & g_mask[None, :])
 
 
@@ -809,7 +821,11 @@ def nvfp4_frozen_bwd_mm(
             slot.ring_initialized = True
         step = slot.ring_step
         step_ptr = _graph_step_ptr(grad_out.device) if capturing else _const_step_ptr(grad_out.device, step % 3)
-        _quant_nvfp4_ptx_delayed_kernel[grid](
+        use_wide = m_dim >= 4096 and (k_dim // 16) % 16 == 0
+        k_grp = 16 if use_wide else 4
+        q_warps = 4 if use_wide else 2
+        q_grid = (triton.cdiv(m_dim, 32), triton.cdiv(k_dim // 16, k_grp))
+        _quant_nvfp4_ptx_delayed_kernel[q_grid](
             grad_out,
             out_q,
             out_sf,
@@ -822,8 +838,8 @@ def nvfp4_frozen_bwd_mm(
             HEADROOM=_DELAYED_HEADROOM,
             K_SF_PAD=k_sf_pad,
             BLOCK_M=32,
-            BLOCK_K_GRP=4,
-            num_warps=2,
+            BLOCK_K_GRP=k_grp,
+            num_warps=q_warps,
         )
         if not capturing:
             slot.ring_step = step + 1

@@ -284,6 +284,17 @@ def _resolve_lora_cache(
                 (inter_dim * row_stride + r_g, row_stride, 1),
                 storage_offset=w_gu_aug.storage_offset() + hidden,
             )
+    elif device.type == "cuda" and r_g == r_u and b_g.shape == b_u.shape:
+        b_gu_scaled_view = torch.empty((2, inter_dim, r_g), device=device, dtype=dtype)
+        cat_dsts_l.extend((b_gu_scaled_view[0], b_gu_scaled_view[1]))
+        cat_srcs_l.extend((b_g, b_u))
+        cat_params_l.extend((lg.b, lu.b))
+        if lg.scaling != 1.0:
+            aug_scale_dsts.append(b_gu_scaled_view[0])
+            aug_scale_vals.append(lg.scaling)
+        if lu.scaling != 1.0:
+            aug_scale_dsts.append(b_gu_scaled_view[1])
+            aug_scale_vals.append(lu.scaling)
 
     if w_o_aug is not None:
         o_aug_cols = r_o
@@ -358,6 +369,7 @@ def _try_fused_pack_lora_caches(caches: list[_LoraComputeCache]) -> bool:
             c.a_gu_cat.data_ptr(),
             c.b_kv_pair.data_ptr() if c.b_kv_pair is not None else 0,
             c.b_kv_t_pair.data_ptr() if c.b_kv_t_pair is not None else 0,
+            c.b_gu_scaled_view.data_ptr() if c.b_gu_scaled_view is not None else 0,
         )
         for c in caches
     )
@@ -415,6 +427,23 @@ def _try_fused_pack_lora_caches(caches: list[_LoraComputeCache]) -> bool:
                         c.w_gu_aug[inter:, hidden + r_dim :].data_ptr(),
                     )
                 )
+                gu_sc.extend((float(c.g_scale), float(c.u_scale)))
+            elif c.b_gu_scaled_view is not None:
+                inter = c.b_g.shape[0]
+                if (
+                    c.b_g.shape != (inter, r_dim)
+                    or c.b_u.shape != (inter, r_dim)
+                    or not c.b_g.is_contiguous()
+                    or not c.b_u.is_contiguous()
+                ):
+                    return False
+                if gu_rows == 0:
+                    gu_rows = inter
+                    gu_stride = r_dim
+                elif inter != gu_rows or gu_stride != r_dim:
+                    return False
+                gu_src_p.extend((c.b_g.data_ptr(), c.b_u.data_ptr()))
+                gu_dst_p.extend((c.b_gu_scaled_view[0].data_ptr(), c.b_gu_scaled_view[1].data_ptr()))
                 gu_sc.extend((float(c.g_scale), float(c.u_scale)))
             if c.w_o_aug is not None:
                 orows = c.b_o.shape[0]

@@ -14,6 +14,7 @@ from torch import nn
 
 from halo.env import env_int, env_str
 from halo.kernels.lowp.quantization import E4M3_MAX
+from halo.kernels.masked_lora import drop_threshold_u16, fmix32_pair_keep_2d, resolve_seed_u32, split_drop_seed
 
 __all__ = [
     "FrozenFP8Weight",
@@ -24,8 +25,10 @@ __all__ = [
     "frozen_fp8_min_m",
     "frozen_fp8_mm_nn",
     "frozen_fp8_mm_nt",
+    "frozen_fp8_mm_nt_prequant",
     "frozen_fp8_mode",
     "frozen_weight_version_key",
+    "fused_swiglu_fwd_fp8_drop",
     "pack_frozen_weight_fp8",
 ]
 
@@ -368,6 +371,127 @@ def pack_frozen_weight_fp8(
         k=k,
         version_key=vkey,
     )
+
+
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _swiglu_fwd_fp8_drop_kernel(
+    gu_ptr,
+    sw_drop_ptr,
+    q_ptr,
+    sf_i32_ptr,
+    seed_ptr,
+    rows,
+    inter_dim,
+    stride_gu,
+    stride_sw,
+    sf_stride_m,
+    sf_stride_g,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    HAS_DROP: tl.constexpr,
+    ROWS: tl.constexpr,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    """Single-pass ``silu(g)*u`` emitting bit-exact ``1x128`` UE8M0 FP8 and ``fmix32``-dropped BF16 from registers."""
+    r = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    rmask = r < rows
+    r64 = r.to(tl.int64)
+    g = tl.program_id(1)
+    base_c = g * 512
+    offs = tl.arange(0, 128)
+    packed = tl.zeros((ROWS,), dtype=tl.int32)
+    out_dt = sw_drop_ptr.dtype.element_ty
+    thr_u32 = thresh_u16.to(tl.uint32)
+    seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if HAS_DROP else tl.full((), 0, tl.uint32)
+    rm_u32 = (base_row + r).to(tl.uint32)
+    for j in tl.static_range(4):
+        c0 = base_c + j * 128
+        c = c0 + offs
+        mask = rmask[:, None] & (c < inter_dim)[None, :]
+        gv = tl.load(gu_ptr + r64[:, None] * stride_gu + c[None, :], mask=mask, other=0.0).to(tl.float32)
+        uv = tl.load(gu_ptr + r64[:, None] * stride_gu + inter_dim + c[None, :], mask=mask, other=0.0).to(tl.float32)
+        sw_bf = ((gv * tl.sigmoid(gv)) * uv).to(out_dt)
+        sw_f32 = sw_bf.to(tl.float32)
+        exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(sw_f32), axis=1), FLOOR, FMAX)
+        q = (sw_f32 * inv[:, None]).to(tl.float8e4nv)
+        tl.store(q_ptr + r64[:, None] * inter_dim + c[None, :], q, mask=mask)
+        valid_blk = c0 < inter_dim
+        packed = packed | tl.where(valid_blk, (exp & 0xFF) << (8 * j), 0)
+        if HAS_DROP:
+            keep = fmix32_pair_keep_2d(rm_u32, c0, inter_dim, seed_u32, thr_u32, 128, True)
+            sw_out = tl.where(keep, sw_f32 * drop_scale, 0.0).to(out_dt)
+            tl.store(sw_drop_ptr + r64[:, None] * stride_sw + c[None, :], sw_out, mask=mask)
+        else:
+            tl.store(sw_drop_ptr + r64[:, None] * stride_sw + c[None, :], sw_bf, mask=mask)
+    tl.store(sf_i32_ptr + r64 * sf_stride_m + g.to(tl.int64) * sf_stride_g, packed, mask=rmask)
+
+
+def fused_swiglu_fwd_fp8_drop(
+    gate_up: torch.Tensor,
+    *,
+    sw_out: torch.Tensor | None = None,
+    drop_p: float = 0.0,
+    drop_seed: int | torch.Tensor = 0,
+    base_row: int = 0,
+    floor: float = 1e-4,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``sw = silu(gate)*up`` once, emitting ``(sw_drop, q_fp8, sf_ue8m0)`` directly from registers."""
+    rows, two_i = gate_up.shape
+    inter = two_i // 2
+    ng = triton.cdiv(inter // 128, 4)
+    m_aligned = (rows + 3) // 4 * 4
+    sw_drop = (
+        sw_out[:rows]
+        if (sw_out is not None and sw_out.shape[0] >= rows and sw_out.shape[1] == inter)
+        else torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype)
+    )
+    q = torch.empty((rows, inter), device=gate_up.device, dtype=torch.float8_e4m3fn)
+    sf = torch.empty((ng, m_aligned), device=gate_up.device, dtype=torch.int32).t()[:rows, :]
+    has_drop = drop_p > 0.0
+    seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, gate_up.device)
+    _swiglu_fwd_fp8_drop_kernel[(triton.cdiv(rows, 8), ng)](
+        gate_up,
+        sw_drop,
+        q,
+        sf,
+        seed_ptr,
+        rows,
+        inter,
+        gate_up.stride(0),
+        sw_drop.stride(0),
+        sf.stride(0),
+        sf.stride(1),
+        int(base_row),
+        drop_threshold_u16(drop_p),
+        float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+        seed_i,
+        HAS_SEED_PTR=has_seed_ptr,
+        HAS_DROP=has_drop,
+        ROWS=8,
+        FLOOR=floor,
+        FMAX=E4M3_MAX,
+        num_warps=4,
+    )
+    return sw_drop, q, sf
+
+
+def frozen_fp8_mm_nt_prequant(
+    aq: torch.Tensor,
+    asf: torch.Tensor,
+    w_fp8: FrozenFP8Weight,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute DeepGEMM ``x @ W^T`` directly from caller-quantized ``(aq, asf)`` (``1x128`` packed UE8M0)."""
+    dg = _deep_gemm_dense()
+    assert dg is not None and w_fp8.data_nt is not None and w_fp8.sf_nt is not None
+    dst = out if out is not None else torch.empty((aq.shape[0], w_fp8.n), device=aq.device, dtype=torch.bfloat16)
+    dg.fp8_gemm_nt((aq, asf), (w_fp8.data_nt, w_fp8.sf_nt), dst)
+    return dst
 
 
 def frozen_fp8_mm_nt(
