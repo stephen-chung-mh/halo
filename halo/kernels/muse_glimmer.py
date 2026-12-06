@@ -2122,12 +2122,12 @@ def warm_muse_glimmer_kernels(
     gated, gate_save = fused_attn_sigmoid_gate_fwd(attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=True)
     fused_attn_sigmoid_gate_fwd(attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=False)
     o_drop_1 = torch.empty_like(attn_2d)
-    for w in (8, 16):
+    for nw in (8, 16):
         fused_attn_sigmoid_gate_fwd(
-            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=True, drop_out=o_drop_1, drop_p=0.05, drop_seed=1, _num_warps=w
+            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=True, drop_out=o_drop_1, drop_p=0.05, drop_seed=1, _num_warps=nw
         )
         fused_attn_sigmoid_gate_fwd(
-            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=False, drop_out=o_drop_1, drop_p=0.05, drop_seed=1, _num_warps=w
+            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=False, drop_out=o_drop_1, drop_p=0.05, drop_seed=1, _num_warps=nw
         )
     fused_attn_sigmoid_gate_bwd(gated, attn_2d, gate_save, qkvg_1[:, q_cols + 2 * k_cols :], recompute_gated_inplace=True)
     fused_attn_sigmoid_gate_bwd(

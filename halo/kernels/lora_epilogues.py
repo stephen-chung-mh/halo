@@ -1491,10 +1491,12 @@ def warm_lora_epilogue_kernels(
         fused_qkv_lora_b_add_(qkvg_16, h_r16, b_q16, 1.0, h_r16, b_k16, 1.0, h_r16, b_k16, 1.0, q_cols, k_cols)
         if not is_blackwell:
             amax_16 = torch.zeros((16,), device=device, dtype=torch.int32)
+            seed_dev = torch.ones((), device=device, dtype=torch.int32)
             sw_amax = fused_lora_b_swiglu_fwd(
                 gu, h_gu[:, :lora_rank], b_gu, 1.0, h_gu[:, lora_rank:], b_gu, 1.0, row_amax_out=amax_16
             )
             rowwise_fp8_from_amax_and_drop(sw_amax, amax_16, drop_p=0.05, drop_seed=1)
+            rowwise_fp8_from_amax_and_drop(sw_amax, amax_16, drop_p=0.05, drop_seed=seed_dev)
             rowwise_fp8_from_amax_and_drop(sw_amax, amax_16, drop_p=0.0, drop_seed=0)
             y_h16 = torch.zeros((16, hidden_size), device=device, dtype=dtype)
             b_h16 = torch.zeros((hidden_size, lora_rank), device=device, dtype=dtype)
