@@ -1223,5 +1223,24 @@ def test_recompute_write_x_mid_false_and_tiled_inplace_d_h2_parity():
     assert torch.equal(x_only, x_mid_ref)
 
 
+def test_cpu_shadow_offload_is_idempotent_and_restores_on_state_dict():
+    from halo.models.families.muse_glimmer import _offload_layer_bf16_shadow  # noqa: PLC0415
+
+    class _DummyBinding:
+        def __init__(self, w: torch.Tensor) -> None:
+            self.w_qkvg = self.w_o = self.w_gu = self.w_down = w
+
+    layer = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
+    w_orig = layer.weight.detach().clone()
+    binding = _DummyBinding(layer.weight)
+    assert _offload_layer_bf16_shadow(layer, binding) is True
+    assert layer.weight.untyped_storage().nbytes() == 0
+    # Second call must report False so callers never trigger repeated empty_cache() flushes per step.
+    assert _offload_layer_bf16_shadow(layer, binding) is False
+    sd = layer.state_dict()
+    assert layer.weight.untyped_storage().nbytes() > 0
+    assert torch.equal(sd["weight"], w_orig)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
