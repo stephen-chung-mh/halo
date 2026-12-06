@@ -1655,6 +1655,7 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
         sn = tl.load(sin_ptr + c_off, eviction_policy="evict_last").to(tl.float32)
         inv_r2 = 1.0 / (c * c + sn * sn)
 
+    out_dt = dqkvg_ptr.dtype.element_ty
     for h0 in tl.static_range(0, N_Q_HEADS, CHUNK_H):
         q_heads = h0 + tl.arange(0, CHUNK_H)
         q_in_base = (tok * N_Q_HEADS + q_heads[:, None]) * d
@@ -1678,12 +1679,12 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
         q_out_base = tok * stride_dqkvg + q_heads[:, None] * d
         tl.store(
             dqkvg_ptr + q_out_base + idx,
-            (rstd * (du1 - u1 * dot)).to(dqkvg_ptr.dtype.element_ty),
+            (rstd * (du1 - u1 * dot)).to(out_dt),
             eviction_policy="evict_first",
         )
         tl.store(
             dqkvg_ptr + q_out_base + HALF_D + idx,
-            (rstd * (du2 - u2 * dot)).to(dqkvg_ptr.dtype.element_ty),
+            (rstd * (du2 - u2 * dot)).to(out_dt),
             eviction_policy="evict_first",
         )
 
@@ -1912,7 +1913,12 @@ def fused_qkv_qk_norm_scale_rope_bwd(
         cos_sb = 0 if (not has_rope or cos_arg.shape[0] == 1) else cos_arg.stride(0)
         cos_ss = cos_arg.stride(1) if has_rope else 0
         if _can_use_1tok_qk_rope(
-            n_q_heads, n_kv_heads, head_dim, device=dqkvg.device, tokens=tokens, force_1tok=_force_1tok
+            n_q_heads,
+            n_kv_heads,
+            head_dim,
+            device=dqkvg.device,
+            tokens=tokens,
+            force_1tok=(_force_1tok or tokens >= 1024),
         ):
             chunk_h, n_warps = _select_1tok_qk_chunk(
                 n_q_heads, dqkvg.device, tokens, is_bwd=True, force_chunk=_force_chunk_h

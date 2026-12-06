@@ -171,34 +171,32 @@ def _encode_e2m1_ties_to_even(scaled: torch.Tensor) -> tuple[torch.Tensor, torch
 
 
 @triton.jit
-def _decode_e2m1_nibble(nibble):
-    nib = nibble.to(tl.int32)
-    mag = nib & 7
-    exp = mag >> 1
-    mant = (mag & 1).to(tl.float32)
-    scale_e = tl.where(exp == 0, 0.5, (1 << tl.maximum(exp - 1, 0)).to(tl.float32))
-    val = tl.where(exp == 0, mant * 0.5, (1.0 + mant * 0.5) * scale_e)
-    return tl.where(nib >= 8, -val, val)
-
-
-@triton.jit
 def _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, alpha: tl.constexpr):
+    """Fused Blackwell PTX ``e2m1x2`` encode + hardware ``cvt.rn.f16x2.e2m1x2`` decode + block MSE."""
     sf_c = tl.minimum((gmax * (alpha / 6.0)) * inv_s_glob, 448.0).to(tl.float8e4nv)
     eff_s = tl.maximum(sf_c.to(tl.float32) * s_glob, 1e-12)
     inv_eff_s = (1.0 / eff_s)[:, :, None]
-    packed_u32 = tl.inline_asm_elementwise(
-        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; cvt.u32.u8 $0, tmp; }",
-        constraints="=r,f,f",
+    packed_u32, pair_err = tl.inline_asm_elementwise(
+        asm=(
+            "{ .reg .b8 tmp; .reg .b32 h2; .reg .b16 h0, h1; .reg .f32 d0, d1, e0, e1;"
+            " cvt.rn.satfinite.e2m1x2.f32 tmp, $3, $2;"
+            " cvt.rn.f16x2.e2m1x2 h2, tmp;"
+            " mov.b32 {h0, h1}, h2;"
+            " cvt.f32.f16 d0, h0;"
+            " cvt.f32.f16 d1, h1;"
+            " sub.f32 e0, d0, $2;"
+            " sub.f32 e1, d1, $3;"
+            " mul.f32 e0, e0, e0;"
+            " fma.rn.f32 $1, e1, e1, e0;"
+            " cvt.u32.u8 $0, tmp; }"
+        ),
+        constraints="=r,=f,f,f",
         args=[w_e * inv_eff_s, w_o * inv_eff_s],
-        dtype=tl.uint32,
+        dtype=(tl.uint32, tl.float32),
         is_pure=True,
         pack=1,
     )
-    deq_e = _decode_e2m1_nibble(packed_u32 & 0x0F) * eff_s[:, :, None]
-    deq_o = _decode_e2m1_nibble((packed_u32 >> 4) & 0x0F) * eff_s[:, :, None]
-    diff_e = deq_e - w_e
-    diff_o = deq_o - w_o
-    err = tl.sum(diff_e * diff_e + diff_o * diff_o, axis=2)
+    err = tl.sum(pair_err, axis=2) * (eff_s * eff_s)
     return err, sf_c, packed_u32
 
 
