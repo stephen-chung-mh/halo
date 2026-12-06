@@ -185,6 +185,12 @@ def test_fused_ce_lowp_mode_parsing_and_auto_coupling(monkeypatch):
     monkeypatch.setenv("HALO_FUSED_CE_LOWP", "off")
     lowp_ce.warm_lowp_head_weights(torch.randn((32, 16), dtype=torch.bfloat16))
 
+    assert lowp_ce.deepgemm_head_bucket(128) == 256
+    assert lowp_ce.deepgemm_head_bucket(742) == 1024
+    assert lowp_ce.deepgemm_head_bucket(2560) == 2560
+    assert lowp_ce.deepgemm_head_bucket(3055) == 3584
+    assert lowp_ce.deepgemm_head_bucket(3600) == 3840
+
 
 def test_sandwich_bwd_recompute_x_mid_cpu_exact():
     """fused_sandwich_bwd(..., recompute_x_mid=True) matches saved-x_mid on CPU and rejects from_residual=True."""

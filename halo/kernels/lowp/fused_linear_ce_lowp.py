@@ -37,6 +37,7 @@ from halo.kernels.lowp.nvfp4_adjoint import (
 __all__ = [
     "LowpHeadPlan",
     "clear_lowp_head_cache",
+    "deepgemm_head_bucket",
     "fused_ce_lowp_mode",
     "lowp_head_ce_and_bwd_chunk",
     "lowp_head_forward_chunk",
@@ -46,6 +47,7 @@ __all__ = [
 
 _VALID_MODES = frozenset({"auto", "off", "fp8", "fp8_bwd", "nvfp4", "nvfp4_bwd"})
 _MIN_LOWP_CHUNK_ROWS = 128
+_DEEPGEMM_HEAD_BUCKETS = (256, 512, 1024, 2048, 2560, 3584)
 _CACHE_MAX_ENTRIES = 2
 _FREE_MEM_SAFETY_BYTES = 2 * (1024**3)
 _head_weight_cache: OrderedDict[tuple, _CachedHeadWeights] = OrderedDict()
@@ -53,6 +55,14 @@ _head_weight_cache: OrderedDict[tuple, _CachedHeadWeights] = OrderedDict()
 
 def _round_up(value: int, multiple: int) -> int:
     return ((value + multiple - 1) // multiple) * multiple
+
+
+def deepgemm_head_bucket(rows: int) -> int:
+    """Snap variable active-token chunk row counts to a small fixed DeepGEMM ladder to avoid per-step JIT misses."""
+    for bucket in _DEEPGEMM_HEAD_BUCKETS:
+        if rows <= bucket:
+            return bucket
+    return _round_up(rows, 256)
 
 
 def fused_ce_lowp_mode() -> str:
@@ -864,8 +874,17 @@ def lowp_head_forward_chunk(
             return torch.matmul(x_c, w_eff.t(), out=logits_buf[:m])
         return torch.matmul(x_c, w_eff.t())
     if plan.fwd_backend == "deepgemm":
-        dst = logits_buf[:m] if logits_buf is not None else torch.empty((m, plan.logits_width), device=x_c.device, dtype=x_c.dtype)
-        return frozen_fp8_mm_nt(x_c, plan.fp8_fwd, out=dst, min_m=_MIN_LOWP_CHUNK_ROWS)
+        m_pad = deepgemm_head_bucket(m)
+        dst_pad = (
+            logits_buf[:m_pad]
+            if (logits_buf is not None and logits_buf.shape[0] >= m_pad and logits_buf.shape[1] == plan.logits_width)
+            else torch.empty((m_pad, plan.logits_width), device=x_c.device, dtype=x_c.dtype)
+        )
+        if m_pad == m:
+            return frozen_fp8_mm_nt(x_c, plan.fp8_fwd, out=dst_pad, min_m=_MIN_LOWP_CHUNK_ROWS)
+        x_pad = torch.zeros((m_pad, x_c.shape[1]), device=x_c.device, dtype=x_c.dtype)
+        x_pad[:m].copy_(x_c)
+        return frozen_fp8_mm_nt(x_pad, plan.fp8_fwd, out=dst_pad, min_m=_MIN_LOWP_CHUNK_ROWS)[:m]
     # Hopper _scaled_mm requires M % 16 == 0.
     m_pad16 = _round_up(m, 16)
     if m_pad16 == m:
@@ -973,9 +992,12 @@ def lowp_head_ce_and_bwd_chunk(
         dg = _deep_gemm_dense()
         v_pad = plan.vocab_pad128
         ng = triton.cdiv(v_pad // 128, 4)
-        m_al = _round_up(m, 4)
-        q_f8 = torch.empty((m, v_pad), device=device, dtype=torch.float8_e4m3fn)
-        sf_f8 = torch.empty((ng, m_al), device=device, dtype=torch.int32).t()[:m, :]
+        m_pad = deepgemm_head_bucket(m)
+        q_f8 = torch.empty((m_pad, v_pad), device=device, dtype=torch.float8_e4m3fn)
+        sf_f8 = torch.empty((ng, m_pad), device=device, dtype=torch.int32).t()
+        if m_pad != m:
+            q_f8[m:].zero_()
+            sf_f8[m:].zero_()
         _ce_2spike_fp8_1x128_kernel[(m,)](
             logits_c,
             bias_arg,
@@ -1006,8 +1028,18 @@ def lowp_head_ce_and_bwd_chunk(
             BLOCK_V=block_v,
             num_warps=8,
         )
-        dx_c = dx_out if dx_out is not None else torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
-        dg.fp8_gemm_nn((q_f8, sf_f8), (plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn), dx_c)
+        if m_pad == m:
+            dx_c = dx_out if dx_out is not None else torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
+            dg.fp8_gemm_nn((q_f8, sf_f8), (plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn), dx_c)
+        else:
+            dx_pad = torch.empty((m_pad, hidden_dim), device=device, dtype=torch.bfloat16)
+            dg.fp8_gemm_nn((q_f8, sf_f8), (plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn), dx_pad)
+            if dx_out is not None:
+                dx_out.copy_(dx_pad[:m])
+                dx_c = dx_out
+            else:
+                dx_c = dx_pad[:m]
+            del dx_pad
         del q_f8, sf_f8
     else:
         assert plan.fp8_bwd is not None and plan.fp8_bwd.data_nn is not None and plan.fp8_bwd.sf_nn is not None

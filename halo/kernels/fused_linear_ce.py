@@ -14,6 +14,7 @@ from triton.language.extra import libdevice
 from halo.env import env_flag, env_str
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lowp.fused_linear_ce_lowp import (
+    deepgemm_head_bucket,
     lowp_head_ce_and_bwd_chunk,
     lowp_head_forward_chunk,
     resolve_lowp_head_plan,
@@ -396,7 +397,10 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         use_logits_buf = use_triton and (
             not torch.is_autocast_enabled(device.type) or torch.get_autocast_dtype(device.type) == w_eff.dtype
         )
-        logits_buf = w_eff.new_empty((min(n_active, chunk), logits_width)) if use_logits_buf else None
+        logits_rows = min(n_active, chunk)
+        if lowp_plan is not None and lowp_plan.fwd_backend == "deepgemm":
+            logits_rows = deepgemm_head_bucket(logits_rows)
+        logits_buf = w_eff.new_empty((logits_rows, logits_width)) if use_logits_buf else None
         for start in range(0, n_active, chunk):
             end = min(start + chunk, n_active)
             positions = full_idx[start:end]

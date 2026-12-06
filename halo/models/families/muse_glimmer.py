@@ -3070,15 +3070,20 @@ def _static_bwd_layer(
 
     def _run_db_gu() -> None:
         dy_t = d_gate_up.as_strided((2, inter, tokens), (inter, 1, d_gate_up.stride(0)))
-        db_pair = torch.baddbmm(
-            _zero_1x1x1(d_gate_up.device, dt),
-            dy_t,
-            _as_stacked_pair(save.h_g, save.h_u, r_g),
-            beta=0.0,
-            alpha=binding.lora_g.scaling,
-        )
-        binding.lora_g.b.grad.add_(db_pair[0])
-        binding.lora_u.b.grad.add_(db_pair[1])
+        h_pair = _as_stacked_pair(save.h_g, save.h_u, r_g)
+        db_gu_view = _contiguous_grad_view((binding.lora_g.b.grad, binding.lora_u.b.grad), (2, inter, r_g))
+        if db_gu_view is not None:
+            db_gu_view.baddbmm_(dy_t, h_pair, beta=1.0, alpha=binding.lora_g.scaling)
+        else:
+            db_pair = torch.baddbmm(
+                _zero_1x1x1(d_gate_up.device, dt),
+                dy_t,
+                h_pair,
+                beta=0.0,
+                alpha=binding.lora_g.scaling,
+            )
+            binding.lora_g.b.grad.add_(db_pair[0])
+            binding.lora_u.b.grad.add_(db_pair[1])
 
     _dispatch_dw(_run_db_gu, d_gate_up)
     _add_dropped_mm_(d_h2, dh_gu, lc.a_gu_cat, binding.drop_gu, seed_gu)
@@ -3099,9 +3104,13 @@ def _static_bwd_layer(
     )
 
     def _run_da_gu() -> None:
-        d_a_gu = torch.mm(dh_gu.t(), d_h2)
-        binding.lora_g.a.grad.add_(d_a_gu[:r_g])
-        binding.lora_u.a.grad.add_(d_a_gu[r_g:])
+        da_gu_view = _contiguous_grad_view((binding.lora_g.a.grad, binding.lora_u.a.grad), (2 * r_g, hidden))
+        if da_gu_view is not None:
+            _acc_mm(da_gu_view, dh_gu.t(), d_h2)
+        else:
+            d_a_gu = torch.mm(dh_gu.t(), d_h2)
+            binding.lora_g.a.grad.add_(d_a_gu[:r_g])
+            binding.lora_u.a.grad.add_(d_a_gu[r_g:])
 
     _dispatch_dw(_run_da_gu, dh_gu, d_h2)
 
@@ -3154,15 +3163,20 @@ def _static_bwd_layer(
     def _run_db_qkv() -> None:
         _acc_mm(binding.lora_q.b.grad, d_qkvg[:, :q_cols].t(), save.h_q, binding.lora_q.scaling)
         kv_t = d_qkvg.as_strided((2, k_cols, tokens), (k_cols, 1, d_qkvg.stride(0)), storage_offset=q_cols)
-        db_kv = torch.baddbmm(
-            _zero_1x1x1(d_qkvg.device, dt),
-            kv_t,
-            _as_stacked_pair(save.h_k, save.h_v, r_k),
-            beta=0.0,
-            alpha=binding.lora_k.scaling,
-        )
-        binding.lora_k.b.grad.add_(db_kv[0])
-        binding.lora_v.b.grad.add_(db_kv[1])
+        h_kv = _as_stacked_pair(save.h_k, save.h_v, r_k)
+        db_kv_view = _contiguous_grad_view((binding.lora_k.b.grad, binding.lora_v.b.grad), (2, k_cols, r_k))
+        if db_kv_view is not None:
+            db_kv_view.baddbmm_(kv_t, h_kv, beta=1.0, alpha=binding.lora_k.scaling)
+        else:
+            db_kv = torch.baddbmm(
+                _zero_1x1x1(d_qkvg.device, dt),
+                kv_t,
+                h_kv,
+                beta=0.0,
+                alpha=binding.lora_k.scaling,
+            )
+            binding.lora_k.b.grad.add_(db_kv[0])
+            binding.lora_v.b.grad.add_(db_kv[1])
 
     _dispatch_dw(_run_db_qkv, d_qkvg)
 
@@ -3177,10 +3191,16 @@ def _static_bwd_layer(
     )
 
     def _acc_da_qkv(h_src: torch.Tensor) -> None:
-        d_a_qkv = torch.mm(dh_qkv.t(), h_src)
-        binding.lora_q.a.grad.add_(d_a_qkv[:r_q])
-        binding.lora_k.a.grad.add_(d_a_qkv[r_q : r_q + r_k])
-        binding.lora_v.a.grad.add_(d_a_qkv[r_q + r_k :])
+        da_qkv_view = _contiguous_grad_view(
+            (binding.lora_q.a.grad, binding.lora_k.a.grad, binding.lora_v.a.grad), (r_q + 2 * r_k, hidden)
+        )
+        if da_qkv_view is not None:
+            _acc_mm(da_qkv_view, dh_qkv.t(), h_src)
+        else:
+            d_a_qkv = torch.mm(dh_qkv.t(), h_src)
+            binding.lora_q.a.grad.add_(d_a_qkv[:r_q])
+            binding.lora_k.a.grad.add_(d_a_qkv[r_q : r_q + r_k])
+            binding.lora_v.a.grad.add_(d_a_qkv[r_q + r_k :])
 
     dx_in = None
     if is_bw and needs_dx and binding.drop_qkv > 0.0:
@@ -3231,17 +3251,41 @@ def _static_bwd_layer(
     return dx_in
 
 
+def _contiguous_grad_view(tensors: tuple[torch.Tensor, ...], shape: tuple[int, ...]) -> torch.Tensor | None:
+    """Return a zero-copy view spanning ``tensors`` when they lie back-to-back in one contiguous storage."""
+    t0 = tensors[0]
+    if not t0.is_contiguous():
+        return None
+    ptr = t0.untyped_storage().data_ptr()
+    if ptr == 0:
+        return None
+    expected = t0.storage_offset() + t0.numel()
+    for t in tensors[1:]:
+        if (
+            t.dtype != t0.dtype
+            or t.device != t0.device
+            or not t.is_contiguous()
+            or t.untyped_storage().data_ptr() != ptr
+            or t.storage_offset() != expected
+        ):
+            return None
+        expected += t.numel()
+    strides = [1] * len(shape)
+    for i in range(len(shape) - 2, -1, -1):
+        strides[i] = strides[i + 1] * shape[i + 1]
+    return t0.as_strided(shape, tuple(strides), storage_offset=t0.storage_offset())
+
+
 def _binding_params(bindings: list[_LayerBinding]) -> list[nn.Parameter]:
     params: list[nn.Parameter] = []
     for b in bindings:
         params.extend(
             (
-                b.lora_q.a, b.lora_q.b,
-                b.lora_k.a, b.lora_k.b,
-                b.lora_v.a, b.lora_v.b,
+                b.lora_q.a, b.lora_k.a, b.lora_v.a,
+                b.lora_q.b, b.lora_k.b, b.lora_v.b,
                 b.lora_o.a, b.lora_o.b,
-                b.lora_g.a, b.lora_g.b,
-                b.lora_u.a, b.lora_u.b,
+                b.lora_g.a, b.lora_u.a,
+                b.lora_g.b, b.lora_u.b,
                 b.lora_d.a, b.lora_d.b,
             )
         )
@@ -3604,9 +3648,14 @@ def _build_text_model_forward(original):
                         save_tier1_lora_h=save_tier1_lora_h,
                     )
                     int8_tile_b = b128_int8_packed_tile_bytes(_MLP_TILE_TOKENS, b0.inter_dim)
-                    # When HBM can retain >=2.75 INT8 tiles/layer (e.g. under low-precision weight storage),
-                    # cap PCIe offload to tile 0 per layer (1 slab/layer) so D2H/H2D never outruns compute.
-                    host_first_only = max(0, remaining - used_t1_est) >= int(2.75 * len(layers)) * int8_tile_b
+                    # Cap PCIe offload to tile 0/layer (1 slab/layer) so D2H/H2D never outruns compute; under
+                    # low-precision weight caching, FP8 tile replay (~1.7 ms) is ~6.5x cheaper than extra PCIe
+                    # transfers (~11 ms), so 2.0 INT8 tiles/layer already beats 2-tile host streaming cleanly.
+                    lowp_active = (fp8_mode == "all") or nvfp4_bwd_enabled(hidden_states.device)
+                    min_tiles_per_layer = 2.0 if lowp_active else 2.75
+                    host_first_only = (
+                        max(0, remaining - used_t1_est) >= int(min_tiles_per_layer * len(layers)) * int8_tile_b
+                    )
                 three_tile_layers: frozenset[int] = frozenset()
                 if paired and not host_first_only and override is None:
                     # The third forward slot must fit alongside all retained activations.
