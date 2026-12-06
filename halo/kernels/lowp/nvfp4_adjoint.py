@@ -762,6 +762,7 @@ def nvfp4_frozen_bwd_mm(
             grad_out.dtype != torch.bfloat16
             or grad_out.device != packed.q_data.device
             or m_dim < 16
+            or m_dim % 16 != 0
             or k_dim != packed.k_dim
             or k_dim < 32
             or k_dim % 32 != 0
@@ -776,6 +777,7 @@ def nvfp4_frozen_bwd_mm(
             or weight_kn.dtype != torch.bfloat16
             or grad_out.device != weight_kn.device
             or m_dim < 16
+            or m_dim % 16 != 0
             or k_dim < 32
             or k_dim % 32 != 0
             or n_dim % 16 != 0

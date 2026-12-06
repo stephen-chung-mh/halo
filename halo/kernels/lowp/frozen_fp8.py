@@ -14,7 +14,13 @@ from torch import nn
 
 from halo.env import env_int, env_str
 from halo.kernels.lowp.quantization import E4M3_MAX
-from halo.kernels.masked_lora import drop_threshold_u16, fmix32_pair_keep_2d, resolve_seed_u32, split_drop_seed
+from halo.kernels.masked_lora import (
+    drop_threshold_u16,
+    fmix32_pair_keep_2d,
+    fmix32_pair_keep_row,
+    resolve_seed_u32,
+    split_drop_seed,
+)
 
 __all__ = [
     "FrozenFP8Weight",
@@ -28,6 +34,8 @@ __all__ = [
     "frozen_fp8_mm_nt_prequant",
     "frozen_fp8_mode",
     "frozen_weight_version_key",
+    "fused_attn_sigmoid_gate_fp8_fwd",
+    "fused_post_norm_res_pre_norm_fp8_fwd",
     "fused_swiglu_fwd_fp8_drop",
     "pack_frozen_weight_fp8",
 ]
@@ -494,6 +502,311 @@ def frozen_fp8_mm_nt_prequant(
     return dst
 
 
+@triton.jit
+def _store_row_fp8_1x128(
+    val_f32,
+    q_ptr,
+    sf_ptr,
+    row,
+    cols,
+    mask,
+    stride_q,
+    sf_stride_m,
+    sf_stride_g,
+    width,
+    ng,
+    BLOCK: tl.constexpr,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    val_2d = tl.reshape(tl.where(mask, val_f32, 0.0), (BLOCK // 128, 128))
+    amax = tl.max(tl.abs(val_2d), axis=1)
+    exp, inv = _ue8m0_exp_and_inv(amax, FLOOR, FMAX)
+    q_1d = tl.reshape((val_2d * inv[:, None]).to(tl.float8e4nv), (BLOCK,))
+    tl.store(q_ptr + row * stride_q + cols, q_1d, mask=mask)
+    blk_idx = tl.reshape(tl.arange(0, BLOCK // 128), (BLOCK // 512, 4))
+    exp_2d = tl.where(blk_idx < (width // 128), tl.reshape(exp & 0xFF, (BLOCK // 512, 4)), 0)
+    shifts = tl.arange(0, 4)[None, :] * 8
+    packed = tl.sum(exp_2d << shifts, axis=1)
+    g_offs = tl.arange(0, BLOCK // 512)
+    tl.store(sf_ptr + row * sf_stride_m + g_offs.to(tl.int64) * sf_stride_g, packed, mask=g_offs < ng)
+
+
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _post_norm_res_pre_norm_fp8_fwd_1pass(
+    res_ptr,
+    y_ptr,
+    w_post_ptr,
+    w_pre_ptr,
+    x_mid_ptr,
+    q_ptr,
+    sf_ptr,
+    h_drop_ptr,
+    rstd_post_ptr,
+    rstd_pre_ptr,
+    seed_ptr,
+    stride_row,
+    stride_q,
+    sf_stride_m,
+    sf_stride_g,
+    stride_h_drop,
+    hidden,
+    ng,
+    eps_post,
+    eps_pre,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    WRITE_X_MID: tl.constexpr,
+    WRITE_DROP: tl.constexpr,
+    HAS_DROP: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    """Register-resident sandwich RMSNorm emitting ``1x128`` UE8M0 FP8 and ``fmix32``-dropped BF16 directly."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < hidden
+    off = row * stride_row + cols
+    y = tl.load(y_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    rstd_post = tl.rsqrt(tl.sum(y * y, axis=0) / hidden + eps_post)
+    tl.store(rstd_post_ptr + row, rstd_post)
+    w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    out_dt = x_mid_ptr.dtype.element_ty
+    normed = ((y * rstd_post) * (1.0 + w_post)).to(out_dt).to(tl.float32)
+    res = tl.load(res_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    x_mid_dt = (res + normed).to(out_dt)
+    if WRITE_X_MID:
+        tl.store(x_mid_ptr + off, x_mid_dt, mask=mask)
+    x_mid = x_mid_dt.to(tl.float32)
+    rstd_pre = tl.rsqrt(tl.sum(x_mid * x_mid, axis=0) / hidden + eps_pre)
+    tl.store(rstd_pre_ptr + row, rstd_pre)
+    w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    h_dt = ((x_mid * rstd_pre) * (1.0 + w_pre)).to(out_dt)
+    h_f32 = h_dt.to(tl.float32)
+    _store_row_fp8_1x128(
+        h_f32, q_ptr, sf_ptr, row, cols, mask, stride_q, sf_stride_m, sf_stride_g, hidden, ng, BLOCK, FLOOR, FMAX
+    )
+    if WRITE_DROP:
+        if HAS_DROP:
+            seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
+            keep = fmix32_pair_keep_row(
+                base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
+            )
+            h_drop_dt = tl.where(keep, h_f32 * drop_scale, 0.0).to(h_drop_ptr.dtype.element_ty)
+            tl.store(h_drop_ptr + row * stride_h_drop + cols, h_drop_dt, mask=mask)
+        else:
+            tl.store(h_drop_ptr + row * stride_h_drop + cols, h_dt, mask=mask)
+
+
+def fused_post_norm_res_pre_norm_fp8_fwd(
+    residual: torch.Tensor,
+    y: torch.Tensor,
+    w_post: torch.Tensor,
+    eps_post: float,
+    w_pre: torch.Tensor,
+    eps_pre: float,
+    *,
+    write_x_mid: bool = True,
+    x_mid_out: torch.Tensor | None = None,
+    q_out: torch.Tensor | None = None,
+    h_next_drop_out: torch.Tensor | None = None,
+    drop_p: float = 0.0,
+    drop_seed: int | torch.Tensor = 0,
+    base_row: int = 0,
+    floor: float = 1e-4,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``(x_mid_or_None, h_q_fp8, h_sf_ue8m0, rstd_post, rstd_pre)`` skipping BF16 ``h_next`` write."""
+    rows, hidden = y.shape
+    ng = triton.cdiv(hidden // 128, 4)
+    m_aligned = (rows + 3) // 4 * 4
+    x_mid = (torch.empty_like(y) if x_mid_out is None else x_mid_out) if write_x_mid else y
+    q = (
+        q_out[:rows]
+        if (q_out is not None and q_out.shape[0] >= rows and q_out.shape[1] == hidden)
+        else torch.empty((rows, hidden), device=y.device, dtype=torch.float8_e4m3fn)
+    )
+    sf = torch.empty((ng, m_aligned), device=y.device, dtype=torch.int32).t()[:rows, :]
+    write_drop = h_next_drop_out is not None
+    has_drop = write_drop and drop_p > 0.0
+    h_drop = h_next_drop_out if write_drop else y
+    rstd_post = torch.empty(rows, device=y.device, dtype=torch.float32)
+    rstd_pre = torch.empty(rows, device=y.device, dtype=torch.float32)
+    seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y.device)
+    block = max(512, triton.next_power_of_2(hidden))
+    _post_norm_res_pre_norm_fp8_fwd_1pass[(rows,)](
+        residual,
+        y,
+        w_post,
+        w_pre,
+        x_mid,
+        q,
+        sf,
+        h_drop,
+        rstd_post,
+        rstd_pre,
+        seed_ptr,
+        y.stride(0),
+        q.stride(0),
+        sf.stride(0),
+        sf.stride(1),
+        h_drop.stride(0),
+        hidden,
+        ng,
+        eps_post,
+        eps_pre,
+        int(base_row),
+        drop_threshold_u16(drop_p) if has_drop else 0,
+        float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+        seed_i,
+        HAS_SEED_PTR=has_seed_ptr,
+        WRITE_X_MID=write_x_mid,
+        WRITE_DROP=write_drop,
+        HAS_DROP=has_drop,
+        EVEN_WIDTH=(hidden % 2 == 0),
+        BLOCK=block,
+        FLOOR=floor,
+        FMAX=E4M3_MAX,
+        num_warps=(8 if rows <= 2048 else 4),
+    )
+    return (x_mid if write_x_mid else None), q, sf, rstd_post, rstd_pre
+
+
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _attn_sigmoid_gate_fp8_fwd_kernel(
+    attn_ptr,
+    gate_in_ptr,
+    gate_save_ptr,
+    q_ptr,
+    sf_ptr,
+    drop_out_ptr,
+    seed_ptr,
+    rows,
+    width,
+    stride_attn,
+    stride_gate_in,
+    stride_gate_save,
+    stride_q,
+    sf_stride_m,
+    sf_stride_g,
+    stride_drop,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    SAVE_GATE: tl.constexpr,
+    WRITE_DROP: tl.constexpr,
+    HAS_DROP: tl.constexpr,
+    ROWS: tl.constexpr,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    """Single-pass ``attn * sigmoid(gate)`` emitting bit-exact ``1x128`` UE8M0 FP8 and ``fmix32``-dropped BF16."""
+    r = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    rmask = r < rows
+    r64 = r.to(tl.int64)
+    g = tl.program_id(1)
+    base_c = g * 512
+    offs = tl.arange(0, 128)
+    packed = tl.zeros((ROWS,), dtype=tl.int32)
+    out_dt = attn_ptr.dtype.element_ty
+    thr_u32 = thresh_u16.to(tl.uint32)
+    seed_u32 = (
+        resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
+        if (WRITE_DROP and HAS_DROP)
+        else tl.full((), 0, tl.uint32)
+    )
+    rm_u32 = (base_row + r).to(tl.uint32)
+    for j in tl.static_range(4):
+        c0 = base_c + j * 128
+        c = c0 + offs
+        mask = rmask[:, None] & (c < width)[None, :]
+        a = tl.load(attn_ptr + r64[:, None] * stride_attn + c[None, :], mask=mask, other=0.0).to(tl.float32)
+        g_raw = tl.load(gate_in_ptr + r64[:, None] * stride_gate_in + c[None, :], mask=mask, other=0.0)
+        if SAVE_GATE:
+            tl.store(gate_save_ptr + r64[:, None] * stride_gate_save + c[None, :], g_raw, mask=mask)
+        gated_bf = (a * tl.sigmoid(g_raw.to(tl.float32))).to(out_dt)
+        gated_f32 = gated_bf.to(tl.float32)
+        exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(gated_f32), axis=1), FLOOR, FMAX)
+        q = (gated_f32 * inv[:, None]).to(tl.float8e4nv)
+        tl.store(q_ptr + r64[:, None] * stride_q + c[None, :], q, mask=mask)
+        packed = packed | tl.where(c0 < width, (exp & 0xFF) << (8 * j), 0)
+        if WRITE_DROP:
+            if HAS_DROP:
+                keep = fmix32_pair_keep_2d(rm_u32, c0, width, seed_u32, thr_u32, 128, True)
+                dropped = tl.where(keep, gated_f32 * drop_scale, 0.0).to(drop_out_ptr.dtype.element_ty)
+                tl.store(drop_out_ptr + r64[:, None] * stride_drop + c[None, :], dropped, mask=mask)
+            else:
+                tl.store(drop_out_ptr + r64[:, None] * stride_drop + c[None, :], gated_bf, mask=mask)
+    tl.store(sf_ptr + r64 * sf_stride_m + g.to(tl.int64) * sf_stride_g, packed, mask=rmask)
+
+
+def fused_attn_sigmoid_gate_fp8_fwd(
+    attn_out: torch.Tensor,
+    gate_view: torch.Tensor,
+    *,
+    save_gate: bool = True,
+    q_out: torch.Tensor | None = None,
+    drop_out: torch.Tensor | None = None,
+    drop_p: float = 0.0,
+    drop_seed: int | torch.Tensor = 0,
+    base_row: int = 0,
+    floor: float = 1e-4,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Compute ``attn * sigmoid(gate)`` directly into ``(q_fp8, sf_ue8m0, gate_save_or_None)`` + ``drop_out``."""
+    rows, width = attn_out.shape
+    ng = triton.cdiv(width // 128, 4)
+    m_aligned = (rows + 3) // 4 * 4
+    q = (
+        q_out[:rows]
+        if (q_out is not None and q_out.shape[0] >= rows and q_out.shape[1] == width)
+        else torch.empty((rows, width), device=attn_out.device, dtype=torch.float8_e4m3fn)
+    )
+    sf = torch.empty((ng, m_aligned), device=attn_out.device, dtype=torch.int32).t()[:rows, :]
+    gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
+    write_drop = drop_out is not None
+    has_drop = write_drop and drop_p > 0.0
+    gate_save_arg = gate_save if save_gate else attn_out
+    drop_arg = drop_out if write_drop else attn_out
+    seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, attn_out.device)
+    _attn_sigmoid_gate_fp8_fwd_kernel[(triton.cdiv(rows, 8), ng)](
+        attn_out,
+        gate_view,
+        gate_save_arg,
+        q,
+        sf,
+        drop_arg,
+        seed_ptr,
+        rows,
+        width,
+        attn_out.stride(0),
+        gate_view.stride(0),
+        gate_save_arg.stride(0),
+        q.stride(0),
+        sf.stride(0),
+        sf.stride(1),
+        drop_arg.stride(0),
+        int(base_row),
+        drop_threshold_u16(drop_p) if has_drop else 0,
+        float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+        seed_i,
+        HAS_SEED_PTR=has_seed_ptr,
+        SAVE_GATE=save_gate,
+        WRITE_DROP=write_drop,
+        HAS_DROP=has_drop,
+        ROWS=8,
+        FLOOR=floor,
+        FMAX=E4M3_MAX,
+        num_warps=4,
+    )
+    return q, sf, gate_save
+
+
 def frozen_fp8_mm_nt(
     x: torch.Tensor,
     w_fp8: FrozenFP8Weight | None,
@@ -512,6 +825,7 @@ def frozen_fp8_mm_nt(
         and x.dtype == torch.bfloat16
         and x.stride(1) == 1
         and m >= min_m_eff
+        and (backend != "scaled_mm" or m % 16 == 0)
         and (
             (w_fp8 is not None and w_fp8.data_nt is not None)
             or (raw_w is not None and _is_eligible_weight(raw_w, backend))
@@ -539,11 +853,10 @@ def frozen_fp8_mm_nt(
         wq, ws = cast_rowwise_fp8(raw_w)
         wsf = ws.t().contiguous()
     aq, asf = cast_rowwise_fp8(x)
-    res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
     if out is not None:
-        out.copy_(res)
+        torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
         return out
-    return res
+    return torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
 
 
 def frozen_fp8_mm_nn(
@@ -564,6 +877,7 @@ def frozen_fp8_mm_nn(
         and dy.dtype == torch.bfloat16
         and dy.stride(1) == 1
         and m >= min_m_eff
+        and (backend != "scaled_mm" or m % 16 == 0)
         and (
             (w_fp8 is not None and w_fp8.data_nn is not None)
             or (raw_w is not None and _is_eligible_weight(raw_w, backend))
@@ -590,6 +904,9 @@ def frozen_fp8_mm_nn(
     else:
         wq_kn, wsf = _cast_colwise_transposed_fp8(raw_w)
     aq, asf = cast_rowwise_fp8(dy)
+    if out is not None and n <= 20000:
+        torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
+        return out
     res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
     if out is not None:
         out.copy_(res)
