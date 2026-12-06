@@ -1874,10 +1874,13 @@ def _post_attn_pre_ff_norm_fwd(
 def _post_ff_norm_fwd(
     x_mid: torch.Tensor, y_down: torch.Tensor, binding: _LayerBinding,
     fwd_arena: _ForwardTransientArena | None,
-    next_in_norm: tuple[torch.Tensor, float, int | torch.Tensor, float, bool, bool] | None,
+    next_in_norm: tuple[torch.Tensor, float, int | torch.Tensor, float, bool]
+    | tuple[torch.Tensor, float, int | torch.Tensor, float, bool, bool]
+    | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if fwd_arena is not None and next_in_norm is not None:
-        next_w_in, next_eps_in, next_seed_q, next_drop_qkv, next_shared_qkv, next_can_rowfp8 = next_in_norm
+        next_w_in, next_eps_in, next_seed_q, next_drop_qkv, next_shared_qkv = next_in_norm[:5]
+        next_can_rowfp8 = bool(next_in_norm[5]) if len(next_in_norm) > 5 else False
         next_use_h1_dual = (
             next_shared_qkv and next_drop_qkv > 0.0
             and fwd_arena.h1_drop_disjoint_from_ydown and not fwd_arena.y_down_disjoint
