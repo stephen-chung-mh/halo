@@ -272,5 +272,53 @@ def test_contiguous_grad_slab_norm_matches_exact():
     assert contiguous_grad_slab_if_exact(shards) is None
 
 
+def test_update_inputs_refreshes_cos_sin_on_address_reuse():
+    p = nn.Parameter(torch.randn(4, 4))
+    x = torch.randn(1, 4, 4)
+    c0 = torch.ones(1, 4, 4)
+    s0 = torch.zeros(1, 4, 4)
+    graph = StaticCompiledDecoderGraph(
+        params=[p],
+        x_sample=x,
+        cos_sample=c0,
+        sin_sample=s0,
+        num_layers=1,
+        seeds_per_layer=0,
+        overlap_mode="none",
+        needs_dx_in=False,
+        run_fwd_layers=lambda h, c, s, sd: (h, []),
+        run_bwd_layers=lambda dy, sv, c, s, sd, st, ov: None,
+    )
+    backing = torch.full((1, 4, 4), 2.0)
+    cos_a = backing.view(1, 4, 4)
+    sin_a = backing.view(1, 4, 4)
+    ptr_a, ver_a = cos_a.data_ptr(), cos_a._version
+    graph.update_inputs(cos_a, sin_a, [])
+    assert torch.all(graph.static_cos == 2.0)
+    # Simulate caching-allocator ABA address reuse: old tensors GC'd, new tensors at identical data_ptr & _version.
+    del cos_a, sin_a
+    backing.data.fill_(3.0)
+    cos_b = backing.view(1, 4, 4)
+    sin_b = backing.view(1, 4, 4)
+    assert cos_b.data_ptr() == ptr_a and cos_b._version == ver_a
+    graph.update_inputs(cos_b, sin_b, [])
+    assert torch.all(graph.static_cos == 3.0)
+    assert torch.all(graph.static_sin == 3.0)
+    # Inference-mode RoPE tensors have no _version counter and must still refresh cleanly without RuntimeError.
+    with torch.inference_mode():
+        cos_inf = torch.full((1, 4, 4), 4.0)
+        sin_inf = torch.full((1, 4, 4), 5.0)
+    graph.update_inputs(cos_inf, sin_inf, [])
+    assert torch.all(graph.static_cos == 4.0)
+    assert torch.all(graph.static_sin == 5.0)
+    with torch.inference_mode():
+        cos_inf.fill_(6.0)
+        sin_inf.fill_(7.0)
+    graph.update_inputs(cos_inf, sin_inf, [])
+    assert torch.all(graph.static_cos == 6.0)
+    assert torch.all(graph.static_sin == 7.0)
+    graph.release()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

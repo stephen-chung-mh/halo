@@ -1223,12 +1223,17 @@ def fused_add_dropout_mm_(
 
 
 
-def b128_int8_packed_tile_bytes(rows: int, inter: int) -> int:
-    """Exact byte length of a flat ``uint8`` Block-128 symmetric INT8 packed ``[gate | up]`` tile (33/64 of BF16)."""
+def b128_int8_packed_row_bytes(inter: int) -> int:
+    """Exact byte width of one row in a Block-128 symmetric INT8 packed ``[gate | up]`` tile."""
     if inter <= 0 or inter % _B128_GROUP != 0:
         raise ValueError(f"inter ({inter}) must be a positive multiple of {_B128_GROUP}")
     n_groups = inter // _B128_GROUP
-    return rows * (2 * inter + 2 * n_groups * 4)
+    return 2 * inter + 2 * n_groups * 4
+
+
+def b128_int8_packed_tile_bytes(rows: int, inter: int) -> int:
+    """Exact byte length of a ``uint8`` Block-128 symmetric INT8 packed ``[gate | up]`` tile (33/64 of BF16)."""
+    return rows * b128_int8_packed_row_bytes(inter)
 
 
 @triton.jit
@@ -1324,23 +1329,47 @@ def _b128_swiglu_bwd_with_out_kernel(
         tl.store(dy_ptr + row * stride_dy + cols, sw, mask=mask)
 
 
+def _b128_row_views(
+    packed: torch.Tensor, rows: int, inter: int, *, device: torch.device | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(q_int8 [rows, 2*inter], s_f32 [rows, 2*n_groups])`` views into a 2D row-packed ``uint8`` tile."""
+    row_bytes = b128_int8_packed_row_bytes(inter)
+    if packed.dtype != torch.uint8:
+        raise ValueError(f"Expected uint8 packed tile, got dtype={packed.dtype}")
+    if device is not None and (
+        packed.device.type != device.type or (device.index is not None and packed.device.index != device.index)
+    ):
+        raise ValueError(f"Expected packed tile on {device}, got {packed.device}")
+    if packed.ndim != 2 or packed.shape != (rows, row_bytes) or not packed.is_contiguous():
+        raise ValueError(
+            f"Expected contiguous 2D uint8 row-packed tile of shape ({rows}, {row_bytes}), got {tuple(packed.shape)}"
+        )
+    q_cols = 2 * inter
+    q_view = packed.view(torch.int8)[:, :q_cols]
+    s_view = packed.view(torch.float32)[:, q_cols // 4 :]
+    return q_view, s_view
+
+
 def fused_glu_fwd_and_quant_b128(
     gate_up: torch.Tensor,
     *,
     sw_out: torch.Tensor | None = None,
+    packed_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute exact SwiGLU forward ``[T, I]`` and Block-128 symmetric INT8 packed ``uint8`` tile in one HBM pass."""
+    """Compute exact SwiGLU forward ``[T, I]`` and row-packed Block-128 symmetric INT8 ``uint8`` tile in one pass."""
     rows, two_i = gate_up.shape
     inter = two_i // 2
-    if inter <= 0 or inter % _B128_GROUP != 0:
-        raise ValueError(f"inter ({inter}) must be a positive multiple of {_B128_GROUP}")
+    row_bytes = b128_int8_packed_row_bytes(inter)
     n_groups = inter // _B128_GROUP
-    q_bytes = rows * (2 * inter)
-    s_bytes = rows * (2 * n_groups) * 4
     sw = torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype) if sw_out is None else sw_out
-    packed = torch.empty((q_bytes + s_bytes,), device=gate_up.device, dtype=torch.uint8)
-    q_view = packed[:q_bytes].view(torch.int8).view(rows, 2 * inter)
-    s_view = packed[q_bytes:].view(torch.float32).view(rows, 2 * n_groups)
+    packed = (
+        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8)
+        if packed_out is None
+        else packed_out
+    )
+    q_view, s_view = _b128_row_views(packed, rows, inter, device=gate_up.device)
+    if rows == 0:
+        return sw, packed
     if gate_up.is_cuda:
         grid = (rows, triton.cdiv(n_groups, _B128_GROUPS_PER_CTA))
         _glu_fwd_and_quant_b128_kernel[grid](
@@ -1392,10 +1421,10 @@ def fused_b128_swiglu_packed_bwd_with_out(
             f"Expected uint8 packed tile of {expected} bytes, got {packed.dtype} with {packed.numel()} bytes"
         )
     n_groups = inter // _B128_GROUP
-    q_bytes = rows * (2 * inter)
-    q_view = packed[:q_bytes].view(torch.int8).view(rows, 2 * inter)
-    s_view = packed[q_bytes:].view(torch.float32).view(rows, 2 * n_groups)
+    q_view, s_view = _b128_row_views(packed, rows, inter, device=d_swiglu.device)
     d_gate_up = torch.empty((rows, 2 * inter), device=d_swiglu.device, dtype=d_swiglu.dtype)
+    if rows == 0:
+        return d_gate_up
     has_drop = write_swiglu_inplace and drop_p > 0.0
     if d_swiglu.is_cuda:
         grid = (rows, triton.cdiv(n_groups, _B128_GROUPS_PER_CTA))
@@ -1420,10 +1449,10 @@ def fused_b128_swiglu_packed_bwd_with_out(
             num_warps=4,
         )
         return d_gate_up
-    g = (q_view[:, :inter].view(rows, n_groups, _B128_GROUP).float() * s_view[:, :n_groups].unsqueeze(-1)).view(
+    g = (q_view[:, :inter].unflatten(1, (n_groups, _B128_GROUP)).float() * s_view[:, :n_groups].unsqueeze(-1)).view(
         rows, inter
     )
-    u = (q_view[:, inter:].view(rows, n_groups, _B128_GROUP).float() * s_view[:, n_groups:].unsqueeze(-1)).view(
+    u = (q_view[:, inter:].unflatten(1, (n_groups, _B128_GROUP)).float() * s_view[:, n_groups:].unsqueeze(-1)).view(
         rows, inter
     )
     dy = d_swiglu.float()

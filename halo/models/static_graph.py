@@ -202,8 +202,10 @@ class StaticCompiledDecoderGraph:
         self.overlap_mode = overlap_mode
         self.needs_dx_in = needs_dx_in
         self.in_flight = False
-        self._last_cos_key: tuple | None = None
-        self._last_sin_key: tuple | None = None
+        self._last_cos_ref: weakref.ref[torch.Tensor] | None = None
+        self._last_cos_key: tuple[int, int] | None = None
+        self._last_sin_ref: weakref.ref[torch.Tensor] | None = None
+        self._last_sin_key: tuple[int, int] | None = None
 
         self.grad_slab = StaticGradSlab(params)
         self.grad_anchor = torch.zeros((1,), device=device, dtype=dtype, requires_grad=True)
@@ -311,14 +313,32 @@ class StaticCompiledDecoderGraph:
         seeds_2d: Sequence[Sequence[int]],
     ) -> None:
         if self.static_cos is not None and cos is not None:
-            ckey = (cos.data_ptr(), cos._version)
-            if ckey != self._last_cos_key:
+            try:
+                ckey: tuple[int, int] | None = (cos.data_ptr(), int(cos._version))
+            except RuntimeError:
+                ckey = None
+            if (
+                ckey is None
+                or self._last_cos_ref is None
+                or self._last_cos_ref() is not cos
+                or ckey != self._last_cos_key
+            ):
                 self.static_cos.copy_(cos)
+                self._last_cos_ref = None if ckey is None else weakref.ref(cos)
                 self._last_cos_key = ckey
         if self.static_sin is not None and sin is not None:
-            skey = (sin.data_ptr(), sin._version)
-            if skey != self._last_sin_key:
+            try:
+                skey: tuple[int, int] | None = (sin.data_ptr(), int(sin._version))
+            except RuntimeError:
+                skey = None
+            if (
+                skey is None
+                or self._last_sin_ref is None
+                or self._last_sin_ref() is not sin
+                or skey != self._last_sin_key
+            ):
                 self.static_sin.copy_(sin)
+                self._last_sin_ref = None if skey is None else weakref.ref(sin)
                 self._last_sin_key = skey
         if self.seeds_per_layer > 0:
             self.static_seeds_host.copy_(torch.tensor(seeds_2d, dtype=torch.int32))

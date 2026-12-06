@@ -553,5 +553,49 @@ def test_host_first_tile_only_isolates_slot0_and_prefetches_full_layer(tile2_res
     assert not pool._stage_in_use
 
 
+def test_host_first_two_tiles_double_buffers_uint8_and_prefetches_next_layer() -> None:
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    layers = [0, 1, 2]
+    row_bytes = 24
+    session = TileOffloadSession(
+        pool,
+        layers,
+        tokens=15,
+        tile_rows=4,
+        cols=row_bytes,
+        dtype=torch.uint8,
+        pair_forward_tiles=True,
+        keep_terminal_tiles=True,
+        host_first_two_tiles=True,
+        max_host_bytes=4096,
+    )
+    assert session.active_layers == {0, 1, 2}
+    # Exactly 2 host slabs per layer (tiles 0 and 1).
+    assert pool.total_pinned_bytes == 3 * 2 * 4 * row_bytes
+    for layer in layers:
+        writers = {}
+        for tile in session.forward_tiles(layer):
+            assert session.replays_tile(tile, layer) == (tile >= 2)
+            if not session.replays_tile(tile, layer):
+                slot = session.acquire_fwd_slot(layer, tile, 4)
+                writers[tile] = slot.data_ptr()
+                slot.fill_(10 * layer + tile)
+                session.commit_fwd_tile(layer, tile, 4)
+        assert writers[0] != writers[1]
+
+    session.start_backward_prefetch()
+    assert session._slot_keys == [(2, 0), (2, 1)]
+    for layer in reversed(layers):
+        for tile in (0, 1):
+            restored = session.acquire_bwd_tile(layer, tile, 4)
+            assert restored.dtype == torch.uint8 and restored.shape == (4, row_bytes)
+            assert torch.all(restored == 10 * layer + tile)
+            session.release_bwd_tile(layer, tile, next_slot_free=True)
+            if layer > 0:
+                assert session._slot_keys[tile] == (layer - 1, tile)
+        session.release_layer(layer)
+    assert not pool._stage_in_use
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
