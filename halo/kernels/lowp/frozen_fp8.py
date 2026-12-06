@@ -655,7 +655,7 @@ def frozen_fp8_mm_nt(
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.stride(1) == 1
-        and m >= min_m_eff
+        and (m >= min_m_eff or not raw_resident)
         and (backend != "scaled_mm" or m % 16 == 0 or not raw_resident)
         and (
             (w_fp8 is not None and w_fp8.data_nt is not None)
@@ -719,7 +719,7 @@ def frozen_fp8_mm_nn(
         and dy.is_cuda
         and dy.dtype == torch.bfloat16
         and dy.stride(1) == 1
-        and m >= min_m_eff
+        and (m >= min_m_eff or not raw_resident)
         and (backend != "scaled_mm" or m % 16 == 0 or not raw_resident)
         and (
             (w_fp8 is not None and w_fp8.data_nn is not None)
