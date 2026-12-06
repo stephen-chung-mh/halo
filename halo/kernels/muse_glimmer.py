@@ -495,6 +495,7 @@ def _post_norm_res_pre_norm_fwd_tiled_fp8_1x128(
     stride_q,
     sf_stride_m,
     sf_stride_g,
+    sf_stride_t,
     eps_post,
     eps_pre,
     base_row,
@@ -508,6 +509,7 @@ def _post_norm_res_pre_norm_fwd_tiled_fp8_1x128(
     HIDDEN: tl.constexpr,
     FLOOR: tl.constexpr,
     FMAX: tl.constexpr,
+    SF_TILE_ROWS: tl.constexpr = 0,
 ):
     """Sub-frame 512-wide (4x128 = 1 int32 UE8M0 word/tile) Blackwell NormFwd -> 1x128 FP8 + Drop (66 regs, 0 spills)."""
     row = tl.program_id(0).to(tl.int64)
@@ -541,7 +543,10 @@ def _post_norm_res_pre_norm_fwd_tiled_fp8_1x128(
     h_off = row * stride_h_next
     hd_off = row * stride_h_next_drop
     q_off = row * stride_q
-    sf_row_off = row * sf_stride_m
+    if SF_TILE_ROWS > 0:
+        sf_row_off = (row // SF_TILE_ROWS) * sf_stride_t + (row % SF_TILE_ROWS) * sf_stride_m
+    else:
+        sf_row_off = row * sf_stride_m
     for g in tl.static_range(0, HIDDEN // 512):
         c0 = g * 512
         cols = c0 + tl.arange(0, 512)
@@ -586,6 +591,7 @@ def _post_norm_res_pre_norm_fwd_1pass_fp8_1x128(
     stride_q,
     sf_stride_m,
     sf_stride_g,
+    sf_stride_t,
     eps_post,
     eps_pre,
     base_row,
@@ -601,6 +607,7 @@ def _post_norm_res_pre_norm_fwd_1pass_fp8_1x128(
     BLOCK: tl.constexpr,
     FLOOR: tl.constexpr,
     FMAX: tl.constexpr,
+    SF_TILE_ROWS: tl.constexpr = 0,
 ):
     """Single-pass Blackwell NormFwd -> 1x128 UE8M0 FP8 + Drop for small-M (<=2048) or non-512-multiple widths."""
     row = tl.program_id(0).to(tl.int64)
@@ -640,7 +647,11 @@ def _post_norm_res_pre_norm_fwd_1pass_fp8_1x128(
     packed = tl.sum(exp_u32 << shifts, axis=1).to(tl.int32)
     g_offs = tl.arange(0, BLOCK // 512)
     ng = (HIDDEN // 128 + 3) // 4
-    tl.store(sf_ptr + row * sf_stride_m + g_offs.to(tl.int64) * sf_stride_g, packed, mask=g_offs < ng)
+    if SF_TILE_ROWS > 0:
+        sf_row_off = (row // SF_TILE_ROWS) * sf_stride_t + (row % SF_TILE_ROWS) * sf_stride_m
+    else:
+        sf_row_off = row * sf_stride_m
+    tl.store(sf_ptr + sf_row_off + g_offs.to(tl.int64) * sf_stride_g, packed, mask=g_offs < ng)
     if WRITE_H_NEXT_DROP:
         seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
         keep = fmix32_pair_keep_row(base_row + row, 0, HIDDEN, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH)
@@ -1035,10 +1046,11 @@ def fused_post_norm_res_pre_norm_fwd(
     base_row: int = 0,
     row_fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
     fp8_1x128_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    fp8_1x128_tile_rows: int = 0,
 ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(x_mid_or_None, h_next, rstd_post, rstd_pre)`` in one fused pass, optionally filling
     ``h_next_drop_out = stateless_dropout(h_next, drop_p, drop_seed)``, Hopper rowwise FP8 ``row_fp8_out``,
-    or Blackwell 1x128 packed UE8M0 FP8 ``fp8_1x128_out``."""
+    or Blackwell 1x128 packed UE8M0 FP8 ``fp8_1x128_out`` (supporting per-tile 3D ``sf`` when ``fp8_1x128_tile_rows > 0``)."""
     rows, hidden = y.shape
     write_drop = h_next_drop_out is not None and drop_p > 0.0
     emit_row_fp8 = row_fp8_out is not None
@@ -1066,6 +1078,18 @@ def fused_post_norm_res_pre_norm_fwd(
             if hidden % 128 != 0:
                 raise ValueError(f"fp8_1x128_out requires hidden % 128 == 0, got {hidden}")
             q_fp8_arg, sf_fp8_arg = fp8_1x128_out
+            if fp8_1x128_tile_rows > 0:
+                if sf_fp8_arg.ndim != 3:
+                    raise ValueError(
+                        f"fp8_1x128_tile_rows={fp8_1x128_tile_rows} requires 3D sf tensor, got {tuple(sf_fp8_arg.shape)}"
+                    )
+                sf_stride_t, sf_stride_g, sf_stride_m = (
+                    sf_fp8_arg.stride(0),
+                    sf_fp8_arg.stride(1),
+                    sf_fp8_arg.stride(2),
+                )
+            else:
+                sf_stride_t, sf_stride_m, sf_stride_g = 0, sf_fp8_arg.stride(0), sf_fp8_arg.stride(1)
             write_h_bf16 = not write_drop
             if rows >= 4096 and hidden > 4096 and hidden % 512 == 0 and write_x_mid:
                 _post_norm_res_pre_norm_fwd_tiled_fp8_1x128[(rows,)](
@@ -1085,8 +1109,9 @@ def fused_post_norm_res_pre_norm_fwd(
                     h_next.stride(0),
                     h_drop.stride(0),
                     q_fp8_arg.stride(0),
-                    sf_fp8_arg.stride(0),
-                    sf_fp8_arg.stride(1),
+                    sf_stride_m,
+                    sf_stride_g,
+                    sf_stride_t,
                     eps_post,
                     eps_pre,
                     int(base_row),
@@ -1100,6 +1125,7 @@ def fused_post_norm_res_pre_norm_fwd(
                     HIDDEN=hidden,
                     FLOOR=1e-4,
                     FMAX=E4M3_MAX,
+                    SF_TILE_ROWS=fp8_1x128_tile_rows,
                     num_warps=2,
                 )
             else:
@@ -1120,8 +1146,9 @@ def fused_post_norm_res_pre_norm_fwd(
                     h_next.stride(0),
                     h_drop.stride(0),
                     q_fp8_arg.stride(0),
-                    sf_fp8_arg.stride(0),
-                    sf_fp8_arg.stride(1),
+                    sf_stride_m,
+                    sf_stride_g,
+                    sf_stride_t,
                     eps_post,
                     eps_pre,
                     int(base_row),
@@ -1137,6 +1164,7 @@ def fused_post_norm_res_pre_norm_fwd(
                     BLOCK=max(512, _single_pass_block(hidden)),
                     FLOOR=1e-4,
                     FMAX=E4M3_MAX,
+                    SF_TILE_ROWS=fp8_1x128_tile_rows,
                     num_warps=4,
                 )
             return (x_mid if write_x_mid else None), h_next, rstd_post, rstd_pre
@@ -2996,20 +3024,26 @@ def warm_muse_glimmer_kernels(
                     )
             if q_cols % 128 == 0:
                 qo16 = torch.empty((16, q_cols), device=device, dtype=torch.float8_e4m3fn)
-                ao16 = torch.zeros((lora_rank, q_cols), device=device, dtype=dtype)
+                ao16 = (
+                    torch.zeros((lora_rank, q_cols), device=device, dtype=dtype)
+                    if 1 <= lora_rank <= 128
+                    else None
+                )
                 for save_g in (True, False):
                     for sd in (1, seed_dev):
                         fused_attn_sigmoid_gate_fp8_fwd(
                             attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], save_gate=save_g,
                             q_out=qo16, drop_out=o_drop_16, drop_p=0.05, drop_seed=sd, backend="mxfp8",
                         )
-                        fused_attn_sigmoid_gate_fp8_ho_fwd(
-                            attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], ao16, save_gate=save_g,
-                            q_out=qo16, drop_p=0.05, drop_seed=sd, backend="mxfp8",
-                        )
+                        if ao16 is not None:
+                            fused_attn_sigmoid_gate_fp8_ho_fwd(
+                                attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], ao16, save_gate=save_g,
+                                q_out=qo16, drop_p=0.05, drop_seed=sd, backend="mxfp8",
+                            )
         else:
             ng = (hidden_size // 128 + 3) // 4
             sf16 = torch.zeros((ng, 16), device=device, dtype=torch.int32).t()[:16, :]
+            sf16_tiled = torch.zeros((1, ng, 16), device=device, dtype=torch.int32)
             for sd in (1, seed_dev):
                 fused_post_norm_res_pre_norm_fwd(
                     x, y, w, 1e-6, w, 1e-6, write_x_mid=True, h_next_drop_out=x_drop16, drop_p=0.05, drop_seed=sd
@@ -3040,12 +3074,22 @@ def warm_muse_glimmer_kernels(
                     for w_drop in (False, True):
                         _post_norm_res_pre_norm_fwd_tiled_fp8_1x128[(16,)](
                             x, y, w, w, x, x, x, q16, sf16, rstd_tmp, rstd_tmp, seed_ptr,
-                            x.stride(0), x.stride(0), x.stride(0), q16.stride(0), sf16.stride(0), sf16.stride(1),
+                            x.stride(0), x.stride(0), x.stride(0), q16.stride(0), sf16.stride(0), sf16.stride(1), 0,
                             1e-6, 1e-6, 0, drop_threshold_u16(0.05) if w_drop else 0,
                             float(1.0 / 0.95) if w_drop else 1.0, seed_i,
                             HAS_SEED_PTR=has_seed_ptr, WRITE_H_NEXT_BF16=not w_drop, WRITE_H_NEXT_DROP=w_drop,
-                            EVEN_WIDTH=True, HIDDEN=hidden_size, FLOOR=1e-4, FMAX=E4M3_MAX, num_warps=2,
+                            EVEN_WIDTH=True, HIDDEN=hidden_size, FLOOR=1e-4, FMAX=E4M3_MAX, SF_TILE_ROWS=0, num_warps=2,
                         )
+                        if not has_seed_ptr and not w_drop:
+                            _post_norm_res_pre_norm_fwd_tiled_fp8_1x128[(16,)](
+                                x, y, w, w, x, x, x, q16, sf16_tiled, rstd_tmp, rstd_tmp, seed_ptr,
+                                x.stride(0), x.stride(0), x.stride(0), q16.stride(0),
+                                sf16_tiled.stride(2), sf16_tiled.stride(1), sf16_tiled.stride(0),
+                                1e-6, 1e-6, 0, 0, 1.0, seed_i,
+                                HAS_SEED_PTR=False, WRITE_H_NEXT_BF16=True, WRITE_H_NEXT_DROP=False,
+                                EVEN_WIDTH=True, HIDDEN=hidden_size, FLOOR=1e-4, FMAX=E4M3_MAX,
+                                SF_TILE_ROWS=8192, num_warps=2,
+                            )
     elif fp8_be == "scaled_mm":
         seed_dev = torch.ones((), device=device, dtype=torch.int32)
         qh16 = torch.empty((16, hidden_size), device=device, dtype=torch.float8_e4m3fn)

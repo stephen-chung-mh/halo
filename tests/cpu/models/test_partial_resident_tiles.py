@@ -240,30 +240,43 @@ def test_b128_int8_swiglu_codec_exact_forward_and_tight_backward():
     gu[0].zero_()
     dsw = torch.randn(rows, inter, dtype=torch.bfloat16)
 
-    sw_q, packed = fused_glu_fwd_and_quant_b128(gu)
+    sw_amax = torch.full((rows,), -1, dtype=torch.int32)
+    sw_q, packed = fused_glu_fwd_and_quant_b128(gu, row_amax_out=sw_amax)
     sw_ref = (gu[:, :inter].float() * torch.sigmoid(gu[:, :inter].float()) * gu[:, inter:].float()).to(torch.bfloat16)
     assert packed.dtype == torch.uint8
     assert packed.numel() == b128_int8_packed_tile_bytes(rows, inter)
     torch.testing.assert_close(sw_q, sw_ref, atol=0.0, rtol=0.0)
+    assert torch.equal(sw_amax, sw_q.abs().amax(dim=-1).float().view(torch.int32))
+    assert int(sw_amax[0].item()) == 0
 
     packed_before = packed.clone()
     dsw_q = dsw.clone()
     dsw_ref = dsw.clone()
-    dgu_q = fused_b128_swiglu_packed_bwd_with_out(packed, dsw_q, drop_p=0.1, drop_seed=41, base_row=16)
+    dgu_amax = torch.full((rows,), -1, dtype=torch.int32)
+    dgu_q = fused_b128_swiglu_packed_bwd_with_out(
+        packed, dsw_q, drop_p=0.1, drop_seed=41, base_row=16, row_amax_out=dgu_amax
+    )
     dgu_ref = fused_swiglu_packed_bwd_with_out(gu, dsw_ref, drop_p=0.1, drop_seed=41, base_row=16)
 
     assert torch.equal(packed, packed_before)
     assert torch.isfinite(dgu_q).all() and torch.isfinite(dsw_q).all()
     assert torch.equal(dgu_q[0], torch.zeros_like(dgu_q[0]))
+    assert torch.equal(dgu_amax, dgu_q.abs().amax(dim=-1).float().view(torch.int32))
+    assert int(dgu_amax[0].item()) == 0
     dgu_rel = float((dgu_q.float() - dgu_ref.float()).norm() / dgu_ref.float().norm())
     sw_rel = float((dsw_q.float() - dsw_ref.float()).norm() / dsw_ref.float().norm())
     assert dgu_rel < 0.015
     assert sw_rel < 0.015
 
     # Rule 3(b) R14: empty-row inputs must fast-return without launching zero-grid kernels.
-    empty_sw, empty_packed = fused_glu_fwd_and_quant_b128(torch.empty((0, 2 * inter), dtype=torch.bfloat16))
+    empty_amax = torch.empty((0,), dtype=torch.int32)
+    empty_sw, empty_packed = fused_glu_fwd_and_quant_b128(
+        torch.empty((0, 2 * inter), dtype=torch.bfloat16), row_amax_out=empty_amax
+    )
     assert empty_sw.shape == (0, inter) and empty_packed.shape == (0, b128_int8_packed_tile_bytes(1, inter))
-    empty_dgu = fused_b128_swiglu_packed_bwd_with_out(empty_packed, torch.empty((0, inter), dtype=torch.bfloat16))
+    empty_dgu = fused_b128_swiglu_packed_bwd_with_out(
+        empty_packed, torch.empty((0, inter), dtype=torch.bfloat16), row_amax_out=empty_amax
+    )
     assert empty_dgu.shape == (0, 2 * inter)
 
 

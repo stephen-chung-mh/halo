@@ -1163,6 +1163,17 @@ def test_forward_transient_arena_interval_disjointness_across_geometries():
             if arena.o_drop_disjoint_from_qkvg:
                 assert _disjoint(arena.o_drop_buf, arena.h1)
                 assert _disjoint(arena.o_drop_buf, arena.qkvg)
+            if arena.o_drop_disjoint_from_gate:
+                gate_view = arena.qkvg[:, qkvg_cols - q_cols :]
+                for r in range(tokens):
+                    assert _disjoint(arena.o_drop_buf[r], gate_view[r])
+                if o_aug == 0:
+                    q_alias = muse_glimmer._alloc_fp8_q_buf(
+                        tokens, q_cols, torch.device("cpu"), alias_buf=arena.gated_attn, forbidden=(gate_view, arena.o_drop_buf)
+                    )
+                    assert q_alias.data_ptr() == arena.gated_attn.data_ptr()
+        if tokens == 512 and sw_rows == 128 and gu_aug == 0 and o_aug == 0:
+            assert arena.o_drop_disjoint_from_gate and not arena.o_drop_disjoint_from_qkvg
         # MLP phase: x_mid, h2_aug, sw_buf are pairwise disjoint.
         assert _disjoint(arena.x_mid, arena.h2_aug)
         assert _disjoint(arena.x_mid, arena.sw_buf)
