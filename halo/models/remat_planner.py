@@ -66,7 +66,13 @@ class _ForwardTransientArena:
             else None
         )
         self.prefetched_h1: (
-            tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor | None, torch.Tensor] | None
+            tuple[
+                torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+                torch.Tensor | None,
+                torch.Tensor,
+                tuple[torch.Tensor, torch.Tensor] | None,
+            ]
+            | None
         ) = None
         self.h1_drop_disjoint_from_ydown = self.h1_drop is not None and qkvg_cols >= hidden
         self.o_aug_cols = o_aug_cols
@@ -313,6 +319,72 @@ def resolve_partial_resident_tiles(
                 next_round.append((li, tiles))
         uncovered = next_round
     return [tuple(sorted(ts)) for ts in assigned]
+
+
+def resolve_mixed_int8_tier0_cap(
+    tiers: list[int],
+    layer_types: tuple[str, ...] | list[str],
+    *,
+    tokens: int,
+    tile_rows: int,
+    hidden_size: int,
+    q_dim: int,
+    kv_dim: int,
+    inter_dim: int,
+    n_q_heads: int,
+    element_size: int,
+    available_bytes: int,
+    raw_tile_bytes: int,
+    int8_tile_bytes: int,
+    stage_deduct_bytes: int = 0,
+    lora_rank: int = 64,
+    invertible_post_mlp: frozenset[int] = frozenset(),
+    save_tier1_lora_h: bool = True,
+) -> tuple[int | None, int | None]:
+    """Solve the HBM-first mixed-precision ``(tier0_cap, max_offload_layers)`` allocation on BF16 Tier-0 overflow.
+
+    When all layers fit Tier 1 without SWA replay but overflow uncompressed BF16 Tier 0 (e.g. ``16384`` tokens on
+    141 GiB Hopper or ``20480``/``24576`` on 180 GiB Blackwell), keeping as many layers as possible resident in HBM
+    via Block-128 INT8 tiles eliminates PCIe offload first, then upgrades remaining headroom to exact BF16 Tier 0.
+    Returns ``(None, None)`` when greedy BF16 Tier 0 already fits or cannot be strictly improved.
+    """
+    n_layers = len(tiers)
+    if (
+        n_layers <= 0
+        or tokens <= tile_rows
+        or all(t == TIER_FULL_SAVE for t in tiers)
+        or any(t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers)
+    ):
+        return None, None
+    n_tiles = math.ceil(tokens / tile_rows)
+    layer_bf16_bytes = tokens * 2 * inter_dim * element_size
+    layer_int8_bytes = n_tiles * int8_tile_bytes
+    if layer_int8_bytes <= 0 or layer_int8_bytes >= layer_bf16_bytes:
+        return None, None
+    used_t1_all = used_tier_bytes(
+        [TIER_ATTN_KEPT_DOWN_EXEMPT] * n_layers,
+        layer_types,
+        tokens=tokens,
+        hidden_size=hidden_size,
+        q_dim=q_dim,
+        kv_dim=kv_dim,
+        inter_dim=inter_dim,
+        n_q_heads=n_q_heads,
+        element_size=element_size,
+        lora_rank=lora_rank,
+        invertible_post_mlp=invertible_post_mlp,
+        swa_fa_recompute=False,
+        save_tier1_lora_h=save_tier1_lora_h,
+    )
+    spare_from_t1 = available_bytes - used_t1_all - raw_tile_bytes
+    if spare_from_t1 >= n_layers * layer_int8_bytes:
+        k_bf16 = min(n_layers, (spare_from_t1 - n_layers * layer_int8_bytes) // (layer_bf16_bytes - layer_int8_bytes))
+        return k_bf16, 0
+    n_t0_bf16 = sum(1 for t in tiers if t == TIER_FULL_SAVE)
+    n_hbm_int8 = max(0, (spare_from_t1 - max(0, stage_deduct_bytes)) // layer_int8_bytes)
+    if n_hbm_int8 > n_t0_bf16:
+        return 0, n_layers - n_hbm_int8
+    return None, None
 
 
 def resolve_swa_fa_recompute_flags(

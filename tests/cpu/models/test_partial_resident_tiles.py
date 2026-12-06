@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from halo.kernels.lora_epilogues import (
+    b128_int8_packed_row_bytes,
     b128_int8_packed_tile_bytes,
     fused_b128_swiglu_packed_bwd_with_out,
     fused_glu_fwd_and_quant_b128,
@@ -21,6 +22,7 @@ from halo.models.remat_planner import (
     TIER_ATTN_KEPT_DOWN_EXEMPT,
     TIER_FULL_SAVE,
     resolve_layer_tiers,
+    resolve_mixed_int8_tier0_cap,
     resolve_partial_resident_tiles,
     resolve_swa_fa_recompute_flags,
     used_tier_bytes,
@@ -258,6 +260,12 @@ def test_b128_int8_swiglu_codec_exact_forward_and_tight_backward():
     assert dgu_rel < 0.015
     assert sw_rel < 0.015
 
+    # Rule 3(b) R14: empty-row inputs must fast-return without launching zero-grid kernels.
+    empty_sw, empty_packed = fused_glu_fwd_and_quant_b128(torch.empty((0, 2 * inter), dtype=torch.bfloat16))
+    assert empty_sw.shape == (0, inter) and empty_packed.shape == (0, b128_int8_packed_tile_bytes(1, inter))
+    empty_dgu = fused_b128_swiglu_packed_bwd_with_out(empty_packed, torch.empty((0, inter), dtype=torch.bfloat16))
+    assert empty_dgu.shape == (0, 2 * inter)
+
 
 def test_b128_int8_planner_eliminates_32k_replays_and_restores_swa_outputs():
     layer_types = ["full_attention" if i % 4 == 3 else "sliding_attention" for i in range(52)]
@@ -374,6 +382,319 @@ def test_int8_partial_resident_layer_forward_exact_and_retain_graph_safe():
     g_q1_ref = torch.autograd.grad(out_fresh, (x_fresh, *params), cotangents[1], retain_graph=False)
     for a, b in zip(g_q1, g_q1_ref, strict=True):
         torch.testing.assert_close(a, b, atol=0.0, rtol=0.0)
+
+
+def test_b128_int8_packed_out_row_slicing_and_host_offload_layer():
+    rows_max, sub_rows, inter = 8, 5, 256
+    row_bytes = b128_int8_packed_row_bytes(inter)
+    assert row_bytes * rows_max == b128_int8_packed_tile_bytes(rows_max, inter)
+    torch.manual_seed(53)
+    gu = torch.randn(sub_rows, 2 * inter, dtype=torch.bfloat16)
+    dsw = torch.randn(sub_rows, inter, dtype=torch.bfloat16)
+    stage = torch.empty((rows_max, row_bytes), dtype=torch.uint8)
+    sw_direct, packed_direct = fused_glu_fwd_and_quant_b128(gu)
+    sw_staged, packed_staged = fused_glu_fwd_and_quant_b128(gu, packed_out=stage[:sub_rows])
+    assert packed_staged.data_ptr() == stage.data_ptr()
+    assert torch.equal(sw_direct, sw_staged)
+    assert torch.equal(packed_direct, packed_staged)
+    dsw_a, dsw_b = dsw.clone(), dsw.clone()
+    dgu_a = fused_b128_swiglu_packed_bwd_with_out(packed_direct, dsw_a)
+    dgu_b = fused_b128_swiglu_packed_bwd_with_out(stage[:sub_rows], dsw_b)
+    assert torch.equal(dgu_a, dgu_b) and torch.equal(dsw_a, dsw_b)
+
+    # Full layer end-to-end with 2-tile INT8 host offload + 1 resident INT8 tile + 1 replayed tile.
+    model = _build_peft_tiny_model(lora_dropout=0.05)
+    layer = model.base_model.model.model.language_model.layers[3]
+    hidden = model.config.text_config.hidden_size
+    inter_dim = model.config.text_config.intermediate_size
+    torch.manual_seed(59)
+    x = torch.randn(1, 30, hidden, requires_grad=True)
+    cotangent = torch.randn_like(x)
+    seeds = (11, 11, 11, 22, 33, 33, 44)
+    binding = _bind_layer(layer, x.dtype)
+    assert binding is not None
+    _sync_lora_caches((binding.lora_cache,))
+    params = tuple(p for p in layer.parameters() if p.requires_grad)
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    out_ref = _MuseGlimmerFusedLayerFn.apply(
+        x_ref,
+        binding.lora_q.a, binding.lora_q.b,
+        binding.lora_k.a, binding.lora_k.b,
+        binding.lora_v.a, binding.lora_v.b,
+        binding.lora_o.a, binding.lora_o.b,
+        binding.lora_g.a, binding.lora_g.b,
+        binding.lora_u.a, binding.lora_u.b,
+        binding.lora_d.a, binding.lora_d.b,
+        None, None, binding, _reference_attn_callable,
+        TIER_ATTN_KEPT_DOWN_EXEMPT, 8, seeds, None, 3, False, False, None, False, (), False,
+    )
+    g_ref = torch.autograd.grad(out_ref, (x_ref, *params), cotangent, retain_graph=False)
+
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    session = TileOffloadSession(
+        pool,
+        [3],
+        tokens=30,
+        tile_rows=8,
+        cols=b128_int8_packed_row_bytes(inter_dim),
+        dtype=torch.uint8,
+        host_first_two_tiles=True,
+        max_host_bytes=1 << 20,
+    )
+    x_off = x.detach().clone().requires_grad_(True)
+    out_off = _MuseGlimmerFusedLayerFn.apply(
+        x_off,
+        binding.lora_q.a, binding.lora_q.b,
+        binding.lora_k.a, binding.lora_k.b,
+        binding.lora_v.a, binding.lora_v.b,
+        binding.lora_o.a, binding.lora_o.b,
+        binding.lora_g.a, binding.lora_g.b,
+        binding.lora_u.a, binding.lora_u.b,
+        binding.lora_d.a, binding.lora_d.b,
+        None, None, binding, _reference_attn_callable,
+        TIER_ATTN_KEPT_DOWN_EXEMPT, 8, seeds, session, 3, False, False, None, False, (2,), True,
+    )
+    session.start_backward_prefetch()
+    g_off = torch.autograd.grad(out_off, (x_off, *params), cotangent, retain_graph=False)
+    session.release_all()
+    assert not pool._stage_in_use
+    torch.testing.assert_close(out_off, out_ref, atol=1e-5, rtol=1e-5)
+    for a, b in zip(g_off, g_ref, strict=True):
+        if b.norm().item() > 1e-6:
+            assert float((a - b).norm() / b.norm()) < 0.02
+
+
+    # Also verify full-coverage 2-host + 2-resident INT8 (triggers fused backward h2_already_dropped=True path).
+    session_all = TileOffloadSession(
+        pool,
+        [3],
+        tokens=30,
+        tile_rows=8,
+        cols=b128_int8_packed_row_bytes(inter_dim),
+        dtype=torch.uint8,
+        host_first_two_tiles=True,
+        max_host_bytes=1 << 20,
+    )
+    x_all = x.detach().clone().requires_grad_(True)
+    out_all = _MuseGlimmerFusedLayerFn.apply(
+        x_all,
+        binding.lora_q.a, binding.lora_q.b,
+        binding.lora_k.a, binding.lora_k.b,
+        binding.lora_v.a, binding.lora_v.b,
+        binding.lora_o.a, binding.lora_o.b,
+        binding.lora_g.a, binding.lora_g.b,
+        binding.lora_u.a, binding.lora_u.b,
+        binding.lora_d.a, binding.lora_d.b,
+        None, None, binding, _reference_attn_callable,
+        TIER_ATTN_KEPT_DOWN_EXEMPT, 8, seeds, session_all, 3, False, False, None, False, (2, 3), True,
+    )
+    session_all.start_backward_prefetch()
+    g_all = torch.autograd.grad(out_all, (x_all, *params), cotangent, retain_graph=False)
+    session_all.release_all()
+    assert not pool._stage_in_use
+    torch.testing.assert_close(out_all, out_ref, atol=1e-5, rtol=1e-5)
+    for a, b in zip(g_all, g_ref, strict=True):
+        if b.norm().item() > 1e-6:
+            assert float((a - b).norm() / b.norm()) < 0.02
+
+    # Exact (non-INT8) full-tile coverage proves fused h2_already_dropped=True matches exact reference gradients.
+    x_exact = x.detach().clone().requires_grad_(True)
+    out_exact = _MuseGlimmerFusedLayerFn.apply(
+        x_exact,
+        binding.lora_q.a, binding.lora_q.b,
+        binding.lora_k.a, binding.lora_k.b,
+        binding.lora_v.a, binding.lora_v.b,
+        binding.lora_o.a, binding.lora_o.b,
+        binding.lora_g.a, binding.lora_g.b,
+        binding.lora_u.a, binding.lora_u.b,
+        binding.lora_d.a, binding.lora_d.b,
+        None, None, binding, _reference_attn_callable,
+        TIER_ATTN_KEPT_DOWN_EXEMPT, 8, seeds, None, 3, False, False, None, False, (0, 1, 2, 3), False,
+    )
+    g_exact = torch.autograd.grad(out_exact, (x_exact, *params), cotangent, retain_graph=False)
+    torch.testing.assert_close(out_exact, out_ref, atol=1e-5, rtol=1e-5)
+    for a, b in zip(g_exact, g_ref, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-4, rtol=1e-4)
+
+    # Reject legacy 1D planar buffers so they cannot silently alias row-packed 2D buffers.
+    legacy_1d = torch.zeros((b128_int8_packed_tile_bytes(4, 256),), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="2D"):
+        fused_b128_swiglu_packed_bwd_with_out(legacy_1d, torch.zeros((4, 256), dtype=torch.bfloat16))
+
+
+def test_f9c2_tiled_hoisting_cpu_bf16_nonzero_lora_b():
+    """Verify F9-C2 hoisted tiled forward/backward in CPU BF16 with nonzero LoRA-B, drop_p=0/0.05, mixed tiles."""
+    for drop_p in (0.0, 0.05):
+        model = _build_peft_tiny_model(lora_dropout=drop_p).to(torch.bfloat16)
+        layer = model.base_model.model.model.language_model.layers[3]
+        torch.manual_seed(73 if drop_p > 0 else 71)
+        with torch.no_grad():
+            for n, p in layer.named_parameters():
+                if "lora_B" in n and p.requires_grad:
+                    p.normal_(0.0, 0.05)
+        hidden = model.config.text_config.hidden_size
+        x = torch.randn(1, 30, hidden, dtype=torch.bfloat16, requires_grad=True)
+        cotangent = torch.randn_like(x)
+        seeds = (11, 11, 11, 17, 23, 23, 29)
+        binding = _bind_layer(layer, x.dtype)
+        assert binding is not None
+        _sync_lora_caches((binding.lora_cache,))
+        params = tuple(p for p in layer.parameters() if p.requires_grad)
+
+        x_ref = x.detach().clone().requires_grad_(True)
+        out_ref = _MuseGlimmerFusedLayerFn.apply(
+            x_ref,
+            binding.lora_q.a, binding.lora_q.b,
+            binding.lora_k.a, binding.lora_k.b,
+            binding.lora_v.a, binding.lora_v.b,
+            binding.lora_o.a, binding.lora_o.b,
+            binding.lora_g.a, binding.lora_g.b,
+            binding.lora_u.a, binding.lora_u.b,
+            binding.lora_d.a, binding.lora_d.b,
+            None, None, binding, _reference_attn_callable,
+            TIER_FULL_SAVE, 8, seeds, None, 3, False, False, None, False, (), False,
+        )
+        g_ref = torch.autograd.grad(out_ref, (x_ref, *params), cotangent, retain_graph=False)
+
+        pool = PinnedTileOffloadPool(torch.device("cpu"))
+        session = TileOffloadSession(
+            pool,
+            [3],
+            tokens=30,
+            tile_rows=8,
+            cols=2 * binding.inter_dim,
+            dtype=torch.bfloat16,
+            host_first_two_tiles=True,
+            max_host_bytes=1 << 20,
+        )
+        x_tiled = x.detach().clone().requires_grad_(True)
+        out_tiled = _MuseGlimmerFusedLayerFn.apply(
+            x_tiled,
+            binding.lora_q.a, binding.lora_q.b,
+            binding.lora_k.a, binding.lora_k.b,
+            binding.lora_v.a, binding.lora_v.b,
+            binding.lora_o.a, binding.lora_o.b,
+            binding.lora_g.a, binding.lora_g.b,
+            binding.lora_u.a, binding.lora_u.b,
+            binding.lora_d.a, binding.lora_d.b,
+            None, None, binding, _reference_attn_callable,
+            TIER_ATTN_KEPT_DOWN_EXEMPT, 8, seeds, session, 3, False, False, None, False, (2,), False,
+        )
+        session.start_backward_prefetch()
+        g_tiled = torch.autograd.grad(out_tiled, (x_tiled, *params), cotangent, retain_graph=False)
+        session.release_all()
+        torch.testing.assert_close(out_tiled, out_ref, atol=2e-2, rtol=2e-2)
+        for a, b in zip(g_tiled, g_ref, strict=True):
+            if b.float().norm().item() > 1e-4:
+                assert float((a.float() - b.float()).norm() / b.float().norm()) < 2e-2
+
+
+def test_resolve_mixed_int8_tier0_cap_eliminates_h200_16k_and_b200_hidden_pcie():
+    layer_types = ["full_attention" if i % 4 == 3 else "sliding_attention" for i in range(52)]
+    inv = frozenset(range(51))
+    base_kw = {
+        "hidden_size": 6656,
+        "q_dim": 4096,
+        "kv_dim": 256,
+        "inter_dim": 19968,
+        "n_q_heads": 32,
+        "element_size": 2,
+        "lora_rank": 64,
+        "invertible_post_mlp": inv,
+    }
+    raw_tile = 8192 * 2 * 19968 * 2
+    int8_tile = b128_int8_packed_tile_bytes(8192, 19968)
+
+    # 1) H200 16384x1 (Hybrid ~82.7 GiB & Pure-BF16 ~76.7 GiB): 100% HBM residency, 0 PCIe layers.
+    for avail_gib, expected_min_bf16 in ((82.7, 10), (76.7, 1)):
+        avail = int(avail_gib * 1024**3)
+        tiers_greedy = resolve_layer_tiers(52, layer_types, tokens=16384, available_bytes=avail, **base_kw)
+        assert not all(t == TIER_FULL_SAVE for t in tiers_greedy)
+        cap, max_off = resolve_mixed_int8_tier0_cap(
+            tiers_greedy,
+            layer_types,
+            tokens=16384,
+            tile_rows=8192,
+            available_bytes=avail,
+            raw_tile_bytes=raw_tile,
+            int8_tile_bytes=int8_tile,
+            stage_deduct_bytes=2 * int8_tile,
+            **base_kw,
+        )
+        assert cap is not None and cap >= expected_min_bf16
+        assert max_off == 0
+        tiers_mix = resolve_layer_tiers(
+            52, layer_types, tokens=16384, available_bytes=avail, max_tier0=cap, **base_kw
+        )
+        used = used_tier_bytes(tiers_mix, layer_types, tokens=16384, **base_kw)
+        spare = avail - used - raw_tile
+        assigned = resolve_partial_resident_tiles(
+            tiers_mix, tokens=16384, tile_rows=8192, tile_bytes=int8_tile, spare_bytes=spare, offload_session=None
+        )
+        n_t1 = sum(1 for t in tiers_mix if t == TIER_ATTN_KEPT_DOWN_EXEMPT)
+        assert sum(len(ts) for ts in assigned) == n_t1 * 2
+        assert used + raw_tile + sum(len(ts) for ts in assigned) * int8_tile <= avail
+
+    # 2) Tight H200 16384x1 (70.0 GiB): Case 2 keeps deepest INT8 layers in HBM, offloads strictly fewer layers.
+    avail_tight = int(70.0 * 1024**3)
+    tiers_tight = resolve_layer_tiers(52, layer_types, tokens=16384, available_bytes=avail_tight, **base_kw)
+    n_t0_greedy = sum(1 for t in tiers_tight if t == TIER_FULL_SAVE)
+    cap_t, max_off_t = resolve_mixed_int8_tier0_cap(
+        tiers_tight,
+        layer_types,
+        tokens=16384,
+        tile_rows=8192,
+        available_bytes=avail_tight,
+        raw_tile_bytes=raw_tile,
+        int8_tile_bytes=int8_tile,
+        stage_deduct_bytes=2 * int8_tile,
+        **base_kw,
+    )
+    assert cap_t == 0 and max_off_t is not None and 0 < max_off_t < (52 - n_t0_greedy)
+
+    # 3) B200 16384x1 (121.2 GiB): BF16 Tier-0 already fits -> untouched no-op.
+    avail_b200 = int(121.2 * 1024**3)
+    tiers_b200 = resolve_layer_tiers(52, layer_types, tokens=16384, available_bytes=avail_b200, **base_kw)
+    assert all(t == TIER_FULL_SAVE for t in tiers_b200)
+    assert resolve_mixed_int8_tier0_cap(
+        tiers_b200,
+        layer_types,
+        tokens=16384,
+        tile_rows=8192,
+        available_bytes=avail_b200,
+        raw_tile_bytes=raw_tile,
+        int8_tile_bytes=int8_tile,
+        **base_kw,
+    ) == (None, None)
+
+    # 4) B200 hidden shape 24576x1 (121.0 GiB): overflows BF16 Tier-0 -> Case 1 achieves 0 PCIe layers.
+    tiers_24k = resolve_layer_tiers(52, layer_types, tokens=24576, available_bytes=avail_b200, **base_kw)
+    assert not all(t == TIER_FULL_SAVE for t in tiers_24k)
+    cap_24k, max_off_24k = resolve_mixed_int8_tier0_cap(
+        tiers_24k,
+        layer_types,
+        tokens=24576,
+        tile_rows=8192,
+        available_bytes=avail_b200,
+        raw_tile_bytes=raw_tile,
+        int8_tile_bytes=int8_tile,
+        **base_kw,
+    )
+    assert cap_24k is not None and cap_24k >= 5 and max_off_24k == 0
+
+    # 5) Trailing 1-row tile (8193): 2 full INT8 tiles exceed BF16 layer cost -> clean no-op.
+    tiers_8193 = resolve_layer_tiers(52, layer_types, tokens=8193, available_bytes=int(45.0 * 1024**3), **base_kw)
+    assert resolve_mixed_int8_tier0_cap(
+        tiers_8193,
+        layer_types,
+        tokens=8193,
+        tile_rows=8192,
+        available_bytes=int(45.0 * 1024**3),
+        raw_tile_bytes=raw_tile,
+        int8_tile_bytes=int8_tile,
+        **base_kw,
+    ) == (None, None)
 
 
 if __name__ == "__main__":

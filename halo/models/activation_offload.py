@@ -274,6 +274,7 @@ class TileOffloadSession:
         three_tile_layers: frozenset[int] = frozenset(),
         swa_host_first: bool = False,
         host_first_tile_only: bool = False,
+        host_first_two_tiles: bool = False,
     ) -> None:
         self.pool = pool
         self.device = pool.device
@@ -282,10 +283,19 @@ class TileOffloadSession:
         self.cols = cols
         self.dtype = dtype
         self.n_tiles = math.ceil(tokens / tile_rows)
-        self._host_first_tile_only = host_first_tile_only and self.n_tiles >= 2
-        self._pair_forward_tiles = (not self._host_first_tile_only) and pair_forward_tiles and self.n_tiles == 4
+        self._host_first_two_tiles = host_first_two_tiles and self.n_tiles >= 3
+        self._host_first_tile_only = (not self._host_first_two_tiles) and host_first_tile_only and self.n_tiles >= 2
+        self._pair_forward_tiles = (
+            (not self._host_first_two_tiles)
+            and (not self._host_first_tile_only)
+            and pair_forward_tiles
+            and self.n_tiles == 4
+        )
         self._swa_host_first = swa_host_first and self._pair_forward_tiles
-        if self._host_first_tile_only:
+        if self._host_first_two_tiles:
+            # Double-buffer tiles 0 and 1 on host (slots 0 and 1) so both D2H and H2D hide behind tiles 2..n-1 + attn.
+            self._host_tiles = range(0, 2)
+        elif self._host_first_tile_only:
             # Back only tile 0 on host in slot 0 while tiles 1..n-1 share slot 1, giving full-layer D2H/H2D overlap.
             self._host_tiles = range(0, 1)
         elif self._pair_forward_tiles:
@@ -318,7 +328,11 @@ class TileOffloadSession:
             self._prepare(
                 offloaded_layers,
                 max_host_bytes,
-                replay_before_streamed and self.n_tiles == 2 and not host_tail_only and not self._host_first_tile_only,
+                replay_before_streamed
+                and self.n_tiles == 2
+                and not host_tail_only
+                and not self._host_first_tile_only
+                and not self._host_first_two_tiles,
                 three_tile_layers if self._pair_forward_tiles else frozenset(),
             )
         except BaseException:

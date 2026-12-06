@@ -12,6 +12,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from halo.kernels.fused_glu import GluCombine, _glu_forward
+from halo.kernels.lowp.frozen_fp8 import rowwise_fp8_from_amax_and_drop
 from halo.kernels.masked_lora import (
     cpu_philox_mask,
     drop_threshold_u16,
@@ -73,6 +74,7 @@ def _ensure_tma_allocator() -> None:
 def _fused_lora_b_swiglu_fwd_kernel(
     gu_ptr,
     sw_ptr,
+    amax_i32_ptr,
     hg_ptr,
     bg_ptr,
     hu_ptr,
@@ -88,6 +90,7 @@ def _fused_lora_b_swiglu_fwd_kernel(
     stride_bun,
     s_g,
     s_u,
+    WRITE_ROW_AMAX: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -95,7 +98,9 @@ def _fused_lora_b_swiglu_fwd_kernel(
     """Single-pass fused ``gate_up += (s_g * h_g @ b_g.T, s_u * h_u @ b_u.T)`` + ``swiglu = silu(g) * u``.
 
     Eliminates two strided ``beta=1`` read-modify-write passes over ``[T, 2*I]`` and a separate SwiGLU read pass,
-    matching the bf16-rounded ``addmm_ -> silu(g)*u`` semantics in registers."""
+    matching the bf16-rounded ``addmm_ -> silu(g)*u`` semantics in registers. When ``WRITE_ROW_AMAX`` is true,
+    also reduces per-row ``amax`` into ``amax_i32_ptr`` via monotonic ``atomic_max`` so downstream Hopper rowwise
+    FP8 quantization + dropout completes in a single HBM pass."""
     pid_m = tl.program_id(0).to(tl.int64)
     pid_n = tl.program_id(1).to(tl.int64)
     rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -125,8 +130,12 @@ def _fused_lora_b_swiglu_fwd_kernel(
     tl.store(u_ptrs, u_bf, mask=mask_mn)
     gf = g_bf.to(tl.float32)
     uf = u_bf.to(tl.float32)
-    sw = (gf * tl.sigmoid(gf)) * uf
-    tl.store(sw_ptr + rm[:, None] * stride_swm + rn[None, :], sw.to(out_dt), mask=mask_mn)
+    sw_bf = ((gf * tl.sigmoid(gf)) * uf).to(out_dt)
+    tl.store(sw_ptr + rm[:, None] * stride_swm + rn[None, :], sw_bf, mask=mask_mn)
+    if WRITE_ROW_AMAX:
+        sw_abs = tl.where(mask_mn, tl.abs(sw_bf.to(tl.float32)), 0.0)
+        row_max_i32 = tl.max(sw_abs, axis=1).to(tl.int32, bitcast=True)
+        tl.atomic_max(amax_i32_ptr + rm, row_max_i32, mask=mask_m)
 
 
 def fused_lora_b_swiglu_fwd(
@@ -139,12 +148,17 @@ def fused_lora_b_swiglu_fwd(
     s_u: float,
     *,
     sw_out: torch.Tensor | None = None,
+    row_amax_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Update ``gate_up [T, 2*I]`` in-place with gate/up LoRA-B projections and return ``silu(gate) * up [T, I]``."""
+    """Update ``gate_up [T, 2*I]`` in-place with gate/up LoRA-B projections and return ``silu(gate) * up [T, I]``.
+
+    When ``row_amax_out`` (an ``int32[T]`` tensor) is supplied, populates each row's bit-cast FP32 absolute
+    maximum so downstream rowwise FP8 quantization completes in a single read pass."""
     rows = gate_up.shape[0]
     inter = gate_up.shape[1] // 2
     r_g = h_g.shape[1]
     r_u = h_u.shape[1]
+    write_amax = row_amax_out is not None
     if (
         gate_up.is_cuda
         and not _is_blackwell(gate_up.device)
@@ -159,11 +173,17 @@ def fused_lora_b_swiglu_fwd(
         and rows >= 16
     ):
         dst = torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype) if sw_out is None else sw_out
+        if write_amax:
+            row_amax_out.zero_()
+            amax_arg = row_amax_out
+        else:
+            amax_arg = dst
         block_k = min(64, triton.next_power_of_2(r_g))
         grid = (triton.cdiv(rows, 64), triton.cdiv(inter, 128))
         _fused_lora_b_swiglu_fwd_kernel[grid](
             gate_up,
             dst,
+            amax_arg,
             h_g,
             b_g,
             h_u,
@@ -179,6 +199,7 @@ def fused_lora_b_swiglu_fwd(
             b_u.stride(0),
             float(s_g),
             float(s_u),
+            WRITE_ROW_AMAX=write_amax,
             BLOCK_M=64,
             BLOCK_N=128,
             BLOCK_K=block_k,
@@ -190,11 +211,14 @@ def fused_lora_b_swiglu_fwd(
     gate_up[:, :inter].addmm_(h_g, b_g.t(), alpha=s_g)
     gate_up[:, inter:].addmm_(h_u, b_u.t(), alpha=s_u)
     if gate_up.is_cuda:
-        return _glu_forward(gate_up[:, :inter], gate_up[:, inter:], GluCombine.silu(), out=sw_out)
-    res = GluCombine.silu()._eager(gate_up[:, :inter], gate_up[:, inter:])
-    if sw_out is not None:
-        sw_out.copy_(res)
-        return sw_out
+        res = _glu_forward(gate_up[:, :inter], gate_up[:, inter:], GluCombine.silu(), out=sw_out)
+    else:
+        res = GluCombine.silu()._eager(gate_up[:, :inter], gate_up[:, inter:])
+        if sw_out is not None:
+            sw_out.copy_(res)
+            res = sw_out
+    if write_amax:
+        row_amax_out.copy_(res.abs().amax(dim=-1).float().view(torch.int32))
     return res
 
 
@@ -1223,12 +1247,17 @@ def fused_add_dropout_mm_(
 
 
 
-def b128_int8_packed_tile_bytes(rows: int, inter: int) -> int:
-    """Exact byte length of a flat ``uint8`` Block-128 symmetric INT8 packed ``[gate | up]`` tile (33/64 of BF16)."""
+def b128_int8_packed_row_bytes(inter: int) -> int:
+    """Exact byte width of one row in a Block-128 symmetric INT8 packed ``[gate | up]`` tile."""
     if inter <= 0 or inter % _B128_GROUP != 0:
         raise ValueError(f"inter ({inter}) must be a positive multiple of {_B128_GROUP}")
     n_groups = inter // _B128_GROUP
-    return rows * (2 * inter + 2 * n_groups * 4)
+    return 2 * inter + 2 * n_groups * 4
+
+
+def b128_int8_packed_tile_bytes(rows: int, inter: int) -> int:
+    """Exact byte length of a ``uint8`` Block-128 symmetric INT8 packed ``[gate | up]`` tile (33/64 of BF16)."""
+    return rows * b128_int8_packed_row_bytes(inter)
 
 
 @triton.jit
@@ -1324,23 +1353,47 @@ def _b128_swiglu_bwd_with_out_kernel(
         tl.store(dy_ptr + row * stride_dy + cols, sw, mask=mask)
 
 
+def _b128_row_views(
+    packed: torch.Tensor, rows: int, inter: int, *, device: torch.device | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(q_int8 [rows, 2*inter], s_f32 [rows, 2*n_groups])`` views into a 2D row-packed ``uint8`` tile."""
+    row_bytes = b128_int8_packed_row_bytes(inter)
+    if packed.dtype != torch.uint8:
+        raise ValueError(f"Expected uint8 packed tile, got dtype={packed.dtype}")
+    if device is not None and (
+        packed.device.type != device.type or (device.index is not None and packed.device.index != device.index)
+    ):
+        raise ValueError(f"Expected packed tile on {device}, got {packed.device}")
+    if packed.ndim != 2 or packed.shape != (rows, row_bytes) or not packed.is_contiguous():
+        raise ValueError(
+            f"Expected contiguous 2D uint8 row-packed tile of shape ({rows}, {row_bytes}), got {tuple(packed.shape)}"
+        )
+    q_cols = 2 * inter
+    q_view = packed.view(torch.int8)[:, :q_cols]
+    s_view = packed.view(torch.float32)[:, q_cols // 4 :]
+    return q_view, s_view
+
+
 def fused_glu_fwd_and_quant_b128(
     gate_up: torch.Tensor,
     *,
     sw_out: torch.Tensor | None = None,
+    packed_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute exact SwiGLU forward ``[T, I]`` and Block-128 symmetric INT8 packed ``uint8`` tile in one HBM pass."""
+    """Compute exact SwiGLU forward ``[T, I]`` and row-packed Block-128 symmetric INT8 ``uint8`` tile in one pass."""
     rows, two_i = gate_up.shape
     inter = two_i // 2
-    if inter <= 0 or inter % _B128_GROUP != 0:
-        raise ValueError(f"inter ({inter}) must be a positive multiple of {_B128_GROUP}")
+    row_bytes = b128_int8_packed_row_bytes(inter)
     n_groups = inter // _B128_GROUP
-    q_bytes = rows * (2 * inter)
-    s_bytes = rows * (2 * n_groups) * 4
     sw = torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype) if sw_out is None else sw_out
-    packed = torch.empty((q_bytes + s_bytes,), device=gate_up.device, dtype=torch.uint8)
-    q_view = packed[:q_bytes].view(torch.int8).view(rows, 2 * inter)
-    s_view = packed[q_bytes:].view(torch.float32).view(rows, 2 * n_groups)
+    packed = (
+        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8)
+        if packed_out is None
+        else packed_out
+    )
+    q_view, s_view = _b128_row_views(packed, rows, inter, device=gate_up.device)
+    if rows == 0:
+        return sw, packed
     if gate_up.is_cuda:
         grid = (rows, triton.cdiv(n_groups, _B128_GROUPS_PER_CTA))
         _glu_fwd_and_quant_b128_kernel[grid](
@@ -1392,10 +1445,10 @@ def fused_b128_swiglu_packed_bwd_with_out(
             f"Expected uint8 packed tile of {expected} bytes, got {packed.dtype} with {packed.numel()} bytes"
         )
     n_groups = inter // _B128_GROUP
-    q_bytes = rows * (2 * inter)
-    q_view = packed[:q_bytes].view(torch.int8).view(rows, 2 * inter)
-    s_view = packed[q_bytes:].view(torch.float32).view(rows, 2 * n_groups)
+    q_view, s_view = _b128_row_views(packed, rows, inter, device=d_swiglu.device)
     d_gate_up = torch.empty((rows, 2 * inter), device=d_swiglu.device, dtype=d_swiglu.dtype)
+    if rows == 0:
+        return d_gate_up
     has_drop = write_swiglu_inplace and drop_p > 0.0
     if d_swiglu.is_cuda:
         grid = (rows, triton.cdiv(n_groups, _B128_GROUPS_PER_CTA))
@@ -1420,10 +1473,10 @@ def fused_b128_swiglu_packed_bwd_with_out(
             num_warps=4,
         )
         return d_gate_up
-    g = (q_view[:, :inter].view(rows, n_groups, _B128_GROUP).float() * s_view[:, :n_groups].unsqueeze(-1)).view(
+    g = (q_view[:, :inter].unflatten(1, (n_groups, _B128_GROUP)).float() * s_view[:, :n_groups].unsqueeze(-1)).view(
         rows, inter
     )
-    u = (q_view[:, inter:].view(rows, n_groups, _B128_GROUP).float() * s_view[:, n_groups:].unsqueeze(-1)).view(
+    u = (q_view[:, inter:].unflatten(1, (n_groups, _B128_GROUP)).float() * s_view[:, n_groups:].unsqueeze(-1)).view(
         rows, inter
     )
     dy = d_swiglu.float()
@@ -1466,6 +1519,14 @@ def warm_lora_epilogue_kernels(
         b_k16 = torch.zeros((k_cols, lora_rank), device=device, dtype=dtype)
         fused_qkv_lora_b_add_(qkvg_16, h_r16, b_q16, 1.0, h_r16, b_k16, 1.0, h_r16, b_k16, 1.0, q_cols, k_cols)
         if not is_blackwell:
+            amax_16 = torch.zeros((16,), device=device, dtype=torch.int32)
+            seed_dev = torch.ones((), device=device, dtype=torch.int32)
+            sw_amax = fused_lora_b_swiglu_fwd(
+                gu, h_gu[:, :lora_rank], b_gu, 1.0, h_gu[:, lora_rank:], b_gu, 1.0, row_amax_out=amax_16
+            )
+            rowwise_fp8_from_amax_and_drop(sw_amax, amax_16, drop_p=0.05, drop_seed=1)
+            rowwise_fp8_from_amax_and_drop(sw_amax, amax_16, drop_p=0.05, drop_seed=seed_dev)
+            rowwise_fp8_from_amax_and_drop(sw_amax, amax_16, drop_p=0.0, drop_seed=0)
             y_h16 = torch.zeros((16, hidden_size), device=device, dtype=dtype)
             b_h16 = torch.zeros((hidden_size, lora_rank), device=device, dtype=dtype)
             fused_lora_b_add_(y_h16, h_r16, b_h16, 1.0, _force_triton=True)

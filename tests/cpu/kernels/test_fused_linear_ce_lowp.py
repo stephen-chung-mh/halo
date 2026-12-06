@@ -190,6 +190,10 @@ def test_fused_ce_lowp_mode_parsing_and_auto_coupling(monkeypatch):
     assert lowp_ce.deepgemm_head_bucket(2560) == 2560
     assert lowp_ce.deepgemm_head_bucket(3055) == 3584
     assert lowp_ce.deepgemm_head_bucket(3600) == 3840
+    assert lowp_ce._round_up(1, 16) == 16
+    assert lowp_ce._round_up(12, 16) == 16
+    assert lowp_ce._round_up(17, 16) == 32
+    assert lowp_ce._round_up(763, 16) == 768
 
 
 def test_sandwich_bwd_recompute_x_mid_cpu_exact():
