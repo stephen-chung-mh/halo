@@ -28,26 +28,6 @@ _CLAMPED_SILU = 2  # alpha-scaled SiLU with the clamps of the GptOss/DeepSeek-V4
 # body reads only constexpr module globals.
 _GELU_SQRT_2_OVER_PI = tl.constexpr(0.7978845608028654)
 _GELU_TANH_COEFF = tl.constexpr(0.044715)
-_PDL_MAX_ROWS = 4096
-_HAS_TRITON_PDL = hasattr(getattr(getattr(tl, "extra", None), "cuda", None), "gdc_wait")
-_pdl_cap_cache: dict[int, bool] = {}
-
-
-def _pdl_launch_kw(device: torch.device, rows: int) -> dict[str, bool]:
-    """Enable SM90+ Triton hardware Programmatic Dependent Launch for short/mid shapes (``rows <= 4096``)."""
-    if (
-        not _HAS_TRITON_PDL
-        or rows > _PDL_MAX_ROWS
-        or device.type != "cuda"
-        or not env_flag("HALO_MUSE_GLIMMER_TRITON_PDL", True)
-    ):
-        return {}
-    idx = device.index or 0
-    ok = _pdl_cap_cache.get(idx)
-    if ok is None:
-        ok = torch.cuda.get_device_capability(device)[0] >= 9
-        _pdl_cap_cache[idx] = ok
-    return {"launch_pdl": True} if ok else {}
 
 # Both saturating tails, both signs, zero and near-zero; it separates every registered ``ACT2FN`` activation.
 _ACTIVATION_PROBE_INPUT = (-64.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 64.0)
@@ -267,22 +247,10 @@ def _glu_forward(
             ROWS=2,
             COL_MAJOR=True,
             num_warps=8,
-            **_pdl_launch_kw(gate.device, n_rows),
         )
         return out
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](
-        gate,
-        up,
-        out,
-        n_rows,
-        width,
-        gate.stride(0),
-        up.stride(0),
-        **_kernel_args(combine),
-        **tile,
-        **_pdl_launch_kw(gate.device, n_rows),
-    )
+    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
     return out
 
 
@@ -310,7 +278,6 @@ def _glu_backward(
         dup.stride(0),
         **_kernel_args(combine),
         **tile,
-        **_pdl_launch_kw(gate.device, n_rows),
     )
 
 
