@@ -1,0 +1,171 @@
+"""CPU unit tests for ``halo.kernels.lowp.nvfp4_adjoint`` (packing, SWIZZLE_32_4_4, cache invalidation, fallbacks)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from halo.env import env_pinned
+from halo.kernels.lowp.nvfp4_adjoint import (
+    _encode_e2m1_ties_to_even,
+    clear_nvfp4_bwd_cache,
+    estimate_nvfp4_weight_bytes,
+    get_or_pack_nvfp4_weight,
+    nvfp4_bwd_mode,
+    nvfp4_bwd_uses,
+    nvfp4_frozen_bwd_mm,
+    pack_nvfp4_weight_mse,
+    set_nvfp4_bwd_cache_limit,
+    supports_nvfp4_adjoint,
+    swizzle_nvfp4_scales,
+)
+
+_E2M1_LUT = torch.tensor(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=torch.float32,
+)
+
+
+def _unswizzle_nvfp4_scales(sf_swizzled: torch.Tensor) -> torch.Tensor:
+    r_pad, k_sf_pad = sf_swizzled.shape
+    return (
+        sf_swizzled.reshape(r_pad // 128, k_sf_pad // 4, 32, 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .reshape(r_pad, k_sf_pad)
+    )
+
+
+def _dequantize_packed_nvfp4(q_u8: torch.Tensor, scales_swiz: torch.Tensor, s_glob: torch.Tensor) -> torch.Tensor:
+    n_dim, half_k = q_u8.shape
+    k_dim = half_k * 2
+    low = (q_u8 & 0x0F).to(torch.long)
+    high = ((q_u8 >> 4) & 0x0F).to(torch.long)
+    vals = torch.stack((_E2M1_LUT[low], _E2M1_LUT[high]), dim=-1).reshape(n_dim, k_dim // 16, 16)
+    sf_lin = _unswizzle_nvfp4_scales(scales_swiz)[:n_dim, : k_dim // 16].float()
+    return (vals * (sf_lin * s_glob.float()).unsqueeze(-1)).reshape(n_dim, k_dim)
+
+
+def test_env_mode_parsing_and_cpu_support():
+    assert not supports_nvfp4_adjoint(torch.device("cpu"))
+    with env_pinned("HALO_NVFP4_FROZEN_BWD", ""):
+        assert nvfp4_bwd_mode() == "off"
+    for raw, expected in [
+        ("off", "off"),
+        ("0", "off"),
+        ("false", "off"),
+        ("1", "all"),
+        ("on", "all"),
+        ("all", "all"),
+        ("mlp", "mlp"),
+        ("down", "down"),
+        ("mlp_dyn", "mlp_dyn"),
+        ("all_dyn", "all_dyn"),
+        ("down_dyn", "down_dyn"),
+        ("invalid_spelling", "off"),
+    ]:
+        with env_pinned("HALO_NVFP4_FROZEN_BWD", raw):
+            assert nvfp4_bwd_mode() == expected
+    with env_pinned("HALO_NVFP4_FROZEN_BWD", "all"):
+        assert not nvfp4_bwd_uses("down", torch.device("cpu"))
+
+
+def test_swizzle_matches_triton_direct_formula():
+    r_pad, k_sf_pad = 256, 12
+    sf = torch.arange(r_pad * k_sf_pad, dtype=torch.int32).reshape(r_pad, k_sf_pad)
+    swiz = swizzle_nvfp4_scales(sf).reshape(-1)
+    assert torch.equal(_unswizzle_nvfp4_scales(swiz.reshape(r_pad, k_sf_pad)), sf)
+    for pid_m in range(r_pad // 32):
+        for pid_k in range(k_sf_pad // 4):
+            tile_base = ((pid_m // 4) * (k_sf_pad // 4) + pid_k) * 512 + (pid_m % 4) * 4
+            for m_local in range(32):
+                for g_local in range(4):
+                    idx = tile_base + m_local * 16 + g_local
+                    assert int(swiz[idx]) == int(sf[pid_m * 32 + m_local, pid_k * 4 + g_local])
+
+    with pytest.raises(ValueError, match="SWIZZLE_32_4_4"):
+        swizzle_nvfp4_scales(torch.zeros((64, 4), dtype=torch.float8_e4m3fn))
+
+
+def test_e2m1_ties_to_even_and_mse_packing_beats_absmax():
+    midpoints = torch.tensor([0.25, -0.25, 0.75, -0.75, 1.25, -1.25, 1.75, -1.75, 2.5, -2.5, 3.5, -3.5, 5.0, -5.0])
+    _, vals = _encode_e2m1_ties_to_even(midpoints)
+    expected = torch.tensor([0.0, -0.0, 1.0, -1.0, 1.0, -1.0, 2.0, -2.0, 2.0, -2.0, 4.0, -4.0, 4.0, -4.0])
+    assert torch.equal(vals, expected)
+
+    torch.manual_seed(0)
+    weight_kn = torch.randn(128, 192, dtype=torch.bfloat16) * 0.05
+    q_mse, sf_mse, sg_mse = pack_nvfp4_weight_mse(weight_kn)
+    q_abs, sf_abs, sg_abs = pack_nvfp4_weight_mse(weight_kn, alphas=(1.0,))
+    assert q_mse.shape == (192, 64)
+    assert sf_mse.shape == (256, 8)
+    assert sg_mse.shape == ()
+
+    ref = weight_kn.t().float()
+    err_mse = float((_dequantize_packed_nvfp4(q_mse, sf_mse, sg_mse) - ref).norm() / ref.norm())
+    err_abs = float((_dequantize_packed_nvfp4(q_abs, sf_abs, sg_abs) - ref).norm() / ref.norm())
+    assert err_mse < err_abs
+    assert err_mse < 0.11
+
+
+def test_dual_side_version_invalidation_and_cpu_mm_fallback():
+    clear_nvfp4_bwd_cache()
+    torch.manual_seed(1)
+    base = torch.randn(128, 64, dtype=torch.bfloat16)
+    weight_kn = base.t()
+
+    e1 = get_or_pack_nvfp4_weight(weight_kn)
+    e2 = get_or_pack_nvfp4_weight(weight_kn)
+    assert e1 is e2
+
+    # Source mutation invalidates cached payload.
+    base.mul_(0.5)
+    e3 = get_or_pack_nvfp4_weight(weight_kn)
+    assert e3 is not e1
+
+    # Packed-side mutation also invalidates cached payload.
+    e3.scales.zero_()
+    e4 = get_or_pack_nvfp4_weight(weight_kn)
+    assert e4 is not e3
+
+    clear_nvfp4_bwd_cache()
+    e5 = get_or_pack_nvfp4_weight(weight_kn)
+    assert e5 is not e4
+    clear_nvfp4_bwd_cache()
+
+    grad_out = torch.randn(32, 64, dtype=torch.bfloat16)
+    expected = torch.mm(grad_out, weight_kn)
+    with env_pinned("HALO_NVFP4_FROZEN_BWD", "all"):
+        actual = nvfp4_frozen_bwd_mm(grad_out, weight_kn, role="down")
+        out_buf = torch.empty_like(expected)
+        returned = nvfp4_frozen_bwd_mm(grad_out, weight_kn, role="down", out=out_buf)
+    assert torch.equal(actual, expected)
+    assert returned is out_buf
+    assert torch.equal(out_buf, expected)
+
+
+def test_bounded_lru_evicts_payloads_while_preserving_slot_state():
+    clear_nvfp4_bwd_cache()
+    torch.manual_seed(2)
+    w1 = torch.randn(64, 128, dtype=torch.bfloat16)
+    w2 = torch.randn(64, 128, dtype=torch.bfloat16)
+    w3 = torch.randn(64, 128, dtype=torch.bfloat16)
+    assert estimate_nvfp4_weight_bytes(w1) == 128 * 32 + 128 * 4
+
+    set_nvfp4_bwd_cache_limit(2)
+    e1 = get_or_pack_nvfp4_weight(w1)
+    e2 = get_or_pack_nvfp4_weight(w2)
+    # Re-touch w1 so w2 becomes least-recently-used.
+    assert get_or_pack_nvfp4_weight(w1) is e1
+    e3 = get_or_pack_nvfp4_weight(w3)
+    assert get_or_pack_nvfp4_weight(w1) is e1
+    assert get_or_pack_nvfp4_weight(w3) is e3
+    # w2 payload was evicted and repacked, while its lightweight slot state (ring + weight global scale) survived.
+    e2_repacked = get_or_pack_nvfp4_weight(w2)
+    assert e2_repacked is not e2
+    assert e2_repacked.slot is e2.slot
+    clear_nvfp4_bwd_cache()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

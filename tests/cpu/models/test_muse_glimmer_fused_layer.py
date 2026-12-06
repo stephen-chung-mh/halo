@@ -1223,23 +1223,113 @@ def test_recompute_write_x_mid_false_and_tiled_inplace_d_h2_parity():
     assert torch.equal(x_only, x_mid_ref)
 
 
-def test_cpu_shadow_offload_is_idempotent_and_restores_on_state_dict():
-    from halo.models.families.muse_glimmer import _offload_layer_bf16_shadow  # noqa: PLC0415
+def test_cpu_shadow_offload_serves_state_dict_zero_restore_and_lifecycle():
+    layer = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
+    w_orig = layer.weight.detach().clone()
 
     class _DummyBinding:
         def __init__(self, w: torch.Tensor) -> None:
             self.w_qkvg = self.w_o = self.w_gu = self.w_down = w
 
-    layer = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
-    w_orig = layer.weight.detach().clone()
     binding = _DummyBinding(layer.weight)
-    assert _offload_layer_bf16_shadow(layer, binding) is True
+    setattr(layer, muse_glimmer._FP8_PACK_ATTR, ("dummy_key", "dummy_pack"))
+    assert muse_glimmer._offload_layer_bf16_shadow(layer, binding) is True
     assert layer.weight.untyped_storage().nbytes() == 0
     # Second call must report False so callers never trigger repeated empty_cache() flushes per step.
-    assert _offload_layer_bf16_shadow(layer, binding) is False
+    assert muse_glimmer._offload_layer_bf16_shadow(layer, binding) is False
+
+    # Ordinary state_dict() must serve exact CPU shadow views with zero storage restoration and keep cached packs hot.
     sd = layer.state_dict()
-    assert layer.weight.untyped_storage().nbytes() > 0
+    assert layer.weight.untyped_storage().nbytes() == 0
+    assert getattr(layer, muse_glimmer._FP8_PACK_ATTR, None) == ("dummy_key", "dummy_pack")
     assert torch.equal(sd["weight"], w_orig)
+
+    # state_dict(keep_vars=True) must release cached lowp packs before regrowing BF16 storage.
+    sd_kv = layer.state_dict(keep_vars=True)
+    assert layer.weight.untyped_storage().nbytes() > 0
+    assert getattr(layer, muse_glimmer._FP8_PACK_ATTR, None) is None
+    assert isinstance(sd_kv["weight"], torch.nn.Parameter)
+    assert torch.equal(sd_kv["weight"].detach(), w_orig)
+
+    # Re-offload and verify load_state_dict() restores storage before copying.
+    assert muse_glimmer._offload_layer_bf16_shadow(layer, binding) is True
+    assert layer.weight.untyped_storage().nbytes() == 0
+    w_new = w_orig + 1.0
+    layer.load_state_dict({"weight": w_new})
+    assert layer.weight.untyped_storage().nbytes() > 0
+    assert torch.equal(layer.weight.detach(), w_new)
+
+
+def test_bf16_shadow_peft_save_zero_restore_and_direct_merge(tmp_path):
+    from peft.utils import get_peft_model_state_dict  # noqa: PLC0415
+    from safetensors.torch import load_file  # noqa: PLC0415
+
+    model = _build_peft_tiny_model().to(torch.bfloat16)
+    ref_dir = tmp_path / "ref_adapter"
+    model.save_pretrained(ref_dir)
+    ref_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    ref_adapter = load_file(str(ref_dir / "adapter_model.safetensors"))
+
+    lm = model.base_model.model.model.language_model
+    offloaded_layers = []
+    for layer in lm.layers:
+        binding = muse_glimmer._bind_layer(layer, torch.bfloat16)
+        assert binding is not None
+        setattr(layer, muse_glimmer._FP8_PACK_ATTR, ("dummy_key", "dummy_pack"))
+        assert muse_glimmer._offload_layer_bf16_shadow(layer, binding) is True
+        offloaded_layers.append((layer, binding))
+
+    def _frozen_bytes() -> int:
+        total = 0
+        seen: set[int] = set()
+        for _, b in offloaded_layers:
+            for w in (b.w_qkvg, b.w_o, b.w_gu, b.w_down):
+                st = w.untyped_storage()
+                if st._cdata not in seen:
+                    seen.add(st._cdata)
+                    total += st.nbytes()
+        return total
+
+    assert _frozen_bytes() == 0
+
+    # Ordinary PEFT adapter selection and safetensors export must restore 0 frozen bytes and match bit-for-bit.
+    peft_sd = get_peft_model_state_dict(model)
+    assert _frozen_bytes() == 0
+    cand_dir = tmp_path / "cand_adapter"
+    model.save_pretrained(cand_dir)
+    assert _frozen_bytes() == 0
+    assert all(
+        getattr(layer, muse_glimmer._FP8_PACK_ATTR, None) == ("dummy_key", "dummy_pack")
+        for layer, _ in offloaded_layers
+    )
+    cand_adapter = load_file(str(cand_dir / "adapter_model.safetensors"))
+    assert set(cand_adapter) == set(ref_adapter) == set(peft_sd)
+    for k in ref_adapter:
+        assert torch.equal(cand_adapter[k], ref_adapter[k])
+
+    # Adapter-only load_state_dict(strict=False) must also restore 0 frozen bytes and keep packs hot.
+    model.load_state_dict(peft_sd, strict=False)
+    assert _frozen_bytes() == 0
+    assert all(
+        getattr(layer, muse_glimmer._FP8_PACK_ATTR, None) == ("dummy_key", "dummy_pack")
+        for layer, _ in offloaded_layers
+    )
+
+    # Full model.state_dict() must also restore 0 bytes while matching every base and adapter tensor bit-for-bit.
+    full_sd = model.state_dict()
+    assert _frozen_bytes() == 0
+    assert set(full_sd) == set(ref_sd)
+    for k in ref_sd:
+        assert torch.equal(full_sd[k], ref_sd[k])
+
+    # Direct merge_adapter() without prior restore must restore peak-safely (clearing FP8 pack first) and match ref.
+    model.merge_adapter()
+    assert _frozen_bytes() > 0
+    assert all(getattr(layer, muse_glimmer._FP8_PACK_ATTR, None) is None for layer, _ in offloaded_layers)
+    model.unmerge_adapter()
+    post_sd = model.state_dict()
+    for k in ref_sd:
+        assert torch.allclose(post_sd[k].float(), ref_sd[k].float(), atol=5e-2, rtol=5e-2)
 
 
 if __name__ == "__main__":

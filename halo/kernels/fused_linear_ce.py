@@ -13,6 +13,14 @@ from triton.language.extra import libdevice
 
 from halo.env import env_flag, env_str
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.lowp.fused_linear_ce_lowp import (
+    lowp_head_ce_and_bwd_chunk,
+    lowp_head_forward_chunk,
+    resolve_lowp_head_plan,
+)
+from halo.kernels.lowp.fused_linear_ce_lowp import (
+    warm_lowp_head_weights as warm_lowp_head_weights,
+)
 
 # Regime-adaptive wave-aligned chunk logit budgets at V=202k:
 # - Capacity regime (T > 16k on <150 GiB, or T > 8k on <150 GiB): 1152 rows (~444 MiB).
@@ -372,10 +380,23 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
 
         use_fast_ptx = _supports_fast_ptx(device)
         inv_denom_arg = inv_denom if has_inv_denom_ptr else w_eff
+        lowp_plan = (
+            resolve_lowp_head_plan(
+                hidden_states,
+                w_eff,
+                need_x_grad=need_x_grad,
+                need_w_grad=need_w_grad,
+                need_b_grad=need_b_grad,
+                n_active=n_active,
+            )
+            if use_triton
+            else None
+        )
+        logits_width = lowp_plan.logits_width if lowp_plan is not None else vocab_size
         use_logits_buf = use_triton and (
             not torch.is_autocast_enabled(device.type) or torch.get_autocast_dtype(device.type) == w_eff.dtype
         )
-        logits_buf = w_eff.new_empty((min(n_active, chunk), vocab_size)) if use_logits_buf else None
+        logits_buf = w_eff.new_empty((min(n_active, chunk), logits_width)) if use_logits_buf else None
         for start in range(0, n_active, chunk):
             end = min(start + chunk, n_active)
             positions = full_idx[start:end]
@@ -391,7 +412,54 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
             if x_c.dtype != w_eff.dtype:
                 x_c = x_c.to(w_eff.dtype)
             y_c = shift_labels.index_select(0, active_idx[start:end])
-            if logits_buf is not None:
+            use_lowp_chunk = lowp_plan is not None and m >= 128
+            if use_lowp_chunk:
+                assert lowp_plan is not None
+                logits_c = lowp_head_forward_chunk(x_c, w_eff, lowp_plan, logits_buf)
+                del x_c
+                losses_c, correct_c, dx_c = lowp_head_ce_and_bwd_chunk(
+                    logits_c,
+                    w_eff,
+                    bias_arg,
+                    y_c,
+                    plan=lowp_plan,
+                    inv_denom_arg=inv_denom_arg,
+                    inv_denom_scalar=inv_denom_scalar,
+                    has_inv_denom_ptr=has_inv_denom_ptr,
+                    has_bias=has_bias,
+                    has_scale=has_scale,
+                    has_cap=has_cap,
+                    l_scale=l_scale,
+                    s_cap=s_cap,
+                    inv_cap=inv_cap,
+                    use_fast_ptx=use_fast_ptx,
+                    return_acc=return_acc,
+                    block_v=_BLOCK_V,
+                    dx_out=(chunk_grad if flat_grad_workspace is not None else None),
+                )
+                loss_sum += losses_c.sum()
+                if return_acc:
+                    correct_sum += correct_c.sum()
+                if flat_grad_workspace is not None:
+                    if compact_rows:
+                        del logits_c, dx_c, chunk_grad
+                        continue
+                    dirty_rows = max(m, dirty_rows)
+                    if n_active - end < dirty_rows - 1:
+                        dx_c = logits_c.view(-1)[: dx_c.numel()].view_as(dx_c).copy_(dx_c)
+                        flat_grad_workspace[-dirty_rows:].zero_()
+                        dirty_rows = 0
+                    del logits_c
+                    dest = flat_grad_workspace[:-dirty_rows] if dirty_rows else flat_grad_workspace
+                    dest.index_copy_(0, positions, dx_c)
+                    del dx_c
+                    continue
+                if hidden_scale is not None:
+                    dx_c = dx_c * hidden_scale
+                grad_hidden.view(-1, hidden_dim).index_copy_(0, positions, dx_c.to(hidden_states.dtype))
+                del logits_c, dx_c
+                continue
+            if logits_buf is not None and logits_buf.shape[1] == vocab_size:
                 logits_c = torch.matmul(x_c, w_eff.t(), out=logits_buf[:m])
             else:
                 logits_c = torch.matmul(x_c, w_eff.t())

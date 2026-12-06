@@ -41,7 +41,10 @@ def _clone_shared_packed_state_dict(_module: nn.Module, destination: dict, prefi
     for key, val in list(destination.items()):
         if not key.startswith(prefix) or not torch.is_tensor(val) or type(val.data) is not torch.Tensor:
             continue
-        ptr = val.untyped_storage().data_ptr()
+        st = val.untyped_storage()
+        ptr = st.data_ptr()
+        if ptr == 0 or st.nbytes() == 0:
+            continue
         if ptr in seen or not val.is_contiguous():
             destination[key] = val.contiguous().clone()
         else:

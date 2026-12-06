@@ -10,6 +10,7 @@ from torch import nn
 from halo.kernels.lowp.frozen_fp8 import (
     apply_frozen_fp8_to_peft_model,
     frozen_fp8_backend,
+    frozen_fp8_min_m,
     frozen_fp8_mm_nn,
     frozen_fp8_mm_nt,
     frozen_fp8_mode,
@@ -39,6 +40,19 @@ def test_frozen_fp8_mode_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "invalid_mode")
     with pytest.raises(ValueError, match="HALO_MUSE_GLIMMER_FROZEN_FP8"):
         frozen_fp8_mode()
+
+
+def test_frozen_fp8_min_m_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M", raising=False)
+    assert frozen_fp8_min_m() == 2048
+    assert frozen_fp8_min_m(default=1024) == 1024
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M", "0")
+    assert frozen_fp8_min_m(default=1024) == 1024
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M", "512")
+    assert frozen_fp8_min_m(default=1024) == 512
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M", "64")
+    with pytest.raises(ValueError, match="HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M"):
+        frozen_fp8_min_m()
 
 
 def test_cpu_fallback_and_dual_side_version_key() -> None:
@@ -108,19 +122,6 @@ def test_apply_frozen_fp8_to_non_muse_peft_model_parity_and_merge() -> None:
         y_merged = cand_model(x)
     assert torch.allclose(y_merged, y_ref.detach(), atol=1e-5, rtol=1e-5)
     cand_model.unmerge_adapter()
-
-
-def test_frozen_fp8_min_m_auto_and_override(monkeypatch):
-    from halo.kernels.lowp.frozen_fp8 import frozen_fp8_min_m  # noqa: PLC0415
-
-    monkeypatch.delenv("HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M", raising=False)
-    assert frozen_fp8_min_m(default=1024) == 1024
-    assert frozen_fp8_min_m(default=2048) == 2048
-    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M", "1536")
-    assert frozen_fp8_min_m(default=1024) == 1536
-    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M", "64")
-    with pytest.raises(ValueError, match=">= 128"):
-        frozen_fp8_min_m()
 
 
 if __name__ == "__main__":

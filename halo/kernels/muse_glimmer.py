@@ -324,19 +324,30 @@ def _sandwich_bwd_1pass(
     HAS_DROP_PRE: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    RECOMPUTE_X_MID: tl.constexpr = False,
 ):
-    """Fused backward for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` (supports inverted residual)."""
+    """Fused backward for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` (supports inverted/recomputed residual)."""
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden
     off = row * stride_row + cols
+    out_dt = dx_mid_out_ptr.dtype.element_ty
+
+    if RECOMPUTE_X_MID:
+        rstd_post = tl.load(rstd_post_ptr + row)
+        y_o = tl.load(y_o_ptr + off, mask=mask, other=0.0).to(tl.float32)
+        w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        gain_post = 1.0 + w_post
+        normed = ((y_o * rstd_post) * gain_post).to(out_dt).to(tl.float32)
+        x_in = tl.load(x_mid_ptr + off, mask=mask, other=0.0).to(tl.float32)
+        x_mid = (x_in + normed).to(out_dt).to(tl.float32)
+    else:
+        x_mid = tl.load(x_mid_ptr + off, mask=mask, other=0.0).to(tl.float32)
 
     rstd_pre = tl.load(rstd_pre_ptr + row)
     dh2 = tl.load(dh2_ptr + row * stride_dh2 + cols, mask=mask, other=0.0).to(tl.float32)
-    x_mid = tl.load(x_mid_ptr + off, mask=mask, other=0.0).to(tl.float32)
     w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     gain_pre = 1.0 + w_pre
-    out_dt = dx_mid_out_ptr.dtype.element_ty
     if WRITE_H_PRE_DROP:
         h_pre_dt = ((x_mid * rstd_pre) * gain_pre).to(h_pre_drop_ptr.dtype.element_ty)
         if HAS_DROP_PRE:
@@ -355,10 +366,11 @@ def _sandwich_bwd_1pass(
     tl.store(dx_mid_out_ptr + off, dx_mid_dt, mask=mask)
 
     dx_mid = dx_mid_dt.to(tl.float32)
-    rstd_post = tl.load(rstd_post_ptr + row)
-    y_o = tl.load(y_o_ptr + off, mask=mask, other=0.0).to(tl.float32)
-    w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    gain_post = 1.0 + w_post
+    if not RECOMPUTE_X_MID:
+        rstd_post = tl.load(rstd_post_ptr + row)
+        y_o = tl.load(y_o_ptr + off, mask=mask, other=0.0).to(tl.float32)
+        w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        gain_post = 1.0 + w_post
     dx_mid_w = dx_mid * gain_post
     if FROM_RESIDUAL:
         u = (x_mid - y_o) / gain_post
@@ -727,6 +739,7 @@ def fused_sandwich_bwd(
     rstd_post: torch.Tensor,
     *,
     from_residual: bool = False,
+    recompute_x_mid: bool = False,
     h_pre_drop_out: torch.Tensor | None = None,
     drop_p: float = 0.0,
     drop_seed: int | torch.Tensor = 0,
@@ -736,8 +749,11 @@ def fused_sandwich_bwd(
 
     When ``from_residual=True``, ``y_o`` carries the pre-addition residual ``x_in`` and the post-norm
     derivative is recovered from ``(x_mid - x_in) / (1 + w_post)`` without storing ``y_o``.
+    When ``recompute_x_mid=True``, ``x_mid`` carries ``x_in`` and ``x_mid`` is recomputed bit-identically in-register.
     When ``h_pre_drop_out`` is given (may alias ``dh2`` in place), also emits dropped ``pre_norm(x_mid)``.
     """
+    if recompute_x_mid and from_residual:
+        raise ValueError("recompute_x_mid and from_residual cannot both be True")
     rows, hidden = y_o.shape
     write_h_pre = h_pre_drop_out is not None
     has_drop_pre = write_h_pre and drop_p > 0.0
@@ -777,9 +793,14 @@ def fused_sandwich_bwd(
             HAS_DROP_PRE=has_drop_pre,
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
+            RECOMPUTE_X_MID=recompute_x_mid,
             num_warps=(16 if hidden > 4096 else 8),
         )
         return dx_mid, dy_o
+    if recompute_x_mid:
+        x_mid, _ = fused_post_norm_res_pre_norm_recompute(
+            x_mid, y_o, w_post, rstd_post, w_pre, rstd_pre, write_h_next=False
+        )
     dx_mid = centered_rmsnorm_bwd_dx(
         dh2,
         x_mid,

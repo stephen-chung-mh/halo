@@ -1,0 +1,846 @@
+"""Blackwell native 4-bit NVFP4 frozen-base backward adjoint matmuls (opt-in via ``HALO_NVFP4_FROZEN_BWD``).
+
+Keeps forward passes and all trainable adapter paths exact while packing frozen ``[K, N]`` weights into MSE-optimal
+1x16 E4M3-scaled E2M1 blocks and quantizing incoming cotangents in a single Blackwell PTX pass."""
+
+from __future__ import annotations
+
+import logging
+import weakref
+from collections import OrderedDict
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+
+from halo.env import env_str
+
+logger = logging.getLogger(__name__)
+
+_ENV_NAME = "HALO_NVFP4_FROZEN_BWD"
+_OFF_VALUES = frozenset({"", "0", "off", "false", "no"})
+_ALL_VALUES = frozenset({"1", "on", "true", "yes", "all"})
+_VALID_MODES = {
+    "down": (frozenset({"down"}), False),
+    "mlp": (frozenset({"down", "gu", "mlp"}), False),
+    "all": (frozenset({"all", "down", "gu", "mlp", "o", "qkv", "qkvg"}), False),
+    "down_dyn": (frozenset({"down"}), True),
+    "mlp_dyn": (frozenset({"down", "gu", "mlp"}), True),
+    "all_dyn": (frozenset({"all", "down", "gu", "mlp", "o", "qkv", "qkvg"}), True),
+}
+
+_MSE_ALPHAS = (0.72, 0.80, 0.88, 0.94, 1.00)
+# Real 60-step 30B cotangent telemetry showed up to ~19-32x consecutive-step amax jumps; 16x covers >99.5% of jumps
+# with zero saturation while preserving >1,790x normal (14,300x subnormal) downward E4M3 dynamic range.
+_DELAYED_HEADROOM = 16.0
+_PACK_CHUNK_ROWS = 2048
+
+_CacheKey = tuple[int, int, tuple[int, int], tuple[int, int], torch.dtype, torch.device]
+
+# Lowercase mutable module caches (Halo convention: UPPER_SNAKE is immutable only).
+_device_support_cache: dict[int, bool] = {}
+_packed_weight_cache: OrderedDict[_CacheKey, PackedNvfp4Weight] = OrderedDict()
+_slot_state_cache: dict[_CacheKey, _WeightSlotState] = {}
+_const_ring_steps: dict[int, torch.Tensor] = {}
+_graph_ring_step: dict[int, torch.Tensor] = {}
+_cache_max_entries: list[int | None] = [None]
+_warned_modes: set[str] = set()
+
+
+def _round_up(value: int, multiple: int) -> int:
+    return ((value + multiple - 1) // multiple) * multiple
+
+
+def nvfp4_bwd_mode() -> str:
+    """Normalized ``HALO_NVFP4_FROZEN_BWD`` setting: ``off``, ``down``, ``mlp``, ``all``, or ``*_dyn``."""
+    raw = (env_str(_ENV_NAME, "off") or "off").strip().lower()
+    if raw in _OFF_VALUES:
+        return "off"
+    if raw in _ALL_VALUES:
+        return "all"
+    if raw in _VALID_MODES:
+        return raw
+    if raw not in _warned_modes:
+        _warned_modes.add(raw)
+        logger.warning(
+            f"Ignoring invalid {_ENV_NAME}={raw!r} "
+            "(expected off/down/mlp/all/down_dyn/mlp_dyn/all_dyn); using 'off'."
+        )
+    return "off"
+
+
+def supports_nvfp4_adjoint(device: torch.device) -> bool:
+    """Whether ``device`` supports native Blackwell (SM100+) two-level ``F.scaled_mm`` NVFP4 matmuls."""
+    if device.type != "cuda":
+        return False
+    idx = 0 if device.index is None else int(device.index)
+    cached = _device_support_cache.get(idx)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        cap = torch.cuda.get_device_capability(device)
+        ok = (
+            cap[0] >= 10
+            and hasattr(torch, "float4_e2m1fn_x2")
+            and hasattr(F, "scaled_mm")
+            and hasattr(F, "ScalingType")
+            and hasattr(F, "SwizzleType")
+            and hasattr(F.ScalingType, "BlockWise1x16")
+            and hasattr(F.ScalingType, "TensorWise")
+            and hasattr(F.SwizzleType, "SWIZZLE_32_4_4")
+            and hasattr(F.SwizzleType, "NO_SWIZZLE")
+        )
+    except (AttributeError, RuntimeError):
+        ok = False
+    _device_support_cache[idx] = ok
+    return ok
+
+
+def nvfp4_bwd_enabled(device: torch.device) -> bool:
+    """True when ``HALO_NVFP4_FROZEN_BWD`` is active and ``device`` supports native NVFP4 execution."""
+    return nvfp4_bwd_mode() != "off" and supports_nvfp4_adjoint(device)
+
+
+def nvfp4_bwd_uses(role: str, device: torch.device) -> bool:
+    """Whether frozen backward adjoint matmuls for ``role`` (e.g. ``down``, ``gu``, ``o``, ``qkv``) use NVFP4."""
+    mode = nvfp4_bwd_mode()
+    if mode == "off" or not supports_nvfp4_adjoint(device):
+        return False
+    roles, _ = _VALID_MODES[mode]
+    return role in roles
+
+
+def estimate_nvfp4_weight_bytes(weight_kn: torch.Tensor) -> int:
+    """Exact packed NVFP4 + swizzled E4M3 scale byte footprint for a frozen ``[K, N]`` weight."""
+    k_dim, n_dim = int(weight_kn.shape[0]), int(weight_kn.shape[1])
+    q_bytes = n_dim * (k_dim // 2)
+    sf_bytes = _round_up(n_dim, 128) * _round_up(k_dim // 16, 4)
+    return q_bytes + sf_bytes
+
+
+def set_nvfp4_bwd_cache_limit(max_entries: int | None) -> None:
+    """Bound packed weight cache entries (``None`` = persistent, ``2`` = bounded per-layer LRU for tight VRAM)."""
+    if max_entries is not None and max_entries < 0:
+        raise ValueError(f"max_entries must be None or >= 0, got {max_entries}")
+    _cache_max_entries[0] = max_entries
+    if max_entries is not None:
+        while len(_packed_weight_cache) > max_entries:
+            _packed_weight_cache.popitem(last=False)
+
+
+def swizzle_nvfp4_scales(sf_linear: torch.Tensor) -> torch.Tensor:
+    """Pack ``[R_pad, K_sf_pad]`` block scales into Blackwell ``SWIZZLE_32_4_4`` ``(128, 4)`` tile order."""
+    r_pad, k_sf_pad = sf_linear.shape
+    if r_pad % 128 != 0 or k_sf_pad % 4 != 0:
+        raise ValueError(f"SWIZZLE_32_4_4 requires (R % 128 == 0, K_sf % 4 == 0), got {(r_pad, k_sf_pad)}")
+    return (
+        sf_linear.reshape(r_pad // 128, 4, 32, k_sf_pad // 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .reshape(r_pad, k_sf_pad)
+    )
+
+
+def _encode_e2m1_ties_to_even(scaled: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """IEEE round-to-nearest-even FP32 -> E2M1 4-bit codes and exact FP32 dequantized values."""
+    sgn = torch.signbit(scaled).to(torch.uint8) * 8
+    a = scaled.abs()
+    code = torch.zeros_like(sgn)
+    code = torch.where(a > 0.25, 1, code)
+    code = torch.where(a >= 0.75, 2, code)
+    code = torch.where(a > 1.25, 3, code)
+    code = torch.where(a >= 1.75, 4, code)
+    code = torch.where(a > 2.50, 5, code)
+    code = torch.where(a >= 3.50, 6, code)
+    code = torch.where(a > 5.00, 7, code)
+    vals = torch.zeros_like(a)
+    vals = torch.where(code == 1, 0.5, vals)
+    vals = torch.where(code == 2, 1.0, vals)
+    vals = torch.where(code == 3, 1.5, vals)
+    vals = torch.where(code == 4, 2.0, vals)
+    vals = torch.where(code == 5, 3.0, vals)
+    vals = torch.where(code == 6, 4.0, vals)
+    vals = torch.where(code == 7, 6.0, vals)
+    signed_vals = torch.where(sgn > 0, -vals, vals)
+    return sgn | code, signed_vals
+
+
+@triton.jit
+def _decode_e2m1_nibble(nibble):
+    nib = nibble.to(tl.int32)
+    mag = nib & 7
+    exp = mag >> 1
+    mant = (mag & 1).to(tl.float32)
+    scale_e = tl.where(exp == 0, 0.5, (1 << tl.maximum(exp - 1, 0)).to(tl.float32))
+    val = tl.where(exp == 0, mant * 0.5, (1.0 + mant * 0.5) * scale_e)
+    return tl.where(nib >= 8, -val, val)
+
+
+@triton.jit
+def _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, alpha: tl.constexpr):
+    sf_c = tl.minimum((gmax * (alpha / 6.0)) * inv_s_glob, 448.0).to(tl.float8e4nv)
+    eff_s = tl.maximum(sf_c.to(tl.float32) * s_glob, 1e-12)
+    inv_eff_s = (1.0 / eff_s)[:, :, None]
+    packed_u32 = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; cvt.u32.u8 $0, tmp; }",
+        constraints="=r,f,f",
+        args=[w_e * inv_eff_s, w_o * inv_eff_s],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    deq_e = _decode_e2m1_nibble(packed_u32 & 0x0F) * eff_s[:, :, None]
+    deq_o = _decode_e2m1_nibble((packed_u32 >> 4) & 0x0F) * eff_s[:, :, None]
+    diff_e = deq_e - w_e
+    diff_o = deq_o - w_o
+    err = tl.sum(diff_e * diff_e + diff_o * diff_o, axis=2)
+    return err, sf_c, packed_u32
+
+
+@triton.jit
+def _pack_nvfp4_weight_mse_kernel(
+    w_ptr,
+    out_q_ptr,
+    out_sf_ptr,
+    s_glob_ptr,
+    K,
+    N,
+    stride_wk,
+    stride_wn,
+    K_SF_PAD: tl.constexpr,
+    TRANSPOSE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K_GRP: tl.constexpr,
+):
+    """Single-pass Blackwell PTX 5-alpha MSE weight packer writing ``[N, K/2]`` nibbles and ``SWIZZLE_32_4_4`` scales."""
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+
+    s_glob = tl.load(s_glob_ptr).to(tl.float32)
+    inv_s_glob = 1.0 / tl.maximum(s_glob, 1e-12)
+
+    n_local = tl.arange(0, BLOCK_N)
+    n_offs = pid_n * BLOCK_N + n_local
+    n_mask = n_offs < N
+    g_local = tl.arange(0, BLOCK_K_GRP)
+    g_offs = pid_k * BLOCK_K_GRP + g_local
+    g_mask = g_offs < (K // 16)
+    k_offs = pid_k * (BLOCK_K_GRP * 16) + tl.arange(0, BLOCK_K_GRP * 16)
+    k_mask = k_offs < K
+
+    if TRANSPOSE:
+        w_kn = tl.load(
+            w_ptr + k_offs[:, None] * stride_wk + n_offs[None, :] * stride_wn,
+            mask=k_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        w_2d = tl.trans(w_kn)
+    else:
+        w_2d = tl.load(
+            w_ptr + k_offs[None, :] * stride_wk + n_offs[:, None] * stride_wn,
+            mask=n_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+    w_e, w_o = tl.split(tl.reshape(w_2d, (BLOCK_N, BLOCK_K_GRP, 8, 2)))
+    gmax = tl.maximum(tl.maximum(tl.max(tl.abs(w_e), axis=2), tl.max(tl.abs(w_o), axis=2)), 1e-12)
+
+    best_err, best_sf, best_pk = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 0.72)
+
+    err1, sf1, pk1 = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 0.80)
+    b1 = err1 < best_err
+    best_err = tl.where(b1, err1, best_err)
+    best_sf = tl.where(b1, sf1, best_sf)
+    best_pk = tl.where(b1[:, :, None], pk1, best_pk)
+
+    err2, sf2, pk2 = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 0.88)
+    b2 = err2 < best_err
+    best_err = tl.where(b2, err2, best_err)
+    best_sf = tl.where(b2, sf2, best_sf)
+    best_pk = tl.where(b2[:, :, None], pk2, best_pk)
+
+    err3, sf3, pk3 = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 0.94)
+    b3 = err3 < best_err
+    best_err = tl.where(b3, err3, best_err)
+    best_sf = tl.where(b3, sf3, best_sf)
+    best_pk = tl.where(b3[:, :, None], pk3, best_pk)
+
+    err4, sf4, pk4 = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 1.00)
+    b4 = err4 < best_err
+    best_sf = tl.where(b4, sf4, best_sf)
+    best_pk = tl.where(b4[:, :, None], pk4, best_pk)
+
+    packed_2d = tl.reshape(best_pk.to(tl.uint8), (BLOCK_N, BLOCK_K_GRP * 8))
+    qk_offs = pid_k * (BLOCK_K_GRP * 8) + tl.arange(0, BLOCK_K_GRP * 8)
+    tl.store(
+        out_q_ptr + n_offs[:, None] * (K // 2) + qk_offs[None, :],
+        packed_2d,
+        mask=n_mask[:, None] & (qk_offs[None, :] < (K // 2)),
+    )
+
+    tile_base = ((pid_n // 4) * (K_SF_PAD // 4) + pid_k) * 512 + (pid_n % 4) * 4
+    sf_idx = tile_base + n_local[:, None] * 16 + g_local[None, :]
+    tl.store(out_sf_ptr + sf_idx, best_sf, mask=n_mask[:, None] & g_mask[None, :])
+
+
+@torch.no_grad()
+def pack_nvfp4_weight_mse(
+    weight_kn: torch.Tensor,
+    *,
+    alphas: tuple[float, ...] = _MSE_ALPHAS,
+    chunk_rows: int = _PACK_CHUNK_ROWS,
+    global_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack a frozen ``[K, N]`` weight into MSE-optimal NVFP4 nibbles ``[N, K/2]``, swizzled E4M3 scales, and 0D
+    FP32 global scale (blocks along reduction axis ``K``)."""
+    k_dim, n_dim = int(weight_kn.shape[0]), int(weight_kn.shape[1])
+    if k_dim % 16 != 0:
+        raise ValueError(f"NVFP4 packing requires K % 16 == 0, got K={k_dim}")
+    device = weight_kn.device
+    k_sf = k_dim // 16
+    n_pad = _round_up(n_dim, 128)
+    k_sf_pad = _round_up(k_sf, 4)
+
+    if global_scale is None:
+        w_absmax = weight_kn.abs().amax().float().clamp(min=1e-12)
+        s_glob = (w_absmax * (1.0 / (6.0 * 448.0))).reshape(())
+    else:
+        s_glob = global_scale
+
+    if alphas == _MSE_ALPHAS and supports_nvfp4_adjoint(device):
+        q_u8 = torch.empty((n_dim, k_dim // 2), dtype=torch.uint8, device=device)
+        out_sf = torch.empty((n_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=device)
+        if n_pad != n_dim or k_sf_pad != k_sf:
+            out_sf.zero_()
+        grid = (triton.cdiv(n_dim, 32), triton.cdiv(k_sf, 4))
+        transpose_load = int(weight_kn.stride(1)) == 1
+        _pack_nvfp4_weight_mse_kernel[grid](
+            weight_kn,
+            q_u8,
+            out_sf,
+            s_glob,
+            k_dim,
+            n_dim,
+            weight_kn.stride(0),
+            weight_kn.stride(1),
+            K_SF_PAD=k_sf_pad,
+            TRANSPOSE=transpose_load,
+            BLOCK_N=32,
+            BLOCK_K_GRP=4,
+            num_warps=4,
+        )
+        return q_u8, out_sf, s_glob
+
+    w_nk = weight_kn.t()
+    inv_s_glob = 1.0 / s_glob
+    q_u8 = torch.empty((n_dim, k_dim // 2), dtype=torch.uint8, device=device)
+    sf_lin = torch.zeros((n_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=device)
+
+    for r0 in range(0, n_dim, chunk_rows):
+        r1 = min(r0 + chunk_rows, n_dim)
+        rows = r1 - r0
+        wc = w_nk[r0:r1].contiguous().float().reshape(rows, k_sf, 16)
+        gmax = wc.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+        best_err: torch.Tensor | None = None
+        best_codes: torch.Tensor | None = None
+        best_sf: torch.Tensor | None = None
+        for alpha in alphas:
+            sf_cand = ((gmax * (alpha / 6.0)) * inv_s_glob).clamp(max=448.0).to(torch.float8_e4m3fn)
+            eff_s = (sf_cand.float() * s_glob).clamp(min=1e-12)
+            codes, q_vals = _encode_e2m1_ties_to_even(wc / eff_s)
+            err = (q_vals * eff_s - wc).square().sum(dim=-1)
+            if best_err is None:
+                best_err = err
+                best_codes = codes
+                best_sf = sf_cand.squeeze(-1)
+            else:
+                better = err < best_err
+                best_err = torch.where(better, err, best_err)
+                best_codes = torch.where(better.unsqueeze(-1), codes, best_codes)
+                best_sf = torch.where(better, sf_cand.squeeze(-1), best_sf)
+        assert best_codes is not None and best_sf is not None
+        pairs = best_codes.reshape(rows, k_dim // 2, 2)
+        q_u8[r0:r1] = pairs[..., 0] | (pairs[..., 1] << 4)
+        sf_lin[r0:r1, :k_sf] = best_sf
+
+    return q_u8, swizzle_nvfp4_scales(sf_lin), s_glob
+
+
+@triton.jit
+def _quant_nvfp4_ptx_dyn_kernel(
+    x_ptr,
+    out_q_ptr,
+    out_sf_ptr,
+    s_glob_ptr,
+    M,
+    K,
+    stride_xm,
+    K_SF_PAD: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K_GRP: tl.constexpr,
+):
+    """Single-pass Blackwell PTX ``cvt.rn.satfinite.e2m1x2.f32`` quantizer with direct ``SWIZZLE_32_4_4`` write."""
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+
+    s_glob = tl.load(s_glob_ptr).to(tl.float32)
+    inv_s_glob = 1.0 / tl.maximum(s_glob, 1e-12)
+
+    m_local = tl.arange(0, BLOCK_M)
+    m_offs = pid_m * BLOCK_M + m_local
+    m_mask = m_offs < M
+    g_local = tl.arange(0, BLOCK_K_GRP)
+    g_offs = pid_k * BLOCK_K_GRP + g_local
+    g_mask = g_offs < (K // 16)
+
+    k_offs = pid_k * (BLOCK_K_GRP * 16) + tl.arange(0, BLOCK_K_GRP * 16)
+    k_mask = k_offs < K
+    x_2d = tl.load(
+        x_ptr + m_offs[:, None] * stride_xm + k_offs[None, :],
+        mask=m_mask[:, None] & k_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+
+    x_e, x_o = tl.split(tl.reshape(x_2d, (BLOCK_M, BLOCK_K_GRP, 8, 2)))
+    g_max = tl.maximum(tl.max(tl.abs(x_e), axis=2), tl.max(tl.abs(x_o), axis=2))
+    g_max = tl.maximum(g_max, 1e-12)
+
+    s_f8 = tl.minimum((g_max * (1.0 / 6.0)) * inv_s_glob, 448.0).to(tl.float8e4nv)
+    inv_eff_s = (1.0 / tl.maximum(s_f8.to(tl.float32) * s_glob, 1e-12))[:, :, None]
+
+    packed_u32 = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; cvt.u32.u8 $0, tmp; }",
+        constraints="=r,f,f",
+        args=[x_e * inv_eff_s, x_o * inv_eff_s],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_M, BLOCK_K_GRP * 8))
+    qk_offs = pid_k * (BLOCK_K_GRP * 8) + tl.arange(0, BLOCK_K_GRP * 8)
+    tl.store(
+        out_q_ptr + m_offs[:, None] * (K // 2) + qk_offs[None, :],
+        packed_2d,
+        mask=m_mask[:, None] & (qk_offs[None, :] < (K // 2)),
+    )
+
+    tile_base = ((pid_m // 4) * (K_SF_PAD // 4) + pid_k) * 512 + (pid_m % 4) * 4
+    sf_idx = tile_base + m_local[:, None] * 16 + g_local[None, :]
+    tl.store(out_sf_ptr + sf_idx, s_f8, mask=m_mask[:, None] & g_mask[None, :])
+
+
+@triton.jit
+def _quant_nvfp4_ptx_delayed_kernel(
+    x_ptr,
+    out_q_ptr,
+    out_sf_ptr,
+    ring_ptr,
+    out_s_glob_ptr,
+    step_ptr,
+    M,
+    K,
+    stride_xm,
+    HEADROOM: tl.constexpr,
+    K_SF_PAD: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K_GRP: tl.constexpr,
+):
+    """Single-pass Blackwell PTX NVFP4 quantizer with a lock-free 3-slot ``atomic_max`` delayed-scale ring.
+
+    Reads an on-device step counter from ``step_ptr`` (so CUDA Graph replays advance modulo-3 slots without
+    host sync or recapturing), reads ``ring[step % 3]``, records the current call's ``amax`` into
+    ``ring[(step + 1) % 3]``, and CTA ``(0, 0)`` writes ``s_glob`` and clears ``ring[(step + 2) % 3]``."""
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+
+    step = tl.load(step_ptr) & 0x7FFFFFFF
+    read_idx = step % 3
+    write_idx = (step + 1) % 3
+    clear_idx = (step + 2) % 3
+
+    prev_amax_i32 = tl.load(ring_ptr + read_idx)
+    prev_amax = prev_amax_i32.to(tl.float32, bitcast=True)
+    safe_amax = tl.where((prev_amax > 1e-9) & (prev_amax < 1e30), prev_amax, 1.0)
+    s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
+    inv_s_glob = 1.0 / s_glob
+
+    if pid_m == 0 and pid_k == 0:
+        tl.store(out_s_glob_ptr, s_glob)
+        tl.store(ring_ptr + clear_idx, prev_amax_i32 & 0)
+
+    m_local = tl.arange(0, BLOCK_M)
+    m_offs = pid_m * BLOCK_M + m_local
+    m_mask = m_offs < M
+    g_local = tl.arange(0, BLOCK_K_GRP)
+    g_offs = pid_k * BLOCK_K_GRP + g_local
+    g_mask = g_offs < (K // 16)
+
+    k_offs = pid_k * (BLOCK_K_GRP * 16) + tl.arange(0, BLOCK_K_GRP * 16)
+    k_mask = k_offs < K
+    x_2d = tl.load(
+        x_ptr + m_offs[:, None] * stride_xm + k_offs[None, :],
+        mask=m_mask[:, None] & k_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+
+    x_e, x_o = tl.split(tl.reshape(x_2d, (BLOCK_M, BLOCK_K_GRP, 8, 2)))
+    g_max_raw = tl.maximum(tl.max(tl.abs(x_e), axis=2), tl.max(tl.abs(x_o), axis=2))
+    cta_max = tl.max(tl.reshape(g_max_raw, (BLOCK_M * BLOCK_K_GRP,)), axis=0)
+    cta_max_safe = tl.where((cta_max == cta_max) & (cta_max < 1e30), cta_max, 0.0)
+    cta_max_i32 = cta_max_safe.to(tl.int32, bitcast=True)
+    if cta_max_i32 > tl.load(ring_ptr + write_idx):
+        tl.atomic_max(ring_ptr + write_idx, cta_max_i32)
+
+    g_max = tl.maximum(g_max_raw, 1e-12)
+    s_f8 = tl.minimum((g_max * (1.0 / 6.0)) * inv_s_glob, 448.0).to(tl.float8e4nv)
+    inv_eff_s = (1.0 / tl.maximum(s_f8.to(tl.float32) * s_glob, 1e-12))[:, :, None]
+
+    packed_u32 = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; cvt.u32.u8 $0, tmp; }",
+        constraints="=r,f,f",
+        args=[x_e * inv_eff_s, x_o * inv_eff_s],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_M, BLOCK_K_GRP * 8))
+    qk_offs = pid_k * (BLOCK_K_GRP * 8) + tl.arange(0, BLOCK_K_GRP * 8)
+    tl.store(
+        out_q_ptr + m_offs[:, None] * (K // 2) + qk_offs[None, :],
+        packed_2d,
+        mask=m_mask[:, None] & (qk_offs[None, :] < (K // 2)),
+    )
+
+    tile_base = ((pid_m // 4) * (K_SF_PAD // 4) + pid_k) * 512 + (pid_m % 4) * 4
+    sf_idx = tile_base + m_local[:, None] * 16 + g_local[None, :]
+    tl.store(out_sf_ptr + sf_idx, s_f8, mask=m_mask[:, None] & g_mask[None, :])
+
+
+@dataclass
+class _WeightSlotState:
+    """Tiny (< 32 B) per-weight metadata surviving bounded-LRU payload eviction across steps."""
+
+    owner_ref: weakref.ReferenceType[torch.Tensor]
+    owner_version: int
+    src_version: int
+    weight_global_scale: torch.Tensor
+    amax_ring: torch.Tensor
+    s_glob_a_buf: torch.Tensor
+    ring_step: int = 0
+    ring_initialized: bool = False
+
+
+@dataclass
+class PackedNvfp4Weight:
+    """Self-contained MSE-packed NVFP4 backward weight payload usable even after BF16 shadow offload."""
+
+    owner_ref: weakref.ReferenceType[torch.Tensor]
+    owner_version: int
+    src_version: int
+    q_data: torch.Tensor
+    q_data_t: torch.Tensor
+    q_version: int
+    scales: torch.Tensor
+    scales_version: int
+    global_scale: torch.Tensor
+    slot: _WeightSlotState
+    k_dim: int
+    n_dim: int
+
+
+def _cache_key(weight_kn: torch.Tensor) -> _CacheKey:
+    return (
+        int(weight_kn.untyped_storage().data_ptr()),
+        int(weight_kn.storage_offset()),
+        (int(weight_kn.shape[0]), int(weight_kn.shape[1])),
+        (int(weight_kn.stride(0)), int(weight_kn.stride(1))),
+        weight_kn.dtype,
+        weight_kn.device,
+    )
+
+
+def _storage_owner(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor._base if tensor._base is not None else tensor
+
+
+def _get_or_init_slot(key: _CacheKey, weight_kn: torch.Tensor, owner: torch.Tensor) -> _WeightSlotState:
+    slot = _slot_state_cache.get(key)
+    if (
+        slot is not None
+        and slot.owner_ref() is owner
+        and slot.owner_version == owner._version
+        and slot.src_version == weight_kn._version
+    ):
+        return slot
+    w_absmax = weight_kn.abs().amax().float().clamp(min=1e-12)
+    s_glob_w = (w_absmax * (1.0 / (6.0 * 448.0))).reshape(())
+    slot = _WeightSlotState(
+        owner_ref=weakref.ref(owner),
+        owner_version=int(owner._version),
+        src_version=int(weight_kn._version),
+        weight_global_scale=s_glob_w,
+        amax_ring=torch.zeros((3,), dtype=torch.int32, device=weight_kn.device),
+        s_glob_a_buf=torch.empty((), dtype=torch.float32, device=weight_kn.device),
+    )
+    _slot_state_cache[key] = slot
+    return slot
+
+
+def _is_entry_valid(entry: PackedNvfp4Weight, weight_kn: torch.Tensor, owner: torch.Tensor) -> bool:
+    return (
+        entry.owner_ref() is owner
+        and entry.owner_version == owner._version
+        and entry.src_version == weight_kn._version
+        and entry.q_data._version == entry.q_version
+        and entry.scales._version == entry.scales_version
+    )
+
+
+def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight:
+    """Return cached MSE-optimal NVFP4 payload for frozen ``weight_kn`` (``[K, N]``) with dual-side version checks."""
+    key = _cache_key(weight_kn)
+    owner = _storage_owner(weight_kn)
+    entry = _packed_weight_cache.get(key)
+    if entry is not None and _is_entry_valid(entry, weight_kn, owner):
+        _packed_weight_cache.move_to_end(key)
+        return entry
+
+    slot = _get_or_init_slot(key, weight_kn, owner)
+    limit = _cache_max_entries[0]
+    q_u8, scales, s_glob = pack_nvfp4_weight_mse(weight_kn, global_scale=slot.weight_global_scale)
+    q_data = q_u8.view(torch.float4_e2m1fn_x2) if hasattr(torch, "float4_e2m1fn_x2") else q_u8
+    entry = PackedNvfp4Weight(
+        owner_ref=weakref.ref(owner),
+        owner_version=int(owner._version),
+        src_version=int(weight_kn._version),
+        q_data=q_data,
+        q_data_t=q_data.t(),
+        q_version=int(q_data._version),
+        scales=scales,
+        scales_version=int(scales._version),
+        global_scale=s_glob,
+        slot=slot,
+        k_dim=int(weight_kn.shape[0]),
+        n_dim=int(weight_kn.shape[1]),
+    )
+    if limit is None or limit > 0:
+        _packed_weight_cache[key] = entry
+        _packed_weight_cache.move_to_end(key)
+        if limit is not None:
+            while len(_packed_weight_cache) > limit:
+                _packed_weight_cache.popitem(last=False)
+    return entry
+
+
+def pack_nvfp4_adjoint_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight | None:
+    """Pack eligible ``[K, N]`` BF16 weight into a self-contained :class:`PackedNvfp4Weight` (or ``None`` if ineligible)."""
+    if (
+        weight_kn.dtype != torch.bfloat16
+        or weight_kn.ndim != 2
+        or weight_kn.shape[0] < 32
+        or weight_kn.shape[0] % 32 != 0
+        or weight_kn.shape[1] % 16 != 0
+        or not supports_nvfp4_adjoint(weight_kn.device)
+    ):
+        return None
+    return get_or_pack_nvfp4_weight(weight_kn)
+
+
+def warm_nvfp4_bwd_weights(role_weights: Iterable[tuple[str, torch.Tensor]]) -> int:
+    """Pre-pack active frozen backward weights before activation planning so memory planners see the exact footprint."""
+    packed = 0
+    for role, weight_kn in role_weights:
+        if (
+            weight_kn.dtype == torch.bfloat16
+            and weight_kn.ndim == 2
+            and weight_kn.shape[0] >= 32
+            and weight_kn.shape[0] % 32 == 0
+            and weight_kn.shape[1] % 16 == 0
+            and nvfp4_bwd_uses(role, weight_kn.device)
+        ):
+            get_or_pack_nvfp4_weight(weight_kn)
+            packed += 1
+    return packed
+
+
+def _const_step_ptr(device: torch.device, mod3: int) -> torch.Tensor:
+    idx = device.index or 0
+    tbl = _const_ring_steps.get(idx)
+    if tbl is None:
+        tbl = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+        _const_ring_steps[idx] = tbl
+    return tbl[mod3 : mod3 + 1]
+
+
+def _graph_step_ptr(device: torch.device) -> torch.Tensor:
+    idx = device.index or 0
+    buf = _graph_ring_step.get(idx)
+    if buf is None:
+        buf = torch.zeros((1,), dtype=torch.int32, device=device)
+        _graph_ring_step[idx] = buf
+    return buf
+
+
+def snapshot_nvfp4_rings(device: torch.device) -> tuple[torch.device, list[tuple[_WeightSlotState, torch.Tensor, int, bool]]]:
+    """Snapshot all active delayed-scale rings on ``device`` so CUDA Graph side-stream warmup leaves step state intact."""
+    entries: list[tuple[_WeightSlotState, torch.Tensor, int, bool]] = []
+    for slot in _slot_state_cache.values():
+        if slot.amax_ring.device == device and slot.ring_initialized:
+            entries.append((slot, slot.amax_ring.clone(), slot.ring_step, slot.ring_initialized))
+    return (device, entries)
+
+
+def restore_nvfp4_rings(
+    snapshot: tuple[torch.device, list[tuple[_WeightSlotState, torch.Tensor, int, bool]]],
+) -> None:
+    """Restore snapshotted delayed-scale rings and align the on-device graph step counter before capture."""
+    device, entries = snapshot
+    if not entries:
+        return
+    base_step = entries[0][2]
+    for slot, ring_copy, step_val, init_val in entries:
+        slot.amax_ring.copy_(ring_copy)
+        slot.ring_step = step_val
+        slot.ring_initialized = init_val
+    # Initialize to (base_step - 1) mod 3 so the first replay's advance_nvfp4_ring_step lands on base_step.
+    _graph_step_ptr(device).fill_((base_step - 1) % 3)
+
+
+def advance_nvfp4_ring_step(device: torch.device) -> None:
+    """Advance the on-device modulo-3 delayed-scale ring counter right before a CUDA Graph backward replay."""
+    if device.type != "cuda":
+        return
+    buf = _graph_ring_step.get(device.index or 0)
+    if buf is not None:
+        buf.add_(1)
+
+
+def clear_nvfp4_bwd_cache() -> None:
+    """Release all cached NVFP4 backward weight payloads, slot states, and reset cache bounds."""
+    _packed_weight_cache.clear()
+    _slot_state_cache.clear()
+    _const_ring_steps.clear()
+    _graph_ring_step.clear()
+    _cache_max_entries[0] = None
+
+
+def nvfp4_frozen_bwd_mm(
+    grad_out: torch.Tensor,
+    weight_kn: torch.Tensor,
+    *,
+    role: str = "all",
+    packed: PackedNvfp4Weight | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute ``grad_out @ weight_kn`` via native Blackwell NVFP4 when enabled for ``role``, else exact ``torch.mm``."""
+    mode = nvfp4_bwd_mode()
+    if mode == "off" or not supports_nvfp4_adjoint(grad_out.device):
+        return torch.mm(grad_out, weight_kn, out=out)
+    roles, force_dynamic = _VALID_MODES[mode]
+    if role not in roles:
+        return torch.mm(grad_out, weight_kn, out=out)
+
+    m_dim, k_dim = int(grad_out.shape[0]), int(grad_out.shape[1])
+    if packed is not None:
+        if (
+            grad_out.dtype != torch.bfloat16
+            or grad_out.device != packed.q_data.device
+            or m_dim < 16
+            or k_dim != packed.k_dim
+            or k_dim < 32
+            or k_dim % 32 != 0
+            or packed.n_dim % 16 != 0
+        ):
+            return torch.mm(grad_out, weight_kn, out=out)
+        entry = packed
+    else:
+        n_dim = int(weight_kn.shape[1])
+        if (
+            grad_out.dtype != torch.bfloat16
+            or weight_kn.dtype != torch.bfloat16
+            or grad_out.device != weight_kn.device
+            or m_dim < 16
+            or k_dim < 32
+            or k_dim % 32 != 0
+            or n_dim % 16 != 0
+        ):
+            return torch.mm(grad_out, weight_kn, out=out)
+        entry = get_or_pack_nvfp4_weight(weight_kn)
+
+    if grad_out.stride(1) != 1:
+        grad_out = grad_out.contiguous()
+
+    slot = entry.slot
+    m_pad = _round_up(m_dim, 128)
+    k_sf_pad = _round_up(k_dim // 16, 4)
+    out_q = torch.empty((m_dim, k_dim // 2), dtype=torch.uint8, device=grad_out.device)
+    out_sf = torch.empty((m_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=grad_out.device)
+    if m_pad != m_dim or k_sf_pad != (k_dim // 16):
+        out_sf.zero_()
+    grid = (triton.cdiv(m_dim, 32), triton.cdiv(k_dim // 16, 4))
+
+    capturing = torch.cuda.is_current_stream_capturing()
+    if force_dynamic or (capturing and not slot.ring_initialized):
+        s_glob_a = (grad_out.abs().amax().float().clamp(min=1e-12) * (1.0 / (6.0 * 448.0))).reshape(())
+        _quant_nvfp4_ptx_dyn_kernel[grid](
+            grad_out,
+            out_q,
+            out_sf,
+            s_glob_a,
+            m_dim,
+            k_dim,
+            grad_out.stride(0),
+            K_SF_PAD=k_sf_pad,
+            BLOCK_M=32,
+            BLOCK_K_GRP=4,
+            num_warps=2,
+        )
+    else:
+        if not slot.ring_initialized:
+            amax0 = grad_out.abs().amax().float().clamp(min=1e-12)
+            slot.amax_ring[0] = amax0.view(torch.int32)
+            slot.amax_ring[1] = 0
+            slot.amax_ring[2] = 0
+            slot.ring_step = 0
+            slot.ring_initialized = True
+        step = slot.ring_step
+        step_ptr = _graph_step_ptr(grad_out.device) if capturing else _const_step_ptr(grad_out.device, step % 3)
+        _quant_nvfp4_ptx_delayed_kernel[grid](
+            grad_out,
+            out_q,
+            out_sf,
+            slot.amax_ring,
+            slot.s_glob_a_buf,
+            step_ptr,
+            m_dim,
+            k_dim,
+            grad_out.stride(0),
+            HEADROOM=_DELAYED_HEADROOM,
+            K_SF_PAD=k_sf_pad,
+            BLOCK_M=32,
+            BLOCK_K_GRP=4,
+            num_warps=2,
+        )
+        if not capturing:
+            slot.ring_step = step + 1
+        s_glob_a = slot.s_glob_a_buf
+
+    res = F.scaled_mm(
+        out_q.view(torch.float4_e2m1fn_x2),
+        entry.q_data_t,
+        scale_a=[out_sf, s_glob_a],
+        scale_recipe_a=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
+        scale_b=[entry.scales, entry.global_scale],
+        scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
+        swizzle_a=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
+        swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
+        output_dtype=grad_out.dtype,
+    )
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res

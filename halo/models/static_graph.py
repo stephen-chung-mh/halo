@@ -13,6 +13,11 @@ from torch import nn
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag, env_int, env_str
+from halo.kernels.lowp.nvfp4_adjoint import (
+    advance_nvfp4_ring_step,
+    restore_nvfp4_rings,
+    snapshot_nvfp4_rings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -205,7 +210,7 @@ class StaticCompiledDecoderGraph:
         self.static_x = x_sample.detach().clone()
         self.static_cos = cos_sample.detach().clone() if cos_sample is not None else None
         self.static_sin = sin_sample.detach().clone() if sin_sample is not None else None
-        self.static_dy = torch.empty_like(self.static_x)
+        self.static_dy = torch.zeros_like(self.static_x)
         self.static_seeds_dev = torch.zeros((num_layers, seeds_per_layer), device=device, dtype=torch.int32)
         self.static_seeds_host = torch.zeros((num_layers, seeds_per_layer), device="cpu", dtype=torch.int32)
         if device.type == "cuda":
@@ -238,6 +243,7 @@ class StaticCompiledDecoderGraph:
             torch.cuda.empty_cache()
 
             # Warmup on side stream to compile HAS_SEED_PTR=True kernels and initialize allocator/cuBLASLt state.
+            nvfp4_snap = snapshot_nvfp4_rings(device)
             s_cap = torch.cuda.Stream(device=device)
             s_cap.wait_stream(torch.cuda.current_stream(device))
             with torch.cuda.stream(s_cap):
@@ -262,6 +268,7 @@ class StaticCompiledDecoderGraph:
             torch.cuda.current_stream(device).wait_stream(s_cap)
             torch.cuda.synchronize(device)
             del s_cap
+            restore_nvfp4_rings(nvfp4_snap)
             gc.collect()
             torch.cuda.empty_cache()
 
@@ -336,6 +343,7 @@ class StaticCompiledDecoderGraph:
         self.static_dy.copy_(grad_out.detach())
         self.grad_slab.prepare_for_backward()
         if self._g_bwd is not None:
+            advance_nvfp4_ring_step(self.device)
             self._g_bwd.replay()
             if return_dx_in and self.static_dx_in is not None:
                 return self.static_dx_in.clone()
