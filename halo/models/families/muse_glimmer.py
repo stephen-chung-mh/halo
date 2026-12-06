@@ -319,7 +319,7 @@ def _offload_layer_bf16_shadow(layer: nn.Module, binding: _LayerBinding) -> bool
     if getattr(layer, _FP8_SHADOW_ATTR, None) is not None:
         return True
     if not getattr(layer, _FP8_SHADOW_HOOK_ATTR, False):
-        layer._register_state_dict_pre_hook(_restore_shadow_state_dict_pre_hook)
+        layer.register_state_dict_pre_hook(_restore_shadow_state_dict_pre_hook)
         setattr(layer, _FP8_SHADOW_HOOK_ATTR, True)
     seen: set[int] = set()
     entries = []
