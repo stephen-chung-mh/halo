@@ -1332,5 +1332,68 @@ def test_bf16_shadow_peft_save_zero_restore_and_direct_merge(tmp_path):
         assert torch.allclose(post_sd[k].float(), ref_sd[k].float(), atol=5e-2, rtol=5e-2)
 
 
+def test_alloc_rowfp8_buf_zero_byte_arena_aliasing_and_overlap_guard():
+    """Verify zero-byte arena FP8 aliasing fires when disjoint and rejects overlapping slabs (e.g. h1 vs x_mid)."""
+    tokens, hidden, q_cols, qkvg_cols, inter = 64, 104, 64, 136, 312
+    arena = muse_glimmer._ForwardTransientArena(
+        tokens=tokens,
+        hidden=hidden,
+        q_cols=q_cols,
+        qkvg_cols=qkvg_cols,
+        inter=inter,
+        sw_rows=tokens,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+    )
+    # Disjoint slots alias directly into the BF16 arena storage with zero extra allocation.
+    q_o, s_o = muse_glimmer._alloc_rowfp8_buf(
+        tokens, q_cols, torch.device("cpu"), alias_buf=arena.gated_attn, forbidden=(arena.qkvg, arena.o_drop_buf)
+    )
+    assert q_o.shape == (tokens, q_cols) and q_o.dtype == torch.float8_e4m3fn and s_o.shape == (tokens, 1)
+    assert q_o.data_ptr() == arena.gated_attn.data_ptr()
+
+    q_h2, _ = muse_glimmer._alloc_rowfp8_buf(
+        tokens, hidden, torch.device("cpu"), alias_buf=arena.h2, forbidden=(arena.x_mid, arena.h2_drop_full)
+    )
+    assert q_h2.data_ptr() == arena.h2.data_ptr()
+
+    # Fresh x_mid (save_x_mid=True) allows zero-byte aliasing of h1; arena.x_mid (save_x_mid=False) MUST reject it.
+    x_mid_fresh = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+    q_h1_ok, _ = muse_glimmer._alloc_rowfp8_buf(
+        tokens,
+        hidden,
+        torch.device("cpu"),
+        alias_buf=arena.h1,
+        forbidden=(x_mid_fresh, arena.y_down, arena.h1_drop, arena.qkvg),
+    )
+    assert q_h1_ok.data_ptr() == arena.h1.data_ptr()
+
+    q_h1_safe, _ = muse_glimmer._alloc_rowfp8_buf(
+        tokens,
+        hidden,
+        torch.device("cpu"),
+        alias_buf=arena.h1,
+        forbidden=(arena.x_mid, arena.y_down, arena.h1_drop, arena.qkvg),
+    )
+    assert q_h1_safe.data_ptr() != arena.h1.data_ptr()
+    assert not muse_glimmer._tensors_overlap(q_h1_safe, arena.x_mid)
+
+
+def test_producer_fp8_fallback_rejects_cpu_unsupported():
+    """Verify CPU fallback raises ValueError instead of leaving producer row_fp8_out uninitialized."""
+    x = torch.randn(4, 32, dtype=torch.bfloat16)
+    y = torch.randn(4, 32, dtype=torch.bfloat16)
+    w = torch.randn(32, dtype=torch.bfloat16)
+    rstd = torch.ones(4, dtype=torch.float32)
+    q = torch.empty((4, 32), dtype=torch.float8_e4m3fn)
+    s = torch.empty((4, 1), dtype=torch.float32)
+    with pytest.raises(ValueError, match="row_fp8_out"):
+        muse_glimmer.centered_rmsnorm_bwd_dx(y, x, w, rstd, row_fp8_out=(q, s))
+    with pytest.raises(ValueError, match="row_fp8_out"):
+        muse_glimmer.fused_post_norm_res_pre_norm_fwd(x, y, w, 1e-6, w, 1e-6, row_fp8_out=(q, s))
+    with pytest.raises(ValueError, match="row_fp8_out"):
+        muse_glimmer.fused_attn_sigmoid_gate_fwd(x, y, row_fp8_out=(q, s))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

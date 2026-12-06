@@ -556,5 +556,43 @@ def test_frozen_weight_version_key_same_address_rebind_and_inference_mode():
     assert ki0 != ki1
 
 
+def test_static_graph_update_inputs_aba_and_mutation_safety():
+    p = nn.Parameter(torch.randn(4, 4, dtype=torch.bfloat16))
+    x0 = torch.randn(1, 4, 4, dtype=torch.bfloat16)
+    c0 = torch.ones(1, 4, 4, dtype=torch.bfloat16)
+    s0 = torch.zeros(1, 4, 4, dtype=torch.bfloat16)
+    graph = StaticCompiledDecoderGraph(
+        params=[p],
+        x_sample=x0,
+        cos_sample=c0,
+        sin_sample=s0,
+        num_layers=1,
+        seeds_per_layer=4,
+        overlap_mode="none",
+        needs_dx_in=False,
+        run_fwd_layers=lambda x, c, s, sd: (x, []),
+        run_bwd_layers=lambda dy, sv, c, s, sd, st, ov: None,
+    )
+    c1 = torch.full((1, 4, 4), 2.0, dtype=torch.bfloat16)
+    s1 = torch.full((1, 4, 4), 3.0, dtype=torch.bfloat16)
+    graph.update_inputs(c1, s1, [[1, 2, 3, 4]])
+    torch.testing.assert_close(graph.static_cos, c1)
+    torch.testing.assert_close(graph.static_sin, s1)
+    # In-place mutation bumps _version and must refresh static_cos/static_sin.
+    c1.fill_(5.0)
+    s1.fill_(6.0)
+    graph.update_inputs(c1, s1, [[1, 2, 3, 4]])
+    torch.testing.assert_close(graph.static_cos, c1)
+    torch.testing.assert_close(graph.static_sin, s1)
+    # Deleting c1/s1 and allocating fresh tensors must refresh even if allocator reuses storage addresses.
+    del c1, s1
+    c2 = torch.full((1, 4, 4), 7.0, dtype=torch.bfloat16)
+    s2 = torch.full((1, 4, 4), 8.0, dtype=torch.bfloat16)
+    graph.update_inputs(c2, s2, [[1, 2, 3, 4]])
+    torch.testing.assert_close(graph.static_cos, c2)
+    torch.testing.assert_close(graph.static_sin, s2)
+    graph.release()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

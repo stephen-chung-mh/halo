@@ -18,6 +18,13 @@ from halo.kernels.lora_epilogues import (
     stateless_dropout_add_,
     warm_lora_epilogue_kernels,
 )
+from halo.kernels.lowp.frozen_fp8 import _ue8m0_exp_and_inv, fused_attn_sigmoid_gate_fp8_fwd
+from halo.kernels.lowp.nvfp4_adjoint import (
+    Nvfp4DelayedPrequantPlan,
+    nvfp4_emit_1d_block,
+    supports_nvfp4_adjoint,
+)
+from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.masked_lora import drop_threshold_u16, fmix32_pair_keep_row, resolve_seed_u32, split_drop_seed
 
 __all__ = [
@@ -147,6 +154,11 @@ def _centered_rmsnorm_bwd_dx_1pass(
     dx_ptr,
     h_drop_ptr,
     seed_ptr,
+    out_q_ptr,
+    out_sf_ptr,
+    ring_ptr,
+    out_s_glob_ptr,
+    step_ptr,
     stride_dy,
     stride_x,
     stride_add,
@@ -167,8 +179,32 @@ def _centered_rmsnorm_bwd_dx_1pass(
     WRITE_H_DROP: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    EMIT_NVFP4: tl.constexpr = False,
+    EMIT_ROW_FP8: tl.constexpr = False,
+    HEADROOM: tl.constexpr = 16.0,
+    K_SF_PAD: tl.constexpr = 4,
+    FMAX: tl.constexpr = 448.0,
 ):
     row = tl.program_id(0).to(tl.int64)
+    if EMIT_NVFP4:
+        step = tl.load(step_ptr) & 0x7FFFFFFF
+        read_idx = step % 3
+        write_idx = (step + 1) % 3
+        clear_idx = (step + 2) % 3
+        prev_amax_i32 = tl.load(ring_ptr + read_idx)
+        prev_amax = prev_amax_i32.to(tl.float32, bitcast=True)
+        is_valid = (prev_amax > 1e-9) & (prev_amax < 1e30)
+        # Grid-uniform predicated load/store on slot 3: 0 readers when valid, 0 writers when invalid.
+        fb_i32 = tl.load(ring_ptr + 3, mask=~is_valid, other=0)
+        fb_amax = fb_i32.to(tl.float32, bitcast=True)
+        fb_valid = (fb_amax > 1e-9) & (fb_amax < 1e30)
+        safe_amax = tl.where(is_valid, prev_amax, tl.where(fb_valid, fb_amax, 1.0))
+        s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
+        inv_s_glob = 1.0 / s_glob
+        if row == 0:
+            tl.store(out_s_glob_ptr, s_glob)
+            tl.store(ring_ptr + clear_idx, prev_amax_i32 & 0)
+            tl.store(ring_ptr + 3, prev_amax_i32, mask=is_valid)
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden
     rstd = tl.load(rstd_ptr + row)
@@ -202,7 +238,24 @@ def _centered_rmsnorm_bwd_dx_1pass(
         dx = dy_w * rstd - x * coeff
     if HAS_ADD:
         dx = dx + tl.load(add_ptr + row * stride_add + cols, mask=mask, other=0.0).to(tl.float32)
-    tl.store(dx_ptr + row * stride_dx + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+    dx_dt = dx.to(dx_ptr.dtype.element_ty)
+    tl.store(dx_ptr + row * stride_dx + cols, dx_dt, mask=mask)
+    if EMIT_NVFP4:
+        dx_q_in = tl.where(mask, dx_dt.to(tl.float32), 0.0)
+        row_max = nvfp4_emit_1d_block(
+            dx_q_in, row, 0, hidden, hidden, out_q_ptr, out_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, BLOCK
+        )
+        row_max_safe = tl.where((row_max == row_max) & (row_max < 1e30), row_max, 0.0)
+        row_max_i32 = row_max_safe.to(tl.int32, bitcast=True)
+        if row_max_i32 > tl.load(ring_ptr + write_idx, cache_modifier=".cg"):
+            tl.atomic_max(ring_ptr + write_idx, row_max_i32)
+    elif EMIT_ROW_FP8:
+        dx_q_in = tl.where(mask, dx_dt.to(tl.float32), 0.0)
+        amax = tl.max(tl.abs(dx_q_in), axis=0)
+        scale = tl.where(amax > 0.0, amax / FMAX, 1.0)
+        inv = tl.where(amax > 0.0, FMAX / amax, 1.0)
+        tl.store(out_q_ptr + row * hidden + cols, (dx_q_in * inv).to(tl.float8e4nv), mask=mask)
+        tl.store(out_sf_ptr + row, scale)
 
 
 @triton.jit
@@ -233,6 +286,8 @@ def _post_norm_res_pre_norm_fwd_1pass(
     rstd_post_ptr,
     rstd_pre_ptr,
     seed_ptr,
+    q_fp8_ptr,
+    s_fp8_ptr,
     stride_row,
     stride_h_next,
     stride_h_next_drop,
@@ -251,24 +306,26 @@ def _post_norm_res_pre_norm_fwd_1pass(
     WRITE_H_NEXT_DROP: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    EMIT_ROW_FP8: tl.constexpr = False,
+    FMAX: tl.constexpr = 448.0,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden
     off = row * stride_row + cols
-    y = tl.load(y_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    y = tl.load(y_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     if USE_SAVED_RSTD:
         rstd_post = tl.load(rstd_post_ptr + row)
     else:
         rstd_post = tl.rsqrt(tl.sum(y * y, axis=0) / hidden + eps_post)
         tl.store(rstd_post_ptr + row, rstd_post)
-    w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
     out_dt = x_mid_ptr.dtype.element_ty
     normed = ((y * rstd_post) * (1.0 + w_post)).to(out_dt).to(tl.float32)
-    res = tl.load(res_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    res = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     x_mid_dt = (res + normed).to(out_dt)
     if WRITE_X_MID:
-        tl.store(x_mid_ptr + off, x_mid_dt, mask=mask)
+        tl.store(x_mid_ptr + off, x_mid_dt, mask=mask, eviction_policy="evict_first")
     if WRITE_H_NEXT:
         x_mid = x_mid_dt.to(tl.float32)
         if USE_SAVED_RSTD:
@@ -276,16 +333,24 @@ def _post_norm_res_pre_norm_fwd_1pass(
         else:
             rstd_pre = tl.rsqrt(tl.sum(x_mid * x_mid, axis=0) / hidden + eps_pre)
             tl.store(rstd_pre_ptr + row, rstd_pre)
-        w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
         h_next_dt = ((x_mid * rstd_pre) * (1.0 + w_pre)).to(h_next_ptr.dtype.element_ty)
+        if EMIT_ROW_FP8:
+            h_f32 = tl.where(mask, h_next_dt.to(tl.float32), 0.0)
+            amax = tl.max(tl.abs(h_f32), axis=0)
+            scale = tl.where(amax > 0.0, amax / FMAX, 1.0)
+            inv = tl.where(amax > 0.0, FMAX / amax, 1.0)
+            tl.store(q_fp8_ptr + row * hidden + cols, (h_f32 * inv).to(tl.float8e4nv), mask=mask, eviction_policy="evict_first")
+            tl.store(s_fp8_ptr + row, scale)
         if WRITE_H_NEXT_DROP:
-            tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask)
+            if not EMIT_ROW_FP8:
+                tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask, eviction_policy="evict_first")
             seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
             keep = fmix32_pair_keep_row(
                 base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
             )
             h_drop_dt = tl.where(keep, h_next_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_drop_ptr.dtype.element_ty)
-            tl.store(h_next_drop_ptr + row * stride_h_next_drop + cols, h_drop_dt, mask=mask)
+            tl.store(h_next_drop_ptr + row * stride_h_next_drop + cols, h_drop_dt, mask=mask, eviction_policy="evict_first")
         else:
             if HAS_DROPOUT_NEXT:
                 seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
@@ -293,7 +358,280 @@ def _post_norm_res_pre_norm_fwd_1pass(
                     base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
                 )
                 h_next_dt = tl.where(keep, h_next_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_ptr.dtype.element_ty)
-            tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask)
+            tl.store(h_next_ptr + row * stride_h_next + cols, h_next_dt, mask=mask, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _post_norm_res_pre_norm_fwd_tiled(
+    res_ptr,
+    y_ptr,
+    w_post_ptr,
+    w_pre_ptr,
+    x_mid_ptr,
+    h_next_ptr,
+    h_next_drop_ptr,
+    rstd_post_ptr,
+    rstd_pre_ptr,
+    seed_ptr,
+    stride_row,
+    stride_h_next,
+    stride_h_next_drop,
+    eps_post,
+    eps_pre,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    WRITE_H_NEXT_DROP: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    EVEN_BLOCK: tl.constexpr,
+):
+    """Sub-frame L1-tiled sandwich RMSNorm forward eliminating next_power_of_2(H) register walls."""
+    row = tl.program_id(0).to(tl.int64)
+    row_off = row * stride_row
+    out_dt = x_mid_ptr.dtype.element_ty
+
+    acc_y2 = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    for c0 in tl.static_range(0, HIDDEN, BLOCK_K):
+        cols = c0 + tl.arange(0, BLOCK_K)
+        if EVEN_BLOCK:
+            y = tl.load(y_ptr + row_off + cols, eviction_policy="evict_last").to(tl.float32)
+        else:
+            y = tl.load(y_ptr + row_off + cols, mask=cols < HIDDEN, other=0.0, eviction_policy="evict_last").to(
+                tl.float32
+            )
+        acc_y2 += y * y
+    rstd_post = tl.rsqrt(tl.sum(acc_y2, axis=0) / HIDDEN + eps_post)
+    tl.store(rstd_post_ptr + row, rstd_post)
+
+    acc_x2 = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    for c0 in tl.static_range(0, HIDDEN, BLOCK_K):
+        cols = c0 + tl.arange(0, BLOCK_K)
+        if EVEN_BLOCK:
+            y = tl.load(y_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
+            w_post = tl.load(w_post_ptr + cols, eviction_policy="evict_last").to(tl.float32)
+            res = tl.load(res_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
+            normed = ((y * rstd_post) * (1.0 + w_post)).to(out_dt).to(tl.float32)
+            x_mid_dt = (res + normed).to(out_dt)
+            tl.store(x_mid_ptr + row_off + cols, x_mid_dt, eviction_policy="evict_last")
+            xm = x_mid_dt.to(tl.float32)
+        else:
+            m = cols < HIDDEN
+            y = tl.load(y_ptr + row_off + cols, mask=m, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            w_post = tl.load(w_post_ptr + cols, mask=m, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            res = tl.load(res_ptr + row_off + cols, mask=m, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            normed = ((y * rstd_post) * (1.0 + w_post)).to(out_dt).to(tl.float32)
+            x_mid_dt = (res + normed).to(out_dt)
+            tl.store(x_mid_ptr + row_off + cols, x_mid_dt, mask=m, eviction_policy="evict_last")
+            xm = tl.where(m, x_mid_dt.to(tl.float32), 0.0)
+        acc_x2 += xm * xm
+    rstd_pre = tl.rsqrt(tl.sum(acc_x2, axis=0) / HIDDEN + eps_pre)
+    tl.store(rstd_pre_ptr + row, rstd_pre)
+
+    seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if WRITE_H_NEXT_DROP else tl.full((), 0, tl.uint32)
+    h_off = row * stride_h_next
+    hd_off = row * stride_h_next_drop
+    for c0 in tl.static_range(0, HIDDEN, BLOCK_K):
+        cols = c0 + tl.arange(0, BLOCK_K)
+        if EVEN_BLOCK:
+            xm = tl.load(x_mid_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
+            w_pre = tl.load(w_pre_ptr + cols, eviction_policy="evict_last").to(tl.float32)
+            h_dt = ((xm * rstd_pre) * (1.0 + w_pre)).to(h_next_ptr.dtype.element_ty)
+            tl.store(h_next_ptr + h_off + cols, h_dt, eviction_policy="evict_first")
+            if WRITE_H_NEXT_DROP:
+                keep = fmix32_pair_keep_row(
+                    base_row + row, c0, HIDDEN, seed_u32, thresh_u16.to(tl.uint32), BLOCK_K, EVEN_WIDTH
+                )
+                hd_dt = tl.where(keep, h_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_drop_ptr.dtype.element_ty)
+                tl.store(h_next_drop_ptr + hd_off + cols, hd_dt, eviction_policy="evict_first")
+        else:
+            m = cols < HIDDEN
+            xm = tl.load(x_mid_ptr + row_off + cols, mask=m, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            w_pre = tl.load(w_pre_ptr + cols, mask=m, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            h_dt = ((xm * rstd_pre) * (1.0 + w_pre)).to(h_next_ptr.dtype.element_ty)
+            tl.store(h_next_ptr + h_off + cols, h_dt, mask=m, eviction_policy="evict_first")
+            if WRITE_H_NEXT_DROP:
+                keep = fmix32_pair_keep_row(
+                    base_row + row, c0, HIDDEN, seed_u32, thresh_u16.to(tl.uint32), BLOCK_K, EVEN_WIDTH
+                )
+                hd_dt = tl.where(keep, h_dt.to(tl.float32) * drop_scale, 0.0).to(h_next_drop_ptr.dtype.element_ty)
+                tl.store(h_next_drop_ptr + hd_off + cols, hd_dt, mask=m, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _post_norm_res_pre_norm_fwd_tiled_fp8_1x128(
+    res_ptr,
+    y_ptr,
+    w_post_ptr,
+    w_pre_ptr,
+    x_mid_ptr,
+    h_next_ptr,
+    h_next_drop_ptr,
+    q_ptr,
+    sf_ptr,
+    rstd_post_ptr,
+    rstd_pre_ptr,
+    seed_ptr,
+    stride_row,
+    stride_h_next,
+    stride_h_next_drop,
+    stride_q,
+    sf_stride_m,
+    sf_stride_g,
+    eps_post,
+    eps_pre,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    WRITE_H_NEXT_BF16: tl.constexpr,
+    WRITE_H_NEXT_DROP: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    """Sub-frame 512-wide (4x128 = 1 int32 UE8M0 word/tile) Blackwell NormFwd -> 1x128 FP8 + Drop (66 regs, 0 spills)."""
+    row = tl.program_id(0).to(tl.int64)
+    row_off = row * stride_row
+    out_dt = x_mid_ptr.dtype.element_ty
+
+    acc_y2 = tl.zeros((512,), dtype=tl.float32)
+    for c0 in tl.static_range(0, HIDDEN, 512):
+        cols = c0 + tl.arange(0, 512)
+        y = tl.load(y_ptr + row_off + cols, eviction_policy="evict_last").to(tl.float32)
+        acc_y2 += y * y
+    rstd_post = tl.rsqrt(tl.sum(acc_y2, axis=0) / HIDDEN + eps_post)
+    tl.store(rstd_post_ptr + row, rstd_post)
+
+    acc_x2 = tl.zeros((512,), dtype=tl.float32)
+    for c0 in tl.static_range(0, HIDDEN, 512):
+        cols = c0 + tl.arange(0, 512)
+        y = tl.load(y_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
+        w_post = tl.load(w_post_ptr + cols, eviction_policy="evict_last").to(tl.float32)
+        res = tl.load(res_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
+        normed = ((y * rstd_post) * (1.0 + w_post)).to(out_dt).to(tl.float32)
+        x_mid_dt = (res + normed).to(out_dt)
+        tl.store(x_mid_ptr + row_off + cols, x_mid_dt, eviction_policy="evict_last")
+        xm = x_mid_dt.to(tl.float32)
+        acc_x2 += xm * xm
+    rstd_pre = tl.rsqrt(tl.sum(acc_x2, axis=0) / HIDDEN + eps_pre)
+    tl.store(rstd_pre_ptr + row, rstd_pre)
+
+    seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if WRITE_H_NEXT_DROP else tl.full((), 0, tl.uint32)
+    shifts = (tl.arange(0, 4) * 8).to(tl.uint32)
+    h_off = row * stride_h_next
+    hd_off = row * stride_h_next_drop
+    q_off = row * stride_q
+    sf_row_off = row * sf_stride_m
+    for g in tl.static_range(0, HIDDEN // 512):
+        c0 = g * 512
+        cols = c0 + tl.arange(0, 512)
+        xm = tl.load(x_mid_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
+        w_pre = tl.load(w_pre_ptr + cols, eviction_policy="evict_last").to(tl.float32)
+        h_dt = ((xm * rstd_pre) * (1.0 + w_pre)).to(out_dt)
+        if WRITE_H_NEXT_BF16:
+            tl.store(h_next_ptr + h_off + cols, h_dt, eviction_policy="evict_first")
+        h_f32 = h_dt.to(tl.float32)
+        val_2d = tl.reshape(h_f32, (4, 128))
+        amax = tl.max(tl.abs(val_2d), axis=1)
+        exp, inv = _ue8m0_exp_and_inv(amax, FLOOR, FMAX)
+        q_1d = tl.reshape((val_2d * inv[:, None]).to(tl.float8e4nv), (512,))
+        tl.store(q_ptr + q_off + cols, q_1d, eviction_policy="evict_first")
+        packed = tl.sum((exp.to(tl.uint32) & tl.full((), 0xFF, tl.uint32)) << shifts, axis=0).to(tl.int32)
+        tl.store(sf_ptr + sf_row_off + tl.full((), g, tl.int64) * sf_stride_g, packed)
+        if WRITE_H_NEXT_DROP:
+            keep = fmix32_pair_keep_row(
+                base_row + row, c0, HIDDEN, seed_u32, thresh_u16.to(tl.uint32), 512, EVEN_WIDTH
+            )
+            hd_dt = tl.where(keep, h_f32 * drop_scale, 0.0).to(h_next_drop_ptr.dtype.element_ty)
+            tl.store(h_next_drop_ptr + hd_off + cols, hd_dt, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _post_norm_res_pre_norm_fwd_1pass_fp8_1x128(
+    res_ptr,
+    y_ptr,
+    w_post_ptr,
+    w_pre_ptr,
+    x_mid_ptr,
+    h_next_ptr,
+    h_next_drop_ptr,
+    q_ptr,
+    sf_ptr,
+    rstd_post_ptr,
+    rstd_pre_ptr,
+    seed_ptr,
+    stride_row,
+    stride_h_next,
+    stride_h_next_drop,
+    stride_q,
+    sf_stride_m,
+    sf_stride_g,
+    eps_post,
+    eps_pre,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    WRITE_X_MID: tl.constexpr,
+    WRITE_H_NEXT_BF16: tl.constexpr,
+    WRITE_H_NEXT_DROP: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    """Single-pass Blackwell NormFwd -> 1x128 UE8M0 FP8 + Drop for small-M (<=2048) or non-512-multiple widths."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < HIDDEN
+    off = row * stride_row + cols
+    y = tl.load(y_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    rstd_post = tl.rsqrt(tl.sum(y * y, axis=0) / HIDDEN + eps_post)
+    tl.store(rstd_post_ptr + row, rstd_post)
+    w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+    out_dt = x_mid_ptr.dtype.element_ty
+    normed = ((y * rstd_post) * (1.0 + w_post)).to(out_dt).to(tl.float32)
+    res = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x_mid_dt = (res + normed).to(out_dt)
+    if WRITE_X_MID:
+        tl.store(x_mid_ptr + off, x_mid_dt, mask=mask, eviction_policy="evict_first")
+    x_mid = tl.where(mask, x_mid_dt.to(tl.float32), 0.0)
+    rstd_pre = tl.rsqrt(tl.sum(x_mid * x_mid, axis=0) / HIDDEN + eps_pre)
+    tl.store(rstd_pre_ptr + row, rstd_pre)
+    w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+    h_dt = ((x_mid * rstd_pre) * (1.0 + w_pre)).to(out_dt)
+    if WRITE_H_NEXT_BF16:
+        tl.store(h_next_ptr + row * stride_h_next + cols, h_dt, mask=mask, eviction_policy="evict_first")
+    h_f32 = tl.where(mask, h_dt.to(tl.float32), 0.0)
+    val_2d = tl.reshape(h_f32, (BLOCK // 128, 128))
+    amax = tl.max(tl.abs(val_2d), axis=1)
+    exp, inv = _ue8m0_exp_and_inv(amax, FLOOR, FMAX)
+    q_1d = tl.reshape((val_2d * inv[:, None]).to(tl.float8e4nv), (BLOCK,))
+    tl.store(q_ptr + row * stride_q + cols, q_1d, mask=mask, eviction_policy="evict_first")
+    blk_idx = tl.reshape(tl.arange(0, BLOCK // 128), (BLOCK // 512, 4))
+    exp_u32 = tl.where(
+        blk_idx < (HIDDEN // 128),
+        tl.reshape(exp.to(tl.uint32) & tl.full((), 0xFF, tl.uint32), (BLOCK // 512, 4)),
+        0,
+    )
+    shifts = (tl.arange(0, 4) * 8).to(tl.uint32)[None, :]
+    packed = tl.sum(exp_u32 << shifts, axis=1).to(tl.int32)
+    g_offs = tl.arange(0, BLOCK // 512)
+    ng = (HIDDEN // 128 + 3) // 4
+    tl.store(sf_ptr + row * sf_stride_m + g_offs.to(tl.int64) * sf_stride_g, packed, mask=g_offs < ng)
+    if WRITE_H_NEXT_DROP:
+        seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
+        keep = fmix32_pair_keep_row(base_row + row, 0, HIDDEN, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH)
+        hd_dt = tl.where(keep, h_f32 * drop_scale, 0.0).to(h_next_drop_ptr.dtype.element_ty)
+        tl.store(h_next_drop_ptr + row * stride_h_next_drop + cols, hd_dt, mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
@@ -492,12 +830,19 @@ def centered_rmsnorm_bwd_dx(
     dy_add_seed: int | torch.Tensor = 0,
     dy_add_base_row: int = 0,
     h_drop_out: torch.Tensor | None = None,
+    nvfp4_plan: Nvfp4DelayedPrequantPlan | None = None,
+    row_fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Centered RMSNorm input gradient, optionally fusing ``dy += stateless_dropout(dy_add)`` and emitting dropped ``h``."""
+    """Centered RMSNorm input gradient, optionally fusing ``dy += stateless_dropout(dy_add)``, emitting dropped ``h``,
+    or directly emitting Blackwell NVFP4 / Hopper rowwise FP8 quantizations from registers."""
+    if nvfp4_plan is not None and row_fp8_out is not None:
+        raise ValueError("nvfp4_plan and row_fp8_out cannot both be provided")
     rows, hidden = x.shape
     has_dy_add = dy_add is not None
     write_h_drop = h_drop_out is not None
     dy_add_drop = (has_dy_add or write_h_drop) and dy_add_drop_p > 0.0
+    emit_nvfp4 = nvfp4_plan is not None
+    emit_row_fp8 = row_fp8_out is not None
     if x.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
         if residual is not None:
             x, dy, residual = x.contiguous(), dy.contiguous(), residual.contiguous()
@@ -508,6 +853,24 @@ def centered_rmsnorm_bwd_dx(
         dy_add_arg = dy_add if has_dy_add else x
         h_drop_arg = h_drop_out if write_h_drop else x
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(dy_add_seed, x.device)
+        if emit_nvfp4:
+            out_q_arg = nvfp4_plan.out_q
+            out_sf_arg = nvfp4_plan.out_sf
+            ring_arg = nvfp4_plan.ring
+            s_glob_arg = nvfp4_plan.s_glob_buf
+            step_arg = nvfp4_plan.step_ptr
+            headroom_arg = nvfp4_plan.headroom
+            k_sf_pad_arg = nvfp4_plan.k_sf_pad
+        elif emit_row_fp8:
+            out_q_arg, out_sf_arg = row_fp8_out
+            ring_arg = step_arg = s_glob_arg = rstd
+            headroom_arg = 16.0
+            k_sf_pad_arg = 4
+        else:
+            out_q_arg = out_sf_arg = ring_arg = s_glob_arg = step_arg = rstd
+            headroom_arg = 16.0
+            k_sf_pad_arg = 4
+        warps = 8 if emit_nvfp4 else (16 if (hidden > 4096 and (residual is not None or has_dy_add)) else 8)
         _centered_rmsnorm_bwd_dx_1pass[(rows,)](
             dy,
             x,
@@ -519,6 +882,11 @@ def centered_rmsnorm_bwd_dx(
             dx,
             h_drop_arg,
             seed_ptr,
+            out_q_arg,
+            out_sf_arg,
+            ring_arg,
+            s_glob_arg,
+            step_arg,
             dy.stride(0),
             x.stride(0),
             add_arg.stride(0),
@@ -539,9 +907,16 @@ def centered_rmsnorm_bwd_dx(
             WRITE_H_DROP=write_h_drop,
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
-            num_warps=(16 if (hidden > 4096 and (residual is not None or has_dy_add)) else 8),
+            EMIT_NVFP4=emit_nvfp4,
+            EMIT_ROW_FP8=emit_row_fp8,
+            HEADROOM=headroom_arg,
+            K_SF_PAD=k_sf_pad_arg,
+            FMAX=E4M3_MAX,
+            num_warps=warps,
         )
         return dx
+    if emit_nvfp4 or emit_row_fp8:
+        raise ValueError("nvfp4_plan and row_fp8_out require CUDA with hidden <= 8192")
     dy_eff = dy
     if has_dy_add:
         dy_eff = dy.clone()
@@ -607,18 +982,146 @@ def fused_post_norm_res_pre_norm_fwd(
     drop_p: float = 0.0,
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
+    row_fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    fp8_1x128_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``(x_mid_or_None, h_next, rstd_post, rstd_pre)`` in one register-resident pass, optionally filling
-    ``h_next_drop_out = stateless_dropout(h_next, drop_p, drop_seed)`` with zero extra HBM read of ``h_next``."""
+    """``(x_mid_or_None, h_next, rstd_post, rstd_pre)`` in one fused pass, optionally filling
+    ``h_next_drop_out = stateless_dropout(h_next, drop_p, drop_seed)``, Hopper rowwise FP8 ``row_fp8_out``,
+    or Blackwell 1x128 packed UE8M0 FP8 ``fp8_1x128_out``."""
     rows, hidden = y.shape
     write_drop = h_next_drop_out is not None and drop_p > 0.0
+    emit_row_fp8 = row_fp8_out is not None
+    emit_fp8_1x128 = fp8_1x128_out is not None
+    if emit_row_fp8 and emit_fp8_1x128:
+        raise ValueError("row_fp8_out and fp8_1x128_out are mutually exclusive")
     if y.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
         x_mid = (torch.empty_like(y) if x_mid_out is None else x_mid_out) if write_x_mid else y
-        h_next = torch.empty_like(y) if h_next_out is None else h_next_out
+        emit_any_fp8 = emit_row_fp8 or emit_fp8_1x128
+        h_next = (
+            h_next_out
+            if h_next_out is not None
+            else (h_next_drop_out if (emit_any_fp8 and write_drop) else torch.empty_like(y))
+        )
         h_drop = h_next_drop_out if write_drop else h_next
         rstd_post = torch.empty(rows, device=y.device, dtype=torch.float32)
         rstd_pre = torch.empty(rows, device=y.device, dtype=torch.float32)
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y.device)
+        thresh_u16 = drop_threshold_u16(drop_p) if write_drop else 0
+        drop_scale = float(1.0 / (1.0 - drop_p)) if write_drop else 1.0
+        even_width = hidden % 2 == 0
+        is_sm100 = _is_blackwell(y.device)
+
+        if emit_fp8_1x128:
+            if hidden % 128 != 0:
+                raise ValueError(f"fp8_1x128_out requires hidden % 128 == 0, got {hidden}")
+            q_fp8_arg, sf_fp8_arg = fp8_1x128_out
+            write_h_bf16 = not write_drop
+            if rows >= 4096 and hidden > 4096 and hidden % 512 == 0 and write_x_mid:
+                _post_norm_res_pre_norm_fwd_tiled_fp8_1x128[(rows,)](
+                    residual,
+                    y,
+                    w_post,
+                    w_pre,
+                    x_mid,
+                    h_next,
+                    h_drop,
+                    q_fp8_arg,
+                    sf_fp8_arg,
+                    rstd_post,
+                    rstd_pre,
+                    seed_ptr,
+                    y.stride(0),
+                    h_next.stride(0),
+                    h_drop.stride(0),
+                    q_fp8_arg.stride(0),
+                    sf_fp8_arg.stride(0),
+                    sf_fp8_arg.stride(1),
+                    eps_post,
+                    eps_pre,
+                    int(base_row),
+                    thresh_u16,
+                    drop_scale,
+                    seed_i,
+                    HAS_SEED_PTR=has_seed_ptr,
+                    WRITE_H_NEXT_BF16=write_h_bf16,
+                    WRITE_H_NEXT_DROP=write_drop,
+                    EVEN_WIDTH=even_width,
+                    HIDDEN=hidden,
+                    FLOOR=1e-4,
+                    FMAX=E4M3_MAX,
+                    num_warps=2,
+                )
+            else:
+                _post_norm_res_pre_norm_fwd_1pass_fp8_1x128[(rows,)](
+                    residual,
+                    y,
+                    w_post,
+                    w_pre,
+                    x_mid,
+                    h_next,
+                    h_drop,
+                    q_fp8_arg,
+                    sf_fp8_arg,
+                    rstd_post,
+                    rstd_pre,
+                    seed_ptr,
+                    y.stride(0),
+                    h_next.stride(0),
+                    h_drop.stride(0),
+                    q_fp8_arg.stride(0),
+                    sf_fp8_arg.stride(0),
+                    sf_fp8_arg.stride(1),
+                    eps_post,
+                    eps_pre,
+                    int(base_row),
+                    thresh_u16,
+                    drop_scale,
+                    seed_i,
+                    HAS_SEED_PTR=has_seed_ptr,
+                    WRITE_X_MID=write_x_mid,
+                    WRITE_H_NEXT_BF16=write_h_bf16,
+                    WRITE_H_NEXT_DROP=write_drop,
+                    EVEN_WIDTH=even_width,
+                    HIDDEN=hidden,
+                    BLOCK=max(512, _single_pass_block(hidden)),
+                    FLOOR=1e-4,
+                    FMAX=E4M3_MAX,
+                    num_warps=4,
+                )
+            return (x_mid if write_x_mid else None), h_next, rstd_post, rstd_pre
+
+        if not emit_row_fp8 and hidden > 4096 and hidden % 512 == 0 and write_x_mid and (is_sm100 or rows <= 2048):
+            _post_norm_res_pre_norm_fwd_tiled[(rows,)](
+                residual,
+                y,
+                w_post,
+                w_pre,
+                x_mid,
+                h_next,
+                h_drop,
+                rstd_post,
+                rstd_pre,
+                seed_ptr,
+                y.stride(0),
+                h_next.stride(0),
+                h_drop.stride(0),
+                eps_post,
+                eps_pre,
+                int(base_row),
+                thresh_u16,
+                drop_scale,
+                seed_i,
+                HAS_SEED_PTR=has_seed_ptr,
+                WRITE_H_NEXT_DROP=write_drop,
+                EVEN_WIDTH=even_width,
+                HIDDEN=hidden,
+                BLOCK_K=1024,
+                EVEN_BLOCK=(hidden % 1024 == 0),
+                num_warps=(4 if is_sm100 else 8),
+            )
+            return x_mid, h_next, rstd_post, rstd_pre
+
+        q_fp8_arg, s_fp8_arg = row_fp8_out if emit_row_fp8 else (h_next, rstd_pre)
         _post_norm_res_pre_norm_fwd_1pass[(rows,)](
             residual,
             y,
@@ -630,6 +1133,8 @@ def fused_post_norm_res_pre_norm_fwd(
             rstd_post,
             rstd_pre,
             seed_ptr,
+            q_fp8_arg,
+            s_fp8_arg,
             y.stride(0),
             h_next.stride(0),
             h_drop.stride(0),
@@ -637,8 +1142,8 @@ def fused_post_norm_res_pre_norm_fwd(
             eps_post,
             eps_pre,
             int(base_row),
-            drop_threshold_u16(drop_p) if write_drop else 0,
-            float(1.0 / (1.0 - drop_p)) if write_drop else 1.0,
+            thresh_u16,
+            drop_scale,
             seed_i,
             HAS_SEED_PTR=has_seed_ptr,
             USE_SAVED_RSTD=False,
@@ -646,11 +1151,15 @@ def fused_post_norm_res_pre_norm_fwd(
             WRITE_H_NEXT=True,
             HAS_DROPOUT_NEXT=False,
             WRITE_H_NEXT_DROP=write_drop,
-            EVEN_WIDTH=(hidden % 2 == 0),
+            EVEN_WIDTH=even_width,
             BLOCK=_single_pass_block(hidden),
+            EMIT_ROW_FP8=emit_row_fp8,
+            FMAX=E4M3_MAX,
             num_warps=8,
         )
         return (x_mid if write_x_mid else None), h_next, rstd_post, rstd_pre
+    if emit_row_fp8 or emit_fp8_1x128:
+        raise ValueError("row_fp8_out and fp8_1x128_out require CUDA with hidden <= 8192")
     x_mid, rstd_post = fused_post_norm_res_fwd(residual, y, w_post, eps_post)
     if write_x_mid and x_mid_out is not None:
         x_mid_out.copy_(x_mid)
@@ -700,6 +1209,8 @@ def fused_post_norm_res_pre_norm_recompute(
             rstd_post,
             rstd_pre,
             seed_ptr,
+            h_next,
+            rstd_pre,
             y.stride(0),
             h_next.stride(0),
             h_next.stride(0),
@@ -718,6 +1229,8 @@ def fused_post_norm_res_pre_norm_recompute(
             WRITE_H_NEXT_DROP=False,
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
+            EMIT_ROW_FP8=False,
+            FMAX=E4M3_MAX,
             num_warps=8,
         )
         return (x_mid if write_x_mid else None), (h_next if write_h_next else None)
@@ -1047,9 +1560,10 @@ def _qkv_qk_norm_scale_rope_fwd_1tok_kernel(
     HAS_ROPE: tl.constexpr,
     N_Q_HEADS: tl.constexpr,
     N_KV_HEADS: tl.constexpr,
+    CHUNK_H: tl.constexpr,
     HALF_D: tl.constexpr,
 ):
-    """One-block-per-token fused Q/K RMSNorm + scale + RoPE + V copy, loading ``cos``/``sin`` once per token."""
+    """One-block-per-token fused Q/K RMSNorm + scale + RoPE + V copy with sub-frame head chunking."""
     tok = tl.program_id(0).to(tl.int64)
     d = 2 * HALF_D
     idx = tl.arange(0, HALF_D)[None, :]
@@ -1057,33 +1571,34 @@ def _qkv_qk_norm_scale_rope_fwd_1tok_kernel(
         b = tok // seq_len
         s = tok % seq_len
         c_off = b * cos_stride_b + s * cos_stride_s + idx
-        c = tl.load(cos_ptr + c_off).to(tl.float32)
-        sn = tl.load(sin_ptr + c_off).to(tl.float32)
+        c = tl.load(cos_ptr + c_off, eviction_policy="evict_last").to(tl.float32)
+        sn = tl.load(sin_ptr + c_off, eviction_policy="evict_last").to(tl.float32)
 
-    q_heads = tl.arange(0, N_Q_HEADS)
-    q_base = tok * stride_qkvg + q_heads[:, None] * d
-    qx1 = tl.load(qkvg_ptr + q_base + idx).to(tl.float32)
-    qx2 = tl.load(qkvg_ptr + q_base + HALF_D + idx).to(tl.float32)
-    q_rstd = tl.rsqrt((tl.sum(qx1 * qx1, axis=1) + tl.sum(qx2 * qx2, axis=1)) / d + qk_eps)
-    tl.store(q_rstd_ptr + tok * N_Q_HEADS + q_heads, q_rstd)
-    qs = (q_rstd * qk_scale)[:, None]
-    qu1 = qx1 * qs
-    qu2 = qx2 * qs
-    if HAS_ROPE:
-        qy1 = qu1 * c - qu2 * sn
-        qy2 = qu2 * c + qu1 * sn
-    else:
-        qy1, qy2 = qu1, qu2
-    q_out_base = (tok * N_Q_HEADS + q_heads[:, None]) * d
-    tl.store(q_out_ptr + q_out_base + idx, qy1.to(q_out_ptr.dtype.element_ty))
-    tl.store(q_out_ptr + q_out_base + HALF_D + idx, qy2.to(q_out_ptr.dtype.element_ty))
+    for h0 in tl.static_range(0, N_Q_HEADS, CHUNK_H):
+        q_heads = h0 + tl.arange(0, CHUNK_H)
+        q_base = tok * stride_qkvg + q_heads[:, None] * d
+        qx1 = tl.load(qkvg_ptr + q_base + idx, eviction_policy="evict_first").to(tl.float32)
+        qx2 = tl.load(qkvg_ptr + q_base + HALF_D + idx, eviction_policy="evict_first").to(tl.float32)
+        q_rstd = tl.rsqrt((tl.sum(qx1 * qx1, axis=1) + tl.sum(qx2 * qx2, axis=1)) / d + qk_eps)
+        tl.store(q_rstd_ptr + tok * N_Q_HEADS + q_heads, q_rstd)
+        qs = (q_rstd * qk_scale)[:, None]
+        qu1 = qx1 * qs
+        qu2 = qx2 * qs
+        if HAS_ROPE:
+            qy1 = qu1 * c - qu2 * sn
+            qy2 = qu2 * c + qu1 * sn
+        else:
+            qy1, qy2 = qu1, qu2
+        q_out_base = (tok * N_Q_HEADS + q_heads[:, None]) * d
+        tl.store(q_out_ptr + q_out_base + idx, qy1.to(q_out_ptr.dtype.element_ty), eviction_policy="evict_first")
+        tl.store(q_out_ptr + q_out_base + HALF_D + idx, qy2.to(q_out_ptr.dtype.element_ty), eviction_policy="evict_first")
 
     kv_heads = tl.arange(0, N_KV_HEADS)
     q_cols = N_Q_HEADS * d
     k_cols = N_KV_HEADS * d
     k_base = tok * stride_qkvg + q_cols + kv_heads[:, None] * d
-    kx1 = tl.load(qkvg_ptr + k_base + idx).to(tl.float32)
-    kx2 = tl.load(qkvg_ptr + k_base + HALF_D + idx).to(tl.float32)
+    kx1 = tl.load(qkvg_ptr + k_base + idx, eviction_policy="evict_first").to(tl.float32)
+    kx2 = tl.load(qkvg_ptr + k_base + HALF_D + idx, eviction_policy="evict_first").to(tl.float32)
     k_rstd = tl.rsqrt((tl.sum(kx1 * kx1, axis=1) + tl.sum(kx2 * kx2, axis=1)) / d + qk_eps)
     tl.store(k_rstd_ptr + tok * N_KV_HEADS + kv_heads, k_rstd)
     ku1 = kx1 * k_rstd[:, None]
@@ -1094,12 +1609,20 @@ def _qkv_qk_norm_scale_rope_fwd_1tok_kernel(
     else:
         ky1, ky2 = ku1, ku2
     kv_out_base = (tok * N_KV_HEADS + kv_heads[:, None]) * d
-    tl.store(k_out_ptr + kv_out_base + idx, ky1.to(k_out_ptr.dtype.element_ty))
-    tl.store(k_out_ptr + kv_out_base + HALF_D + idx, ky2.to(k_out_ptr.dtype.element_ty))
+    tl.store(k_out_ptr + kv_out_base + idx, ky1.to(k_out_ptr.dtype.element_ty), eviction_policy="evict_first")
+    tl.store(k_out_ptr + kv_out_base + HALF_D + idx, ky2.to(k_out_ptr.dtype.element_ty), eviction_policy="evict_first")
 
     v_base = tok * stride_qkvg + q_cols + k_cols + kv_heads[:, None] * d
-    tl.store(v_out_ptr + kv_out_base + idx, tl.load(qkvg_ptr + v_base + idx))
-    tl.store(v_out_ptr + kv_out_base + HALF_D + idx, tl.load(qkvg_ptr + v_base + HALF_D + idx))
+    tl.store(
+        v_out_ptr + kv_out_base + idx,
+        tl.load(qkvg_ptr + v_base + idx, eviction_policy="evict_first"),
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        v_out_ptr + kv_out_base + HALF_D + idx,
+        tl.load(qkvg_ptr + v_base + HALF_D + idx, eviction_policy="evict_first"),
+        eviction_policy="evict_first",
+    )
 
 
 @triton.jit
@@ -1123,13 +1646,10 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
     HAS_ROPE: tl.constexpr,
     N_Q_HEADS: tl.constexpr,
     N_KV_HEADS: tl.constexpr,
+    CHUNK_H: tl.constexpr,
     HALF_D: tl.constexpr,
-    Q_TILE: tl.constexpr,
 ):
-    """One-block-per-token fused inverse-RoPE + Q/K RMSNorm backward + dV scatter directly into ``dqkvg``.
-
-    Tiles Q heads in small ``Q_TILE`` chunks so registers stay ~48/thread (zero spills, >5 TB/s on SM100).
-    """
+    """One-block-per-token fused inverse-RoPE + Q/K RMSNorm backward + dV scatter with sub-frame head chunking."""
     tok = tl.program_id(0).to(tl.int64)
     d = 2 * HALF_D
     idx = tl.arange(0, HALF_D)[None, :]
@@ -1137,18 +1657,17 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
         b = tok // seq_len
         s = tok % seq_len
         c_off = b * cos_stride_b + s * cos_stride_s + idx
-        c = tl.load(cos_ptr + c_off).to(tl.float32)
-        sn = tl.load(sin_ptr + c_off).to(tl.float32)
+        c = tl.load(cos_ptr + c_off, eviction_policy="evict_last").to(tl.float32)
+        sn = tl.load(sin_ptr + c_off, eviction_policy="evict_last").to(tl.float32)
         inv_r2 = 1.0 / (c * c + sn * sn)
 
-    out_dt = dqkvg_ptr.dtype.element_ty
-    for q_blk in tl.static_range(0, N_Q_HEADS // Q_TILE):
-        q_heads = q_blk * Q_TILE + tl.arange(0, Q_TILE)
+    for h0 in tl.static_range(0, N_Q_HEADS, CHUNK_H):
+        q_heads = h0 + tl.arange(0, CHUNK_H)
         q_in_base = (tok * N_Q_HEADS + q_heads[:, None]) * d
-        dy1 = tl.load(dq_rot_ptr + q_in_base + idx).to(tl.float32)
-        dy2 = tl.load(dq_rot_ptr + q_in_base + HALF_D + idx).to(tl.float32)
-        y1 = tl.load(q_rot_ptr + q_in_base + idx).to(tl.float32)
-        y2 = tl.load(q_rot_ptr + q_in_base + HALF_D + idx).to(tl.float32)
+        dy1 = tl.load(dq_rot_ptr + q_in_base + idx, eviction_policy="evict_first").to(tl.float32)
+        dy2 = tl.load(dq_rot_ptr + q_in_base + HALF_D + idx, eviction_policy="evict_first").to(tl.float32)
+        y1 = tl.load(q_rot_ptr + q_in_base + idx, eviction_policy="evict_first").to(tl.float32)
+        y2 = tl.load(q_rot_ptr + q_in_base + HALF_D + idx, eviction_policy="evict_first").to(tl.float32)
         rstd = tl.load(q_rstd_ptr + tok * N_Q_HEADS + q_heads)[:, None]
         if HAS_ROPE:
             dv1 = dy1 * c + dy2 * sn
@@ -1163,17 +1682,25 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
         u2 = v2 * inv_qk_scale
         dot = ((tl.sum(du1 * u1, axis=1) + tl.sum(du2 * u2, axis=1)) / d)[:, None]
         q_out_base = tok * stride_dqkvg + q_heads[:, None] * d
-        tl.store(dqkvg_ptr + q_out_base + idx, (rstd * (du1 - u1 * dot)).to(out_dt))
-        tl.store(dqkvg_ptr + q_out_base + HALF_D + idx, (rstd * (du2 - u2 * dot)).to(out_dt))
+        tl.store(
+            dqkvg_ptr + q_out_base + idx,
+            (rstd * (du1 - u1 * dot)).to(dqkvg_ptr.dtype.element_ty),
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            dqkvg_ptr + q_out_base + HALF_D + idx,
+            (rstd * (du2 - u2 * dot)).to(dqkvg_ptr.dtype.element_ty),
+            eviction_policy="evict_first",
+        )
 
     kv_heads = tl.arange(0, N_KV_HEADS)
     q_cols = N_Q_HEADS * d
     k_cols = N_KV_HEADS * d
     kv_in_base = (tok * N_KV_HEADS + kv_heads[:, None]) * d
-    kdy1 = tl.load(dk_rot_ptr + kv_in_base + idx).to(tl.float32)
-    kdy2 = tl.load(dk_rot_ptr + kv_in_base + HALF_D + idx).to(tl.float32)
-    ky1 = tl.load(k_rot_ptr + kv_in_base + idx).to(tl.float32)
-    ky2 = tl.load(k_rot_ptr + kv_in_base + HALF_D + idx).to(tl.float32)
+    kdy1 = tl.load(dk_rot_ptr + kv_in_base + idx, eviction_policy="evict_first").to(tl.float32)
+    kdy2 = tl.load(dk_rot_ptr + kv_in_base + HALF_D + idx, eviction_policy="evict_first").to(tl.float32)
+    ky1 = tl.load(k_rot_ptr + kv_in_base + idx, eviction_policy="evict_first").to(tl.float32)
+    ky2 = tl.load(k_rot_ptr + kv_in_base + HALF_D + idx, eviction_policy="evict_first").to(tl.float32)
     krstd = tl.load(k_rstd_ptr + tok * N_KV_HEADS + kv_heads)[:, None]
     if HAS_ROPE:
         kdu1 = kdy1 * c + kdy2 * sn
@@ -1184,12 +1711,47 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
         kdu1, kdu2, ku1, ku2 = kdy1, kdy2, ky1, ky2
     kdot = ((tl.sum(kdu1 * ku1, axis=1) + tl.sum(kdu2 * ku2, axis=1)) / d)[:, None]
     k_out_base = tok * stride_dqkvg + q_cols + kv_heads[:, None] * d
-    tl.store(dqkvg_ptr + k_out_base + idx, (krstd * (kdu1 - ku1 * kdot)).to(dqkvg_ptr.dtype.element_ty))
-    tl.store(dqkvg_ptr + k_out_base + HALF_D + idx, (krstd * (kdu2 - ku2 * kdot)).to(dqkvg_ptr.dtype.element_ty))
+    tl.store(
+        dqkvg_ptr + k_out_base + idx,
+        (krstd * (kdu1 - ku1 * kdot)).to(dqkvg_ptr.dtype.element_ty),
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        dqkvg_ptr + k_out_base + HALF_D + idx,
+        (krstd * (kdu2 - ku2 * kdot)).to(dqkvg_ptr.dtype.element_ty),
+        eviction_policy="evict_first",
+    )
 
     v_out_base = tok * stride_dqkvg + q_cols + k_cols + kv_heads[:, None] * d
-    tl.store(dqkvg_ptr + v_out_base + idx, tl.load(dv_out_ptr + kv_in_base + idx))
-    tl.store(dqkvg_ptr + v_out_base + HALF_D + idx, tl.load(dv_out_ptr + kv_in_base + HALF_D + idx))
+    tl.store(
+        dqkvg_ptr + v_out_base + idx,
+        tl.load(dv_out_ptr + kv_in_base + idx, eviction_policy="evict_first"),
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        dqkvg_ptr + v_out_base + HALF_D + idx,
+        tl.load(dv_out_ptr + kv_in_base + HALF_D + idx, eviction_policy="evict_first"),
+        eviction_policy="evict_first",
+    )
+
+
+def _select_1tok_qk_chunk(
+    n_q_heads: int,
+    device: torch.device | None,
+    tokens: int,
+    *,
+    is_bwd: bool,
+    force_chunk: int = 0,
+) -> tuple[int, int]:
+    """Select sub-frame head chunk size and warp count for 1-token QK-Norm + RoPE."""
+    if force_chunk > 0 and n_q_heads % force_chunk == 0:
+        return force_chunk, (2 if force_chunk <= 4 else 4)
+    if device is not None and _is_blackwell(device):
+        if ((is_bwd and tokens >= 4096) or (not is_bwd and tokens >= 8192)) and n_q_heads >= 4 and n_q_heads % 4 == 0:
+            return 4, 2
+        if n_q_heads >= 16 and n_q_heads % 16 == 0:
+            return 16, 4
+    return n_q_heads, (8 if is_bwd else 4)
 
 
 def _can_use_1tok_qk_rope(
@@ -1201,15 +1763,9 @@ def _can_use_1tok_qk_rope(
     tokens: int = 0,
     force_1tok: bool = False,
 ) -> bool:
-    if (
-        not force_1tok
-        and device is not None
-        and _is_blackwell(device)
-        and tokens < 2048
-    ):
-        return False
     return (
-        head_dim >= 4
+        tokens > 0
+        and head_dim >= 4
         and head_dim <= 256
         and (head_dim & (head_dim - 1)) == 0
         and 1 <= n_q_heads <= 32
@@ -1232,6 +1788,7 @@ def fused_qkv_qk_norm_scale_rope_fwd(
     qk_eps: float,
     qk_scale: float,
     _force_1tok: bool = False,
+    _force_chunk_h: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(q_rot, k_rot, v, q_rstd, k_rstd)`` in native ``[B, S, H, D]`` layout directly from packed ``[T, Q+K+V+G]``."""
     tokens = batch * seq_len
@@ -1241,6 +1798,8 @@ def fused_qkv_qk_norm_scale_rope_fwd(
     v_out = torch.empty((batch, seq_len, n_kv_heads, head_dim), device=device, dtype=dtype)
     q_rstd = torch.empty((tokens, n_q_heads), device=device, dtype=torch.float32)
     k_rstd = torch.empty((tokens, n_kv_heads), device=device, dtype=torch.float32)
+    if tokens == 0:
+        return q_out, k_out, v_out, q_rstd, k_rstd
 
     if qkvg.is_cuda and (head_dim & (head_dim - 1)) == 0 and head_dim >= 4:
         has_rope = cos is not None and sin is not None
@@ -1251,6 +1810,9 @@ def fused_qkv_qk_norm_scale_rope_fwd(
         if _can_use_1tok_qk_rope(
             n_q_heads, n_kv_heads, head_dim, device=device, tokens=tokens, force_1tok=_force_1tok
         ):
+            chunk_h, n_warps = _select_1tok_qk_chunk(
+                n_q_heads, device, tokens, is_bwd=False, force_chunk=_force_chunk_h
+            )
             _qkv_qk_norm_scale_rope_fwd_1tok_kernel[(tokens,)](
                 qkvg,
                 cos_arg,
@@ -1269,8 +1831,9 @@ def fused_qkv_qk_norm_scale_rope_fwd(
                 HAS_ROPE=has_rope,
                 N_Q_HEADS=n_q_heads,
                 N_KV_HEADS=n_kv_heads,
+                CHUNK_H=chunk_h,
                 HALF_D=head_dim // 2,
-                num_warps=4,
+                num_warps=n_warps,
             )
             return q_out, k_out, v_out, q_rstd, k_rstd
         q_blocks = triton.cdiv(n_q_heads, _QK_BLOCK_H)
@@ -1340,6 +1903,7 @@ def fused_qkv_qk_norm_scale_rope_bwd(
     *,
     qk_scale: float,
     _force_1tok: bool = False,
+    _force_chunk_h: int = 0,
 ) -> None:
     """Write ``(dQ_raw, dK_raw, dV)`` directly into the leading slices of ``dqkvg [T, Q+K+V+G]``."""
     batch, seq_len, n_q_heads, head_dim = dq_rot.shape
@@ -1361,8 +1925,9 @@ def fused_qkv_qk_norm_scale_rope_bwd(
             tokens=tokens,
             force_1tok=(_force_1tok or tokens >= 1024),
         ):
-            q_tile = 4 if (n_q_heads >= 4 and n_q_heads % 4 == 0) else n_q_heads
-            nw = 2 if (q_tile <= 4 and head_dim <= 128) else 4
+            chunk_h, n_warps = _select_1tok_qk_chunk(
+                n_q_heads, dqkvg.device, tokens, is_bwd=True, force_chunk=_force_chunk_h
+            )
             _qkv_qk_norm_scale_rope_bwd_1tok_kernel[(tokens,)](
                 dq_rot.contiguous(),
                 dk_rot.contiguous(),
@@ -1383,9 +1948,9 @@ def fused_qkv_qk_norm_scale_rope_bwd(
                 HAS_ROPE=has_rope,
                 N_Q_HEADS=n_q_heads,
                 N_KV_HEADS=n_kv_heads,
+                CHUNK_H=chunk_h,
                 HALF_D=head_dim // 2,
-                Q_TILE=q_tile,
-                num_warps=nw,
+                num_warps=n_warps,
             )
             return
         q_blocks = triton.cdiv(n_q_heads, _QK_BLOCK_H)
@@ -1463,6 +2028,8 @@ def _attn_sigmoid_gate_fwd_kernel(
     gate_save_ptr,
     drop_out_ptr,
     seed_ptr,
+    q_fp8_ptr,
+    s_fp8_ptr,
     stride_attn,
     stride_gate_in,
     stride_gated_out,
@@ -1478,6 +2045,8 @@ def _attn_sigmoid_gate_fwd_kernel(
     WRITE_DROP: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    EMIT_ROW_FP8: tl.constexpr = False,
+    FMAX: tl.constexpr = 448.0,
 ):
     row = tl.program_id(0).to(tl.int64)
     col_block = tl.program_id(1).to(tl.int64)
@@ -1490,7 +2059,15 @@ def _attn_sigmoid_gate_fwd_kernel(
         tl.store(gate_save_ptr + row * stride_gate_save + cols, g_raw, mask=mask)
     sig = tl.sigmoid(g_raw.to(tl.float32))
     gated = (a * sig).to(gated_out_ptr.dtype.element_ty)
-    tl.store(gated_out_ptr + row * stride_gated_out + cols, gated, mask=mask)
+    if not (EMIT_ROW_FP8 and WRITE_DROP):
+        tl.store(gated_out_ptr + row * stride_gated_out + cols, gated, mask=mask)
+    if EMIT_ROW_FP8:
+        g_f32 = tl.where(mask, gated.to(tl.float32), 0.0)
+        amax = tl.max(tl.abs(g_f32), axis=0)
+        scale = tl.where(amax > 0.0, amax / FMAX, 1.0)
+        inv = tl.where(amax > 0.0, FMAX / amax, 1.0)
+        tl.store(q_fp8_ptr + row * width + cols, (g_f32 * inv).to(tl.float8e4nv), mask=mask)
+        tl.store(s_fp8_ptr + row, scale)
     if WRITE_DROP:
         seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
         keep = fmix32_pair_keep_row(
@@ -1560,21 +2137,30 @@ def fused_attn_sigmoid_gate_fwd(
     drop_p: float = 0.0,
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
+    row_fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
     _num_warps: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """``(attn_out * sigmoid(gate_view), contiguous_gate_or_None)`` for ``[T, Q]``, optionally writing
-    ``drop_out = stateless_dropout(gated, drop_p, drop_seed)`` directly from registers."""
+    ``drop_out = stateless_dropout(gated, drop_p, drop_seed)`` and Hopper rowwise FP8 ``row_fp8_out`` from registers."""
     rows, width = attn_out.shape
-    gated = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if gated_out is None else gated_out
-    gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
     write_drop = drop_out is not None and drop_p > 0.0
+    if row_fp8_out is not None and not (attn_out.is_cuda and width <= _MAX_SINGLE_PASS_HIDDEN):
+        raise ValueError("row_fp8_out requires CUDA with width <= 8192")
+    emit_row_fp8 = row_fp8_out is not None
+    gated = (
+        gated_out
+        if gated_out is not None
+        else (drop_out if (emit_row_fp8 and write_drop) else torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype))
+    )
+    gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
     if attn_out.is_cuda:
-        blk = 4096 if (write_drop and width >= 4096) else _ELEM_BLOCK
-        grid = (rows, triton.cdiv(width, blk))
+        blk = _single_pass_block(width) if emit_row_fp8 else (4096 if (write_drop and width >= 4096) else _ELEM_BLOCK)
+        grid = (rows, 1 if emit_row_fp8 else triton.cdiv(width, blk))
         gate_save_arg = gate_save if save_gate else gated
         drop_arg = drop_out if write_drop else gated
         warps = _num_warps if _num_warps is not None else (16 if (write_drop and rows >= 8192) else 8)
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, attn_out.device)
+        q_fp8_arg, s_fp8_arg = row_fp8_out if emit_row_fp8 else (gated, gated)
         _attn_sigmoid_gate_fwd_kernel[grid](
             attn_out,
             gate_view,
@@ -1582,6 +2168,8 @@ def fused_attn_sigmoid_gate_fwd(
             gate_save_arg,
             drop_arg,
             seed_ptr,
+            q_fp8_arg,
+            s_fp8_arg,
             attn_out.stride(0),
             gate_view.stride(0),
             gated.stride(0),
@@ -1597,6 +2185,8 @@ def fused_attn_sigmoid_gate_fwd(
             WRITE_DROP=write_drop,
             EVEN_WIDTH=(width % 2 == 0),
             BLOCK=blk,
+            EMIT_ROW_FP8=emit_row_fp8,
+            FMAX=E4M3_MAX,
             num_warps=warps,
         )
         return gated, gate_save
@@ -1789,6 +2379,7 @@ def _swiglu_packed_bwd_colmajor_kernel(
     gate_up_ptr,
     dy_ptr,
     dgate_up_ptr,
+    row_amax_ptr,
     seed_ptr,
     rows,
     stride_gu,
@@ -1802,6 +2393,7 @@ def _swiglu_packed_bwd_colmajor_kernel(
     HAS_SEED_PTR: tl.constexpr,
     WRITE_SWIGLU_INPLACE: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
+    EMIT_AMAX: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -1812,6 +2404,7 @@ def _swiglu_packed_bwd_colmajor_kernel(
     cols = col0 + tl.arange(0, BLOCK_N)
     cmask = cols < inter_dim
     seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if (WRITE_SWIGLU_INPLACE and HAS_DROPOUT) else tl.full((), 0, tl.uint32)
+    out_dt = dgate_up_ptr.dtype.element_ty
     for r_i in tl.static_range(0, BLOCK_M):
         row = row_blk * BLOCK_M + r_i
         if row < rows:
@@ -1820,10 +2413,19 @@ def _swiglu_packed_bwd_colmajor_kernel(
             dy = tl.load(dy_ptr + row * stride_dy + cols, mask=cmask, other=0.0).to(tl.float32)
             sig = tl.sigmoid(g)
             silu_g = g * sig
-            du = dy * silu_g
-            dg = dy * u * sig * (1.0 + g * (1.0 - sig))
-            tl.store(dgate_up_ptr + row * stride_dgu + cols, dg.to(dgate_up_ptr.dtype.element_ty), mask=cmask)
-            tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du.to(dgate_up_ptr.dtype.element_ty), mask=cmask)
+            du_dt = (dy * silu_g).to(out_dt)
+            dg_dt = (dy * u * sig * (1.0 + g * (1.0 - sig))).to(out_dt)
+            tl.store(dgate_up_ptr + row * stride_dgu + cols, dg_dt, mask=cmask)
+            tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du_dt, mask=cmask)
+            if EMIT_AMAX:
+                rmax = tl.maximum(
+                    tl.max(tl.where(cmask, tl.abs(dg_dt.to(tl.float32)), 0.0), axis=0),
+                    tl.max(tl.where(cmask, tl.abs(du_dt.to(tl.float32)), 0.0), axis=0),
+                )
+                rmax_i32 = rmax.to(tl.int32, bitcast=True)
+                cur_i32 = tl.load(row_amax_ptr + row, cache_modifier=".cg")
+                if rmax_i32 > cur_i32:
+                    tl.atomic_max(row_amax_ptr + row, rmax_i32)
             if WRITE_SWIGLU_INPLACE:
                 sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
                 if HAS_DROPOUT:
@@ -1849,20 +2451,33 @@ def fused_swiglu_packed_bwd_with_out(
     drop_p: float = 0.0,
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
+    row_amax_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Computes ``d_gate_up [T, 2*I]`` from packed ``gate_up`` (optionally overwriting ``gate_up`` in place) and
-    optionally overwrites ``d_swiglu`` in place with recomputed ``silu(gate) * up`` (optionally ``fmix32``-dropped)."""
+    optionally overwrites ``d_swiglu`` in place with recomputed ``silu(gate) * up`` (optionally ``fmix32``-dropped).
+    When ``row_amax_out`` (``int32[T]``) is provided, populates per-row ``absmax(d_gate_up)`` bit-cast to int32."""
     rows, two_i = gate_up.shape
     inter = two_i // 2
     d_gate_up = gate_up if inplace_gate_up else torch.empty_like(gate_up)
+    if rows == 0:
+        if row_amax_out is not None:
+            row_amax_out.zero_()
+        return d_gate_up
     has_drop = write_swiglu_inplace and drop_p > 0.0
     if gate_up.is_cuda:
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, gate_up.device)
         if rows >= 4 and inter >= 4096:
+            emit_amax = row_amax_out is not None
+            if emit_amax:
+                row_amax_out.zero_()
+                amax_arg = row_amax_out
+            else:
+                amax_arg = seed_ptr
             _swiglu_packed_bwd_colmajor_kernel[(triton.cdiv(inter, 1024), triton.cdiv(rows, 4))](
                 gate_up,
                 d_swiglu,
                 d_gate_up,
+                amax_arg,
                 seed_ptr,
                 rows,
                 gate_up.stride(0),
@@ -1876,6 +2491,7 @@ def fused_swiglu_packed_bwd_with_out(
                 HAS_SEED_PTR=has_seed_ptr,
                 WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
                 HAS_DROPOUT=has_drop,
+                EMIT_AMAX=emit_amax,
                 EVEN_WIDTH=(inter % 2 == 0),
                 BLOCK_N=1024,
                 BLOCK_M=4,
@@ -1903,6 +2519,8 @@ def fused_swiglu_packed_bwd_with_out(
             BLOCK=_ELEM_BLOCK,
             num_warps=8,
         )
+        if row_amax_out is not None:
+            row_amax_out.copy_(d_gate_up.abs().amax(dim=-1).float().view(torch.int32))
         return d_gate_up
     g = gate_up[:, :inter].float()
     u = gate_up[:, inter:].float()
@@ -1914,6 +2532,8 @@ def fused_swiglu_packed_bwd_with_out(
     du = (dy * silu_g).to(gate_up.dtype)
     d_gate_up[:, :inter] = dg
     d_gate_up[:, inter:] = du
+    if row_amax_out is not None:
+        row_amax_out.copy_(d_gate_up.abs().amax(dim=-1).float().view(torch.int32))
     if sw is not None:
         d_swiglu.copy_(sw)
         if has_drop:
@@ -1984,35 +2604,39 @@ def warm_muse_glimmer_kernels(
         dqkvg = torch.empty_like(qkvg)
         fused_qkv_qk_norm_scale_rope_bwd(qr, kr, vr, qr, kr, q_rs, k_rs, c_arg, s_arg, dqkvg, qk_scale=3.87)
         if is_blackwell:
-            # Also warm the 1-token kernel used at tokens >= 2048 on Blackwell.
-            qr, kr, vr, q_rs, k_rs = fused_qkv_qk_norm_scale_rope_fwd(
-                qkvg,
-                c_arg,
-                s_arg,
-                batch=2,
-                seq_len=2,
-                n_q_heads=n_q_heads,
-                n_kv_heads=n_kv_heads,
-                head_dim=head_dim,
-                qk_eps=1e-6,
-                qk_scale=3.87,
-                _force_1tok=True,
-            )
-            fused_qkv_qk_norm_scale_rope_bwd(
-                qr, kr, vr, qr, kr, q_rs, k_rs, c_arg, s_arg, dqkvg, qk_scale=3.87, _force_1tok=True
-            )
+            # Warm both Blackwell sub-frame head chunk sizes (16@<=2k/4k-fwd, 4@>=4k-bwd/8k-fwd).
+            for chunk_h in (4, 16):
+                if n_q_heads % chunk_h != 0:
+                    continue
+                qr, kr, vr, q_rs, k_rs = fused_qkv_qk_norm_scale_rope_fwd(
+                    qkvg,
+                    c_arg,
+                    s_arg,
+                    batch=2,
+                    seq_len=2,
+                    n_q_heads=n_q_heads,
+                    n_kv_heads=n_kv_heads,
+                    head_dim=head_dim,
+                    qk_eps=1e-6,
+                    qk_scale=3.87,
+                    _force_1tok=True,
+                    _force_chunk_h=chunk_h,
+                )
+                fused_qkv_qk_norm_scale_rope_bwd(
+                    qr, kr, vr, qr, kr, q_rs, k_rs, c_arg, s_arg, dqkvg, qk_scale=3.87, _force_1tok=True, _force_chunk_h=chunk_h
+                )
 
     attn_2d = torch.zeros((1, q_cols), device=device, dtype=dtype)
     qkvg_1 = qkvg[:1]
     gated, gate_save = fused_attn_sigmoid_gate_fwd(attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=True)
     fused_attn_sigmoid_gate_fwd(attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=False)
     o_drop_1 = torch.empty_like(attn_2d)
-    for w in (8, 16):
+    for nw in (8, 16):
         fused_attn_sigmoid_gate_fwd(
-            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=True, drop_out=o_drop_1, drop_p=0.05, drop_seed=1, _num_warps=w
+            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=True, drop_out=o_drop_1, drop_p=0.05, drop_seed=1, _num_warps=nw
         )
         fused_attn_sigmoid_gate_fwd(
-            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=False, drop_out=o_drop_1, drop_p=0.05, drop_seed=1, _num_warps=w
+            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=False, drop_out=o_drop_1, drop_p=0.05, drop_seed=1, _num_warps=nw
         )
     fused_attn_sigmoid_gate_bwd(gated, attn_2d, gate_save, qkvg_1[:, q_cols + 2 * k_cols :], recompute_gated_inplace=True)
     fused_attn_sigmoid_gate_bwd(
@@ -2030,6 +2654,95 @@ def warm_muse_glimmer_kernels(
     fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True)
     fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
     fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=False)
+    if not is_blackwell:
+        amax4 = torch.zeros((4,), device=device, dtype=torch.int32)
+        fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1, row_amax_out=amax4)
+        fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, row_amax_out=amax4)
     replay_dropped_swiglu_(gu[:1], dy[:1], 0.05, 1, 1)
     expand_swiglu_derivative_(gu[:1], gu[:1].clone(), 1)
+    if supports_nvfp4_adjoint(device) and hidden_size % 16 == 0:
+        x16 = torch.zeros((16, hidden_size), device=device, dtype=dtype)
+        rstd16 = torch.ones((16,), device=device, dtype=torch.float32)
+        k_sf_pad = ((hidden_size // 16 + 3) // 4) * 4
+        plan16 = Nvfp4DelayedPrequantPlan(
+            out_q=torch.empty((16, hidden_size // 2), device=device, dtype=torch.uint8),
+            out_sf=torch.zeros((128, k_sf_pad), device=device, dtype=torch.float8_e4m3fn),
+            ring=torch.zeros((4,), device=device, dtype=torch.int32),
+            s_glob_buf=torch.empty((), device=device, dtype=torch.float32),
+            step_ptr=torch.zeros((1,), device=device, dtype=torch.int32),
+            k_sf_pad=k_sf_pad,
+            headroom=16.0,
+            advance_step=False,
+        )
+        centered_rmsnorm_bwd_dx(x16, x16, w, rstd16, nvfp4_plan=plan16)
+        centered_rmsnorm_bwd_dx(x16, x16, w, rstd16, residual=x16, nvfp4_plan=plan16)
+    if is_blackwell and hidden_size <= _MAX_SINGLE_PASS_HIDDEN and hidden_size % 128 == 0:
+        seed_dev = torch.ones((), device=device, dtype=torch.int32)
+        if q_cols % 128 == 0:
+            q_o1 = torch.empty((1, q_cols), device=device, dtype=torch.float8_e4m3fn)
+            for sd in (1, seed_dev):
+                for sg in (True, False):
+                    fused_attn_sigmoid_gate_fp8_fwd(
+                        attn_2d,
+                        qkvg_1[:, q_cols + 2 * k_cols :],
+                        save_gate=sg,
+                        q_out=q_o1,
+                        drop_out=o_drop_1,
+                        drop_p=0.05,
+                        drop_seed=sd,
+                    )
+        ng = (hidden_size // 128 + 3) // 4
+        q1 = torch.empty((1, hidden_size), device=device, dtype=torch.float8_e4m3fn)
+        sf1 = torch.zeros((ng, 4), device=device, dtype=torch.int32).t()[:1, :]
+        for sd in (1, seed_dev):
+            fused_post_norm_res_pre_norm_fwd(
+                x, y, w, 1e-6, w, 1e-6, write_x_mid=True, h_next_drop_out=torch.empty_like(x), drop_p=0.05, drop_seed=sd
+            )
+            fused_post_norm_res_pre_norm_fwd(
+                x, y, w, 1e-6, w, 1e-6, write_x_mid=True, fp8_1x128_out=(q1, sf1)
+            )
+            fused_post_norm_res_pre_norm_fwd(
+                x, y, w, 1e-6, w, 1e-6, write_x_mid=True,
+                h_next_drop_out=torch.empty_like(x), drop_p=0.05, drop_seed=sd, fp8_1x128_out=(q1, sf1),
+            )
+        if hidden_size > 4096 and hidden_size % 512 == 0:
+            for sd in (1, seed_dev):
+                seed_i, seed_ptr, has_seed_ptr = split_drop_seed(sd, device)
+                rstd_tmp = torch.empty((1,), device=device, dtype=torch.float32)
+                for w_drop in (False, True):
+                    _post_norm_res_pre_norm_fwd_tiled_fp8_1x128[(1,)](
+                        x, y, w, w, x, x, x, q1, sf1, rstd_tmp, rstd_tmp, seed_ptr,
+                        x.stride(0), x.stride(0), x.stride(0), q1.stride(0), sf1.stride(0), sf1.stride(1),
+                        1e-6, 1e-6, 0, drop_threshold_u16(0.05) if w_drop else 0,
+                        float(1.0 / 0.95) if w_drop else 1.0, seed_i,
+                        HAS_SEED_PTR=has_seed_ptr, WRITE_H_NEXT_BF16=not w_drop, WRITE_H_NEXT_DROP=w_drop,
+                        EVEN_WIDTH=True, HIDDEN=hidden_size, FLOOR=1e-4, FMAX=E4M3_MAX, num_warps=2,
+                    )
+    elif not is_blackwell:
+        seed_dev = torch.ones((), device=device, dtype=torch.int32)
+        qh1 = torch.empty((1, hidden_size), device=device, dtype=torch.float8_e4m3fn)
+        sh1 = torch.empty((1, 1), device=device, dtype=torch.float32)
+        centered_rmsnorm_bwd_dx(y, x, w, rstd, row_fp8_out=(qh1, sh1))
+        centered_rmsnorm_bwd_dx(y, x, w, rstd, residual=x, row_fp8_out=(qh1, sh1))
+        for sd in (1, seed_dev):
+            fused_post_norm_res_pre_norm_fwd(
+                x, y, w, 1e-6, w, 1e-6, write_x_mid=True, row_fp8_out=(qh1, sh1)
+            )
+            fused_post_norm_res_pre_norm_fwd(
+                x, y, w, 1e-6, w, 1e-6, write_x_mid=True,
+                h_next_drop_out=torch.empty_like(x), drop_p=0.05, drop_seed=sd, row_fp8_out=(qh1, sh1),
+            )
+        if q_cols <= _MAX_SINGLE_PASS_HIDDEN:
+            qq1 = torch.empty((1, q_cols), device=device, dtype=torch.float8_e4m3fn)
+            sq1 = torch.empty((1, 1), device=device, dtype=torch.float32)
+            for save_g in (True, False):
+                fused_attn_sigmoid_gate_fwd(
+                    attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=save_g, row_fp8_out=(qq1, sq1)
+                )
+                for sd in (1, seed_dev):
+                    for w_cnt in (8, 16):
+                        fused_attn_sigmoid_gate_fwd(
+                            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=save_g,
+                            drop_out=o_drop_1, drop_p=0.05, drop_seed=sd, row_fp8_out=(qq1, sq1), _num_warps=w_cnt,
+                        )
     warm_lora_epilogue_kernels(device, dtype, hidden_size, q_cols, k_cols, inter, lora_rank=lora_rank)

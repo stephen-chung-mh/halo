@@ -17,8 +17,8 @@ from halo.env import env_int, env_str
 from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.masked_lora import (
     drop_threshold_u16,
-    fmix32,
     fmix32_pair_keep_2d,
+    fmix32_pair_keep_row,
     resolve_seed_u32,
     split_drop_seed,
 )
@@ -31,14 +31,16 @@ __all__ = [
     "frozen_fp8_backend",
     "frozen_fp8_min_m",
     "frozen_fp8_mm_nn",
+    "frozen_fp8_mm_nn_prequant_rowwise",
     "frozen_fp8_mm_nt",
     "frozen_fp8_mm_nt_prequant",
+    "frozen_fp8_mm_nt_prequant_rowwise",
     "frozen_fp8_mode",
     "frozen_weight_version_key",
     "fused_attn_sigmoid_gate_fp8_fwd",
-    "fused_post_norm_res_pre_norm_fp8_fwd",
     "fused_swiglu_fwd_fp8_drop",
     "pack_frozen_weight_fp8",
+    "rowwise_fp8_from_amax_and_drop",
 ]
 
 _VALID_MODES = frozenset({"off", "bwd", "all"})
@@ -165,6 +167,20 @@ def _cast_128x128_weight_kernel(
 
 
 @triton.jit
+def _cast_rowwise_fp8_1pass_kernel(x_ptr, q_ptr, s_ptr, k, x_stride, BLOCK: tl.constexpr, FMAX: tl.constexpr):
+    """Single-pass in-register rowwise E4M3 quantization for widths ``K <= 8192`` (cuts HBM traffic 5 -> 3 B/elem)."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    m = cols < k
+    v = tl.load(x_ptr + row * x_stride + cols, mask=m, other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(v), axis=0)
+    scale = tl.where(amax > 0.0, amax / FMAX, 1.0)
+    inv = tl.where(amax > 0.0, FMAX / amax, 1.0)
+    tl.store(q_ptr + row * k + cols, (v * inv).to(tl.float8e4nv), mask=m)
+    tl.store(s_ptr + row, scale)
+
+
+@triton.jit
 def _cast_rowwise_fp8_kernel(x_ptr, q_ptr, s_ptr, k, x_stride, BLOCK: tl.constexpr, FMAX: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK)
@@ -172,16 +188,55 @@ def _cast_rowwise_fp8_kernel(x_ptr, q_ptr, s_ptr, k, x_stride, BLOCK: tl.constex
     for c0 in range(0, k, BLOCK):
         cols = c0 + offs
         m = cols < k
-        v = tl.load(x_ptr + row * x_stride + cols, mask=m, other=0.0).to(tl.float32)
+        v = tl.load(x_ptr + row * x_stride + cols, mask=m, other=0.0, eviction_policy="evict_last").to(tl.float32)
         amax = tl.maximum(amax, tl.max(tl.abs(v), axis=0))
     scale = tl.where(amax > 0.0, amax / FMAX, 1.0)
     inv = tl.where(amax > 0.0, FMAX / amax, 1.0)
     for c0 in range(0, k, BLOCK):
         cols = c0 + offs
         m = cols < k
-        v = tl.load(x_ptr + row * x_stride + cols, mask=m, other=0.0).to(tl.float32)
+        v = tl.load(x_ptr + row * x_stride + cols, mask=m, other=0.0, eviction_policy="evict_first").to(tl.float32)
         tl.store(q_ptr + row * k + cols, (v * inv).to(tl.float8e4nv), mask=m)
     tl.store(s_ptr + row, scale)
+
+
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _rowwise_fp8_from_amax_and_drop_kernel(
+    x_ptr,
+    amax_i32_ptr,
+    q_ptr,
+    s_ptr,
+    seed_ptr,
+    x_stride,
+    k,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    HAS_DROP: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
+    FMAX: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Single-pass rowwise E4M3 quantization from producer-computed ``amax_i32`` + optional in-place ``fmix32`` drop."""
+    row = tl.program_id(0).to(tl.int64)
+    c_blk = tl.program_id(1).to(tl.int64)
+    c0 = c_blk * BLOCK
+    cols = c0 + tl.arange(0, BLOCK)
+    m = cols < k
+    amax = tl.load(amax_i32_ptr + row).to(tl.float32, bitcast=True)
+    scale = tl.where(amax > 0.0, amax / FMAX, 1.0)
+    inv = tl.where(amax > 0.0, FMAX / amax, 1.0)
+    if c_blk == 0:
+        tl.store(s_ptr + row, scale)
+    v = tl.load(x_ptr + row * x_stride + cols, mask=m, other=0.0).to(tl.float32)
+    tl.store(q_ptr + row * k + cols, (v * inv).to(tl.float8e4nv), mask=m)
+    if HAS_DROP:
+        seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
+        keep = fmix32_pair_keep_row(base_row + row, c0, k, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH)
+        dropped = tl.where(keep, v * drop_scale, 0.0).to(x_ptr.dtype.element_ty)
+        tl.store(x_ptr + row * x_stride + cols, dropped, mask=m)
 
 
 @triton.jit
@@ -247,11 +302,54 @@ def cast_1x128_packed_ue8m0(x: torch.Tensor, *, floor: float = 0.0) -> tuple[tor
 
 
 def cast_rowwise_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize ``x [M, K]`` to rowwise E4M3 and ``[M, 1]`` fp32 scales."""
+    """Quantize ``x [M, K]`` to rowwise E4M3 and ``[M, 1]`` fp32 scales (1-pass for ``K <= 8192``, wide L2-hot above)."""
     m, k = x.shape
     q = torch.empty((m, k), device=x.device, dtype=torch.float8_e4m3fn)
     s = torch.empty((m, 1), device=x.device, dtype=torch.float32)
-    _cast_rowwise_fp8_kernel[(m,)](x, q, s, k, x.stride(0), BLOCK=2048, FMAX=E4M3_MAX, num_warps=8)
+    if k <= 8192:
+        blk = 2048 if k <= 2048 else (4096 if k <= 4096 else 8192)
+        _cast_rowwise_fp8_1pass_kernel[(m,)](x, q, s, k, x.stride(0), BLOCK=blk, FMAX=E4M3_MAX, num_warps=8)
+    else:
+        warps = 16 if k >= 16384 else 8
+        _cast_rowwise_fp8_kernel[(m,)](x, q, s, k, x.stride(0), BLOCK=8192, FMAX=E4M3_MAX, num_warps=warps)
+    return q, s
+
+
+def rowwise_fp8_from_amax_and_drop(
+    x: torch.Tensor,
+    amax_i32: torch.Tensor,
+    *,
+    drop_p: float = 0.0,
+    drop_seed: int | torch.Tensor = 0,
+    base_row: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Emit rowwise FP8 ``(q, s)`` from producer-accumulated ``amax_i32 [M]`` and drop ``x`` in place in one pass."""
+    m, k = x.shape
+    q = torch.empty((m, k), device=x.device, dtype=torch.float8_e4m3fn)
+    s = torch.empty((m, 1), device=x.device, dtype=torch.float32)
+    has_drop = drop_p > 0.0
+    seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, x.device)
+    blk = 1024
+    grid = (m, triton.cdiv(k, blk))
+    _rowwise_fp8_from_amax_and_drop_kernel[grid](
+        x,
+        amax_i32,
+        q,
+        s,
+        seed_ptr,
+        x.stride(0),
+        k,
+        int(base_row),
+        drop_threshold_u16(drop_p) if has_drop else 0,
+        float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+        seed_i,
+        HAS_SEED_PTR=has_seed_ptr,
+        HAS_DROP=has_drop,
+        EVEN_WIDTH=(k % 2 == 0),
+        FMAX=E4M3_MAX,
+        BLOCK=blk,
+        num_warps=4,
+    )
     return q, s
 
 
@@ -287,10 +385,10 @@ class FrozenFP8Weight:
 
 
 def _tensor_version_stamp(tensor: torch.Tensor) -> tuple:
-    if tensor.is_inference():
-        return (object(),)
+    """Identity + storage-lifetime + version stamp safe for inference tensors and same-address storage rebinds."""
     storage = tensor.untyped_storage()
-    return (StorageWeakRef(storage), storage.data_ptr(), tensor.storage_offset(), tensor._version)
+    ver: int | object = object() if tensor.is_inference() else int(tensor._version)
+    return (StorageWeakRef(storage), storage.data_ptr(), tensor.storage_offset(), ver)
 
 
 def frozen_weight_version_key(weight: torch.Tensor, sources: tuple[torch.Tensor, ...] = ()) -> tuple:
@@ -298,9 +396,9 @@ def frozen_weight_version_key(weight: torch.Tensor, sources: tuple[torch.Tensor,
     return (
         weight.device,
         weight.dtype,
+        _tensor_version_stamp(weight),
         tuple(weight.shape),
         tuple(weight.stride()),
-        _tensor_version_stamp(weight),
         tuple(_tensor_version_stamp(s) for s in sources),
     )
 
@@ -521,158 +619,6 @@ def frozen_fp8_mm_nt_prequant(
 
 
 @triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
-def _post_norm_res_pre_norm_fp8_fwd_1pass(
-    res_ptr,
-    y_ptr,
-    w_post_ptr,
-    w_pre_ptr,
-    x_mid_ptr,
-    q_ptr,
-    sf_ptr,
-    h_drop_ptr,
-    rstd_post_ptr,
-    rstd_pre_ptr,
-    seed_ptr,
-    stride_row,
-    stride_q,
-    sf_stride_m,
-    sf_stride_g,
-    stride_h_drop,
-    hidden,
-    ng,
-    eps_post,
-    eps_pre,
-    base_row,
-    thresh_u16,
-    drop_scale,
-    drop_seed,
-    HAS_SEED_PTR: tl.constexpr,
-    WRITE_X_MID: tl.constexpr,
-    WRITE_DROP: tl.constexpr,
-    HAS_DROP: tl.constexpr,
-    N_BLKS: tl.constexpr,
-    FLOOR: tl.constexpr,
-    FMAX: tl.constexpr,
-):
-    """Zero-reshape native-2D ``(N_BLKS, 128)`` sandwich RMSNorm emitting ``1x128`` UE8M0 FP8 and dropped BF16."""
-    row = tl.program_id(0).to(tl.int64)
-    g = tl.arange(0, N_BLKS)
-    cols = g[:, None] * 128 + tl.arange(0, 128)[None, :]
-    mask = cols < hidden
-    off = row * stride_row + cols
-    y = tl.load(y_ptr + off, mask=mask, other=0.0).to(tl.float32)
-    rstd_post = tl.rsqrt(tl.sum(y * y) / hidden + eps_post)
-    tl.store(rstd_post_ptr + row, rstd_post)
-    w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    out_dt = x_mid_ptr.dtype.element_ty
-    normed = ((y * rstd_post) * (1.0 + w_post)).to(out_dt).to(tl.float32)
-    res = tl.load(res_ptr + off, mask=mask, other=0.0).to(tl.float32)
-    x_mid_dt = (res + normed).to(out_dt)
-    if WRITE_X_MID:
-        tl.store(x_mid_ptr + off, x_mid_dt, mask=mask)
-    x_mid = x_mid_dt.to(tl.float32)
-    rstd_pre = tl.rsqrt(tl.sum(x_mid * x_mid) / hidden + eps_pre)
-    tl.store(rstd_pre_ptr + row, rstd_pre)
-    w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    h_dt = ((x_mid * rstd_pre) * (1.0 + w_pre)).to(out_dt)
-    h_f32 = tl.where(mask, h_dt.to(tl.float32), 0.0)
-    amax = tl.max(tl.abs(h_f32), axis=1)
-    exp, inv = _ue8m0_exp_and_inv(amax, FLOOR, FMAX)
-    q = (h_f32 * inv[:, None]).to(tl.float8e4nv)
-    tl.store(q_ptr + row * stride_q + cols, q, mask=mask)
-    exp_clean = tl.where(g < (hidden // 128), exp & 0xFF, 0)
-    packed = tl.sum(tl.reshape(exp_clean, (N_BLKS // 4, 4)) << (tl.arange(0, 4)[None, :] * 8), axis=1)
-    go = tl.arange(0, N_BLKS // 4)
-    tl.store(sf_ptr + row * sf_stride_m + go.to(tl.int64) * sf_stride_g, packed, mask=go < ng)
-    if WRITE_DROP:
-        if HAS_DROP:
-            seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
-            pidx = ((base_row + row) * (hidden // 2) + g[:, None] * 64 + tl.arange(0, 64)[None, :]).to(tl.uint32)
-            hv = fmix32(pidx ^ seed_u32)
-            t32 = thresh_u16.to(tl.uint32)
-            keep = tl.interleave((hv & 0xFFFF) >= t32, (hv >> 16) >= t32)
-            h_drop_dt = tl.where(keep, h_f32 * drop_scale, 0.0).to(h_drop_ptr.dtype.element_ty)
-            tl.store(h_drop_ptr + row * stride_h_drop + cols, h_drop_dt, mask=mask)
-        else:
-            tl.store(h_drop_ptr + row * stride_h_drop + cols, h_dt, mask=mask)
-
-
-def fused_post_norm_res_pre_norm_fp8_fwd(
-    residual: torch.Tensor,
-    y: torch.Tensor,
-    w_post: torch.Tensor,
-    eps_post: float,
-    w_pre: torch.Tensor,
-    eps_pre: float,
-    *,
-    write_x_mid: bool = True,
-    x_mid_out: torch.Tensor | None = None,
-    q_out: torch.Tensor | None = None,
-    h_next_drop_out: torch.Tensor | None = None,
-    drop_p: float = 0.0,
-    drop_seed: int | torch.Tensor = 0,
-    base_row: int = 0,
-    floor: float = 1e-4,
-) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute ``(x_mid_or_None, h_q_fp8, h_sf_ue8m0, rstd_post, rstd_pre)`` skipping BF16 ``h_next`` write."""
-    rows, hidden = y.shape
-    ng = triton.cdiv(hidden // 128, 4)
-    m_aligned = (rows + 3) // 4 * 4
-    x_mid = (torch.empty_like(y) if x_mid_out is None else x_mid_out) if write_x_mid else y
-    q = (
-        q_out[:rows]
-        if (q_out is not None and q_out.shape[0] >= rows and q_out.shape[1] == hidden)
-        else torch.empty((rows, hidden), device=y.device, dtype=torch.float8_e4m3fn)
-    )
-    sf_full = torch.empty((ng, m_aligned), device=y.device, dtype=torch.int32)
-    if m_aligned != rows:
-        sf_full[:, rows:].zero_()
-    sf = sf_full.t()[:rows, :]
-    write_drop = h_next_drop_out is not None
-    has_drop = write_drop and drop_p > 0.0
-    h_drop = h_next_drop_out if write_drop else y
-    rstd_post = torch.empty(rows, device=y.device, dtype=torch.float32)
-    rstd_pre = torch.empty(rows, device=y.device, dtype=torch.float32)
-    seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y.device)
-    n_blks = max(4, triton.next_power_of_2(triton.cdiv(hidden, 128)))
-    _post_norm_res_pre_norm_fp8_fwd_1pass[(rows,)](
-        residual,
-        y,
-        w_post,
-        w_pre,
-        x_mid,
-        q,
-        sf,
-        h_drop,
-        rstd_post,
-        rstd_pre,
-        seed_ptr,
-        y.stride(0),
-        q.stride(0),
-        sf.stride(0),
-        sf.stride(1),
-        h_drop.stride(0),
-        hidden,
-        ng,
-        eps_post,
-        eps_pre,
-        int(base_row),
-        drop_threshold_u16(drop_p) if has_drop else 0,
-        float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
-        seed_i,
-        HAS_SEED_PTR=has_seed_ptr,
-        WRITE_X_MID=write_x_mid,
-        WRITE_DROP=write_drop,
-        HAS_DROP=has_drop,
-        N_BLKS=n_blks,
-        FLOOR=floor,
-        FMAX=E4M3_MAX,
-        num_warps=8,
-    )
-    return (x_mid if write_x_mid else None), q, sf, rstd_post, rstd_pre
-
-
-@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _attn_sigmoid_gate_fp8_fwd_kernel(
     attn_ptr,
     gate_in_ptr,
@@ -806,6 +752,44 @@ def fused_attn_sigmoid_gate_fp8_fwd(
     return q, sf, gate_save
 
 
+def frozen_fp8_mm_nt_prequant_rowwise(
+    aq: torch.Tensor,
+    asf: torch.Tensor,
+    w_fp8: FrozenFP8Weight,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute Hopper ``torch._scaled_mm`` ``x @ W^T`` directly from caller-quantized rowwise FP8 ``(aq, asf)``."""
+    assert w_fp8.backend == "scaled_mm" and w_fp8.data_nt is not None and w_fp8.sf_nt is not None
+    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
+        torch._scaled_mm(aq, w_fp8.data_nt.t(), scale_a=asf, scale_b=w_fp8.sf_nt, out_dtype=torch.bfloat16, out=out)
+        return out
+    res = torch._scaled_mm(aq, w_fp8.data_nt.t(), scale_a=asf, scale_b=w_fp8.sf_nt, out_dtype=torch.bfloat16)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+def frozen_fp8_mm_nn_prequant_rowwise(
+    aq: torch.Tensor,
+    asf: torch.Tensor,
+    w_fp8: FrozenFP8Weight,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute Hopper ``torch._scaled_mm`` ``dy @ W`` directly from caller-quantized rowwise FP8 ``(aq, asf)``."""
+    assert w_fp8.backend == "scaled_mm" and w_fp8.data_nn is not None and w_fp8.sf_nn is not None
+    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
+        torch._scaled_mm(aq, w_fp8.data_nn.t(), scale_a=asf, scale_b=w_fp8.sf_nn, out_dtype=torch.bfloat16, out=out)
+        return out
+    res = torch._scaled_mm(aq, w_fp8.data_nn.t(), scale_a=asf, scale_b=w_fp8.sf_nn, out_dtype=torch.bfloat16)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
 def frozen_fp8_mm_nt(
     x: torch.Tensor,
     w_fp8: FrozenFP8Weight | None,
@@ -867,15 +851,12 @@ def frozen_fp8_mm_nt(
         x_pad[:m].copy_(x)
         aq, asf = cast_rowwise_fp8(x_pad)
         res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)[:m]
-        if out is not None:
-            out.copy_(res)
+    else:
+        aq, asf = cast_rowwise_fp8(x)
+        if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
+            torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
             return out
-        return res
-    aq, asf = cast_rowwise_fp8(x)
-    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
-        torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
-        return out
-    res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
+        res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
     if out is not None:
         out.copy_(res)
         return out
@@ -944,8 +925,7 @@ def frozen_fp8_mm_nn(
         res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)[:m]
     else:
         aq, asf = cast_rowwise_fp8(dy)
-        # Hopper cuBLASLt regresses with out= on wide-K (K=39,936 gate_up bwd); wins on K <= 20,000.
-        if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16 and n <= 20000:
+        if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
             torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
             return out
         res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)

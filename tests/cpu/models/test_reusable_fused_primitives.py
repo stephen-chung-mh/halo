@@ -4,12 +4,20 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import torch
 from peft import LoraConfig, get_peft_model
 from torch import nn
 
-from halo.models.direct_flash import _adapt_flash_func, _layer_window_size
+from halo.kernels.muse_glimmer import _select_1tok_qk_chunk, fused_swiglu_packed_bwd_with_out
+from halo.models.direct_flash import (
+    _adapt_flash_func,
+    _DirectFlashAttn4,
+    _layer_window_size,
+    _want_fa4_bwd_pack_gqa,
+)
 from halo.models.lora_cache import (
     _clone_shared_packed_state_dict,
     _extract_lora_slot,
@@ -75,6 +83,59 @@ def test_direct_flash_window_and_adapter_contract():
     assert torch.equal(adapted_no_win(q, q, q, 0.25, (-1, -1)), q)
     with pytest.raises(ValueError, match="window_size"):
         adapted_no_win(q, q, q, 0.25, (511, 511))
+
+
+def test_direct_flash4_bwd_pack_gqa_swa_regime_dispatch(monkeypatch):
+    monkeypatch.delenv("FLASH_ATTENTION_BWD_PACK_GQA", raising=False)
+    monkeypatch.delenv("HALO_FA4_BWD_PACK_GQA_SWA", raising=False)
+    q_big = torch.empty((1, 8192, 32, 1), dtype=torch.bfloat16)
+    k_gqa = torch.empty((1, 8192, 2, 1), dtype=torch.bfloat16)
+    k_mha = torch.empty((1, 8192, 32, 1), dtype=torch.bfloat16)
+    q_small = torch.empty((1, 4096, 32, 1), dtype=torch.bfloat16)
+    k_small = torch.empty((1, 4096, 2, 1), dtype=torch.bfloat16)
+    # Small SWA window (w511) at 8k+ enables pack_gqa; full/small/MHA/deterministic stay off.
+    assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (511, 511), False, sm_count=148) is True
+    assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (-1, -1), False, sm_count=148) is False
+    assert _want_fa4_bwd_pack_gqa(q_small, k_small, (511, 511), False, sm_count=148) is False
+    assert _want_fa4_bwd_pack_gqa(q_big, k_mha, (511, 511), False, sm_count=148) is False
+    assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (511, 511), True, sm_count=148) is False
+    # Exact LPT wave-imbalance separation on W=2048 (Muse-Glimmer) & W=4096 (Mistral):
+    # same 512 CTAs: 8192x4 (rho=1.023) -> True, 16384x2 (rho=1.228) -> False; 32768x2 (rho=1.042) -> True.
+    assert _want_fa4_bwd_pack_gqa(torch.empty((4, 8192, 32, 1)), torch.empty((4, 8192, 2, 1)), (2047, 2047), False, sm_count=148) is True
+    assert _want_fa4_bwd_pack_gqa(torch.empty((2, 16384, 32, 1)), torch.empty((2, 16384, 2, 1)), (2047, 2047), False, sm_count=148) is False
+    assert _want_fa4_bwd_pack_gqa(torch.empty((1, 16384, 32, 1)), torch.empty((1, 16384, 2, 1)), (2047, 2047), False, sm_count=148) is False
+    assert _want_fa4_bwd_pack_gqa(torch.empty((2, 32768, 32, 1)), torch.empty((2, 32768, 2, 1)), (2047, 2047), False, sm_count=148) is True
+    assert _want_fa4_bwd_pack_gqa(torch.empty((1, 16384, 32, 1)), torch.empty((1, 16384, 2, 1)), (4095, 4095), False, sm_count=148) is False
+    assert _want_fa4_bwd_pack_gqa(torch.empty((1, 16384, 32, 1)), torch.empty((1, 16384, 8, 1)), (4095, 4095), False, sm_count=148) is True
+    # Explicit user env or opt-out switch disables automatic override.
+    monkeypatch.setenv("HALO_FA4_BWD_PACK_GQA_SWA", "0")
+    assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (511, 511), False) is False
+    monkeypatch.delenv("HALO_FA4_BWD_PACK_GQA_SWA", raising=False)
+    monkeypatch.setenv("FLASH_ATTENTION_BWD_PACK_GQA", "0")
+    assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (511, 511), False) is False
+    monkeypatch.delenv("FLASH_ATTENTION_BWD_PACK_GQA", raising=False)
+
+    # _DirectFlashAttn4.backward sets FLASH_ATTENTION_BWD_PACK_GQA="1" during SWA call and always restores.
+    observed: list[str | None] = []
+
+    def _stub_fwd(q, k, v, *, softmax_scale, causal, window_size):
+        return q, torch.zeros(1)
+
+    def _stub_bwd(dout, q, k, v, out, lse, *, softmax_scale, causal, window_size, deterministic):
+        observed.append(os.environ.get("FLASH_ATTENTION_BWD_PACK_GQA"))
+        if window_size == (511, 0):
+            raise RuntimeError("boom")
+        return q, k, v
+
+    adapter = _DirectFlashAttn4(_stub_fwd, _stub_bwd)
+    adapter.backward(q_big, q_big, k_gqa, k_gqa, q_big, torch.zeros(1), 0.1, (511, 511))
+    assert observed == ["1"]
+    assert "FLASH_ATTENTION_BWD_PACK_GQA" not in os.environ
+    adapter.backward(q_big, q_big, k_gqa, k_gqa, q_big, torch.zeros(1), 0.1, (-1, -1))
+    assert observed == ["1", None]
+    with pytest.raises(RuntimeError, match="boom"):
+        adapter.backward(q_big, q_big, k_gqa, k_gqa, q_big, torch.zeros(1), 0.1, (511, 0))
+    assert "FLASH_ATTENTION_BWD_PACK_GQA" not in os.environ
 
 
 def test_remat_planner_budget_conservation_and_priority_on_generic_geometry():
@@ -216,6 +277,27 @@ def test_lora_cache_packing_sync_and_state_dict_clone_on_generic_block(adapter_d
     ptrs = [v.untyped_storage().data_ptr() for v in sd.values() if torch.is_tensor(v)]
     assert all(v.is_contiguous() for v in sd.values() if torch.is_tensor(v))
     assert len(ptrs) == len(set(ptrs))
+
+
+def test_swiglu_bwd_row_amax_and_empty_rows():
+    torch.manual_seed(42)
+    gu = torch.randn((5, 32), dtype=torch.bfloat16)
+    dy = torch.randn((5, 16), dtype=torch.bfloat16)
+    amax = torch.full((5,), -1, dtype=torch.int32)
+    dgu = fused_swiglu_packed_bwd_with_out(gu, dy.clone(), write_swiglu_inplace=True, row_amax_out=amax)
+    expected = dgu.abs().amax(dim=-1).float().view(torch.int32)
+    assert torch.equal(amax, expected)
+
+    # R14 empty-row fast path
+    amax0 = torch.empty((0,), dtype=torch.int32)
+    dgu0 = fused_swiglu_packed_bwd_with_out(
+        torch.empty((0, 32), dtype=torch.bfloat16),
+        torch.empty((0, 16), dtype=torch.bfloat16),
+        row_amax_out=amax0,
+    )
+    assert dgu0.shape == (0, 32)
+    assert _select_1tok_qk_chunk(32, torch.device("cpu"), 4096, is_bwd=True) == (32, 8)
+    assert _select_1tok_qk_chunk(32, torch.device("cpu"), 4096, is_bwd=False, force_chunk=4) == (4, 2)
 
 
 if __name__ == "__main__":
