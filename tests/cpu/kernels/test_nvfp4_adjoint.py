@@ -177,5 +177,29 @@ def test_non_multiple_of_16_rows_fallback_cleanly():
             assert torch.equal(nvfp4_frozen_bwd_mm(g, w, role="down"), torch.mm(g, w))
 
 
+def test_prepare_nvfp4_delayed_prequant_guards_and_swizzle_identity():
+    """Pre-quantization plan rejects CPU/uninitialized/unaligned shapes and 1D SWIZZLE_32_4_4 matches 2D exactly."""
+    from halo.kernels.lowp.nvfp4_adjoint import prepare_nvfp4_delayed_prequant  # noqa: PLC0415
+
+    assert prepare_nvfp4_delayed_prequant(None, 128, device=torch.device("cpu")) is None
+    w = torch.randn(64, 32, dtype=torch.bfloat16)
+    entry = get_or_pack_nvfp4_weight(w)
+    assert prepare_nvfp4_delayed_prequant(entry, 128, device=torch.device("cpu")) is None
+    assert prepare_nvfp4_delayed_prequant(entry, 17, device=torch.device("cpu")) is None
+
+    # Exact algebraic equivalence between pointwise 1D SWIZZLE_32_4_4 and 2D BLOCK_M=32 tiled SWIZZLE_32_4_4.
+    for m_dim, k_dim in ((16, 64), (128, 4096), (256, 6656), (128, 8704)):
+        k_sf_pad = ((k_dim // 16 + 3) // 4) * 4
+        for r in (0, 1, 15, 31, 32, 63, 64, 95, 96, 127, m_dim - 1):
+            if r >= m_dim:
+                continue
+            pid_m, m_local = r // 32, r % 32
+            for g in (0, 1, 3, 4, 7, k_dim // 16 - 1):
+                g_tile, g_in = g // 4, g % 4
+                idx_2d = ((pid_m // 4) * (k_sf_pad // 4) + g_tile) * 512 + (pid_m % 4) * 4 + m_local * 16 + g_in
+                idx_1d = ((r // 128) * (k_sf_pad // 4) + g_tile) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + g_in
+                assert idx_1d == idx_2d
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
