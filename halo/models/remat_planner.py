@@ -82,12 +82,21 @@ class _ForwardTransientArena:
         if not gated_after_qkvg and qkvg_end + tokens * q_cols <= total_elems:
             self.o_drop_buf = self.slab[qkvg_end : qkvg_end + tokens * q_cols].view(tokens, q_cols)
             self.o_drop_disjoint_from_qkvg = True
+            self.o_drop_disjoint_from_gate = True
+        elif not gated_after_qkvg and qkvg_cols >= 2 * q_cols:
+            # Dead Q prefix of qkvg: row-for-row byte-disjoint from trailing gate_view = qkvg[:, qkvg_cols - q_cols:]
+            # and bounding-box disjoint from gated_attn at slab offset 0 (0 extra HBM bytes at 32k / 16kx2).
+            self.o_drop_buf = self.qkvg[:, :q_cols]
+            self.o_drop_disjoint_from_qkvg = False
+            self.o_drop_disjoint_from_gate = True
         elif not gated_after_qkvg and tokens * hidden + tokens * q_cols <= total_elems:
             self.o_drop_buf = self.slab[tokens * hidden : tokens * hidden + tokens * q_cols].view(tokens, q_cols)
             self.o_drop_disjoint_from_qkvg = False
+            self.o_drop_disjoint_from_gate = False
         else:
             self.o_drop_buf = None
             self.o_drop_disjoint_from_qkvg = False
+            self.o_drop_disjoint_from_gate = False
         self.x_mid = self.slab[: tokens * hidden].view(tokens, hidden)
         self.gu_aug_cols = gu_aug_cols
         self.h2_aug = self.slab[tokens * hidden : tokens * hidden + h2_elems].view(tokens, hidden + gu_aug_cols)

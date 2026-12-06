@@ -11,6 +11,7 @@ import os
 
 import torch
 
+from halo.env import env_flag
 from halo.models.attention.selection import (
     flash_attention_deterministic,
     flash_kernel,
@@ -119,7 +120,7 @@ def _want_fa4_bwd_pack_gqa(
     """
     if deterministic or window_size[0] < 0 or "FLASH_ATTENTION_BWD_PACK_GQA" in os.environ:
         return False
-    if os.environ.get("HALO_FA4_BWD_PACK_GQA_SWA", "1").strip().lower() in ("0", "false", "off", "no"):
+    if not env_flag("HALO_FA4_BWD_PACK_GQA_SWA", True):
         return False
     if q.ndim != 4 or k.ndim != 4 or k.shape[2] <= 0:
         return False

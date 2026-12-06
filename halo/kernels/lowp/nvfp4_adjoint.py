@@ -1118,16 +1118,21 @@ def prepare_nvfp4_delayed_prequant(
     device: torch.device,
 ) -> Nvfp4DelayedPrequantPlan | None:
     """Prepare pre-quantized NVFP4 buffers when ``entry`` has an initialized delayed ring and 16-aligned rows."""
+    norm_dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if (device.type == "cuda" and device.index is None)
+        else device
+    )
     if (
         entry is None
-        or device.type != "cuda"
-        or entry.q_data.device != device
+        or norm_dev.type != "cuda"
+        or entry.q_data.device != norm_dev
         or m_dim < 16
         or m_dim % 16 != 0
         or entry.k_dim < 32
         or entry.k_dim % 32 != 0
         or entry.n_dim % 16 != 0
-        or not nvfp4_bwd_uses(role, device)
+        or not nvfp4_bwd_uses(role, norm_dev)
     ):
         return None
     _, force_dynamic = _VALID_MODES.get(nvfp4_bwd_mode(), (frozenset(), False))
@@ -1136,17 +1141,17 @@ def prepare_nvfp4_delayed_prequant(
         return None
     m_pad = _round_up(m_dim, 128)
     k_sf_pad = _round_up(entry.k_dim // 16, 4)
-    out_q = torch.empty((m_dim, entry.k_dim // 2), dtype=torch.uint8, device=device)
-    out_sf = torch.empty((m_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=device)
+    out_q = torch.empty((m_dim, entry.k_dim // 2), dtype=torch.uint8, device=norm_dev)
+    out_sf = torch.empty((m_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=norm_dev)
     if m_pad != m_dim or k_sf_pad != (entry.k_dim // 16):
         out_sf.zero_()
     capturing = torch.cuda.is_current_stream_capturing()
     if capturing and _active_graph_captures:
         step_ptr = _active_graph_captures[-1].record_occurrence(slot)
     elif capturing:
-        step_ptr = _graph_step_ptr(device)
+        step_ptr = _graph_step_ptr(norm_dev)
     else:
-        step_ptr = _const_step_ptr(device, slot.ring_step % 3)
+        step_ptr = _const_step_ptr(norm_dev, slot.ring_step % 3)
     return Nvfp4DelayedPrequantPlan(
         out_q=out_q,
         out_sf=out_sf,
@@ -1173,6 +1178,41 @@ def nvfp4_frozen_bwd_mm_prequant(
         plan.out_q.view(torch.float4_e2m1fn_x2),
         entry.q_data_t,
         scale_a=[plan.out_sf, plan.s_glob_buf],
+        scale_recipe_a=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
+        scale_b=[entry.scales, entry.global_scale],
+        scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
+        swizzle_a=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
+        swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
+        output_dtype=dtype,
+    )
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+def nvfp4_frozen_bwd_mm_prequant_slice(
+    plan: Nvfp4DelayedPrequantPlan,
+    entry: PackedNvfp4Weight,
+    t0: int,
+    t1: int,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run Blackwell NVFP4 ``grad_out[t0:t1] @ W`` from a 128-row-aligned slice of a producer-emitted ``plan``.
+
+    ``SWIZZLE_32_4_4`` indexes ``m_tile = row // 128`` as its outermost dimension, so any ``t0 % 128 == 0`` slice
+    ``plan.out_sf[t0 : t0 + round_up(t1 - t0, 128)]`` is already a contiguous valid swizzled scale tile.
+    """
+    rows = t1 - t0
+    if t0 % 128 != 0 or rows < 16 or rows % 16 != 0:
+        raise ValueError(f"Expected 128-aligned t0 and 16-aligned rows >= 16, got t0={t0}, rows={rows}")
+    m_pad_tile = _round_up(rows, 128)
+    res = F.scaled_mm(
+        plan.out_q[t0:t1].view(torch.float4_e2m1fn_x2),
+        entry.q_data_t,
+        scale_a=[plan.out_sf[t0 : t0 + m_pad_tile], plan.s_glob_buf],
         scale_recipe_a=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
         scale_b=[entry.scales, entry.global_scale],
         scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
