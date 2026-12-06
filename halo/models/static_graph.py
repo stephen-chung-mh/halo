@@ -50,10 +50,9 @@ def static_graph_warmup_calls() -> int:
 def select_static_graph_overlap_mode(device: torch.device, tokens: int) -> str:
     """Select 2-stream LoRA weight-gradient overlap schedule for ``(device, tokens)``.
 
-    Empirical 30B B200/H200 phase transitions:
-      - Blackwell (``sm >= 100``): 2-stream ``"all"`` wins for ``M <= 2048`` (``+2.2%`` over single-stream
-        graph at ``1024x1``), while ``M == 4096`` peaks with single-stream ``"none"`` to avoid SM/L2 contention.
-      - Hopper (``sm == 90``): 2-stream ``"all"`` wins across ``M <= 4096``.
+    Empirical 30B B200/H200 phase boundary: 2-stream ``"all"`` wins for ``M <= 2048`` on both Hopper and
+    Blackwell (``+2.2%`` over single-stream graph on B200 ``1024x1``), while ``M >= 4096`` peaks with
+    single-stream ``"none"`` to avoid HBM/L2 contention under cold 26 GiB/step weight streaming.
     """
     override = (env_str("HALO_STATIC_GRAPH_OVERLAP", "auto") or "auto").strip().lower()
     if override in ("none", "attn_only", "all"):
@@ -61,10 +60,8 @@ def select_static_graph_overlap_mode(device: torch.device, tokens: int) -> str:
     if device.type != "cuda":
         return "none"
     major = torch.cuda.get_device_capability(device)[0]
-    if major >= 10:
+    if major >= 9:
         return "all" if tokens <= 2048 else "none"
-    if major == 9:
-        return "all" if tokens <= 4096 else "none"
     return "none"
 
 
