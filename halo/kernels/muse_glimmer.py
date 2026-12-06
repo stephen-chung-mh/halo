@@ -18,7 +18,13 @@ from halo.kernels.lora_epilogues import (
     stateless_dropout_add_,
     warm_lora_epilogue_kernels,
 )
-from halo.kernels.masked_lora import drop_threshold_u16, fmix32_pair_keep_row, resolve_seed_u32, split_drop_seed
+from halo.kernels.masked_lora import (
+    drop_threshold_u16,
+    fmix32_pair_keep_2d,
+    fmix32_pair_keep_row,
+    resolve_seed_u32,
+    split_drop_seed,
+)
 
 __all__ = [
     "centered_rmsnorm_bwd_dx",
@@ -31,6 +37,7 @@ __all__ = [
     "fused_drop_mm_fwd",
     "fused_lora_b_add_",
     "fused_lora_b_swiglu_fwd",
+    "fused_o_dx_sigmoid_gate_dao",
     "fused_post_norm_res_fwd",
     "fused_post_norm_res_pre_norm_fwd",
     "fused_post_norm_res_pre_norm_recompute",
@@ -1646,6 +1653,227 @@ def fused_attn_sigmoid_gate_bwd(
         d_gated.copy_((a * sig).to(d_gated.dtype))
         if has_drop:
             stateless_dropout_(d_gated, drop_p, drop_seed, base_row=base_row)
+    return d_attn
+
+
+@triton.jit(do_not_specialize=["m_dim", "thresh_u16", "drop_scale", "drop_seed"])
+def _fused_o_dx_sigmoid_gate_dao_kernel(
+    dgated_ptr,
+    dho_ptr,
+    ao_ptr,
+    attn_ptr,
+    gate_ptr,
+    dattn_ptr,
+    dgate_ptr,
+    dao_ptr,
+    seed_ptr,
+    m_dim,
+    r_dim,
+    q_dim: tl.constexpr,
+    R_PAD: tl.constexpr,
+    stride_dg,
+    stride_dho,
+    stride_ao,
+    stride_at,
+    stride_gt,
+    stride_da,
+    stride_dgt,
+    stride_dao,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    HAS_DROP: tl.constexpr,
+    ACCUM_DAO: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    SPLIT_M: tl.constexpr,
+):
+    """Single-pass ``d_gated + drop(d_h_o @ A_o)`` + sigmoid-gate backward + ``dA_o`` accumulation in registers."""
+    pid_n = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    off_n = pid_n * BN
+    n_offs = off_n + tl.arange(0, BN)
+    n_mask = n_offs < q_dim
+    r_offs = tl.arange(0, R_PAD)
+    r_mask = r_offs < r_dim
+    ao = tl.load(
+        ao_ptr + r_offs[:, None].to(tl.int64) * stride_ao + n_offs[None, :],
+        mask=r_mask[:, None] & n_mask[None, :],
+        other=0.0,
+    )
+    acc_dao = tl.zeros((R_PAD, BN), dtype=tl.float32)
+    seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if HAS_DROP else tl.full((), 0, tl.uint32)
+    thr_u32 = thresh_u16.to(tl.uint32)
+    total_tiles = tl.cdiv(m_dim, BM)
+    tiles_per_split = tl.cdiv(total_tiles, SPLIT_M)
+    t_start = pid_s * tiles_per_split
+    t_end = tl.minimum(t_start + tiles_per_split, total_tiles)
+    for ti in range(t_start, t_end):
+        off_m = ti * BM
+        m_offs = off_m + tl.arange(0, BM)
+        m_offs64 = m_offs.to(tl.int64)
+        m_mask = m_offs < m_dim
+        mn_mask = m_mask[:, None] & n_mask[None, :]
+        dho = tl.load(
+            dho_ptr + m_offs64[:, None] * stride_dho + r_offs[None, :],
+            mask=m_mask[:, None] & r_mask[None, :],
+            other=0.0,
+        )
+        dx_lora = tl.dot(dho, ao)
+        dg_v = tl.load(dgated_ptr + m_offs64[:, None] * stride_dg + n_offs[None, :], mask=mn_mask, other=0.0).to(
+            tl.float32
+        )
+        at = tl.load(attn_ptr + m_offs64[:, None] * stride_at + n_offs[None, :], mask=mn_mask, other=0.0).to(
+            tl.float32
+        )
+        gt = tl.load(gate_ptr + m_offs64[:, None] * stride_gt + n_offs[None, :], mask=mn_mask, other=0.0).to(
+            tl.float32
+        )
+        if HAS_DROP:
+            rm = m_offs.to(tl.uint32)
+            keep = fmix32_pair_keep_2d(rm, off_n, q_dim, seed_u32, thr_u32, BN, True)
+            dy = dg_v + tl.where(keep, dx_lora * drop_scale, 0.0)
+        else:
+            dy = dg_v + dx_lora
+        sig = tl.sigmoid(gt)
+        gated = at * sig
+        d_at = dy * sig
+        d_gt = dy * gated * (1.0 - sig)
+        tl.store(
+            dattn_ptr + m_offs64[:, None] * stride_da + n_offs[None, :],
+            d_at.to(dattn_ptr.dtype.element_ty),
+            mask=mn_mask,
+        )
+        tl.store(
+            dgate_ptr + m_offs64[:, None] * stride_dgt + n_offs[None, :],
+            d_gt.to(dgate_ptr.dtype.element_ty),
+            mask=mn_mask,
+        )
+        if HAS_DROP:
+            g_drop = tl.where(keep, gated * drop_scale, 0.0).to(dho_ptr.dtype.element_ty)
+        else:
+            g_drop = gated.to(dho_ptr.dtype.element_ty)
+        acc_dao = tl.dot(tl.trans(dho), g_drop, acc=acc_dao)
+    rn_mask = r_mask[:, None] & n_mask[None, :]
+    if SPLIT_M == 1:
+        if ACCUM_DAO:
+            cur_dao = tl.load(
+                dao_ptr + r_offs[:, None].to(tl.int64) * stride_dao + n_offs[None, :], mask=rn_mask, other=0.0
+            ).to(tl.float32)
+            acc_dao = cur_dao + acc_dao
+        tl.store(
+            dao_ptr + r_offs[:, None].to(tl.int64) * stride_dao + n_offs[None, :],
+            acc_dao.to(dao_ptr.dtype.element_ty),
+            mask=rn_mask,
+        )
+    else:
+        part_off = pid_s.to(tl.int64) * (r_dim * q_dim)
+        tl.store(
+            dao_ptr + part_off + r_offs[:, None].to(tl.int64) * q_dim + n_offs[None, :],
+            acc_dao,
+            mask=rn_mask,
+        )
+
+
+def fused_o_dx_sigmoid_gate_dao(
+    d_gated: torch.Tensor,
+    d_h_o: torch.Tensor,
+    a_o: torch.Tensor,
+    attn_out: torch.Tensor,
+    gate_pre: torch.Tensor,
+    d_gate_dest: torch.Tensor,
+    dao_out: torch.Tensor,
+    *,
+    accum_dao: bool = True,
+    drop_p: float = 0.0,
+    drop_seed: int | torch.Tensor = 0,
+) -> torch.Tensor:
+    """Fuse ``o_proj`` LoRA-A ``dX`` + attention sigmoid-gate backward + ``dA_o`` into one register-resident pass."""
+    rows, q_dim = d_gated.shape
+    r_dim = a_o.shape[0]
+    d_attn = torch.empty((rows, q_dim), device=d_gated.device, dtype=d_gated.dtype)
+    if rows == 0:
+        if not accum_dao:
+            dao_out.zero_()
+        return d_attn
+    has_drop = drop_p > 0.0
+    if (
+        d_gated.is_cuda
+        and d_gated.dtype in (torch.bfloat16, torch.float16)
+        and d_h_o.dtype == d_gated.dtype
+        and a_o.dtype == d_gated.dtype
+        and attn_out.dtype == d_gated.dtype
+        and gate_pre.dtype == d_gated.dtype
+        and d_gate_dest.dtype == d_gated.dtype
+        and d_gated.stride(1) == 1
+        and d_h_o.stride(1) == 1
+        and a_o.stride(1) == 1
+        and attn_out.stride(1) == 1
+        and gate_pre.stride(1) == 1
+        and d_gate_dest.stride(1) == 1
+        and dao_out.stride(1) == 1
+        and q_dim % 32 == 0
+        and 1 <= r_dim <= 128
+    ):
+        r_pad = max(16, triton.next_power_of_2(r_dim))
+        bm, bn = 64, 32
+        split_m = 4 if (rows > 2048 and rows >= 4 * bm) else 1
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, d_gated.device)
+        part_buf = (
+            torch.empty((split_m, r_dim, q_dim), device=d_gated.device, dtype=torch.float32) if split_m > 1 else None
+        )
+        dst_ptr = dao_out if split_m == 1 else part_buf
+        _fused_o_dx_sigmoid_gate_dao_kernel[(triton.cdiv(q_dim, bn), split_m)](
+            d_gated,
+            d_h_o,
+            a_o,
+            attn_out,
+            gate_pre,
+            d_attn,
+            d_gate_dest,
+            dst_ptr,
+            seed_ptr,
+            rows,
+            r_dim,
+            q_dim,
+            r_pad,
+            d_gated.stride(0),
+            d_h_o.stride(0),
+            a_o.stride(0),
+            attn_out.stride(0),
+            gate_pre.stride(0),
+            d_attn.stride(0),
+            d_gate_dest.stride(0),
+            dao_out.stride(0),
+            drop_threshold_u16(drop_p) if has_drop else 0,
+            float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
+            HAS_DROP=has_drop,
+            ACCUM_DAO=accum_dao,
+            BM=bm,
+            BN=bn,
+            SPLIT_M=split_m,
+            num_warps=4,
+        )
+        if part_buf is not None:
+            reduced = part_buf.sum(dim=0)
+            if accum_dao:
+                dao_out.add_(reduced.to(dao_out.dtype))
+            else:
+                dao_out.copy_(reduced.to(dao_out.dtype))
+        return d_attn
+    dg = d_gated.clone()
+    fused_add_dropout_mm_(dg, d_h_o, a_o, drop_p, drop_seed)
+    d_attn = fused_attn_sigmoid_gate_bwd(
+        dg, attn_out, gate_pre, d_gate_dest, recompute_gated_inplace=True, drop_p=drop_p, drop_seed=drop_seed
+    )
+    dao_val = torch.mm(d_h_o.float().t(), dg.float()).to(dao_out.dtype)
+    if accum_dao:
+        dao_out.add_(dao_val)
+    else:
+        dao_out.copy_(dao_val)
     return d_attn
 
 

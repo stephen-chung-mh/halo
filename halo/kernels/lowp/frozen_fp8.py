@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch import nn
@@ -27,8 +28,10 @@ __all__ = [
     "FrozenFP8Weight",
     "apply_frozen_fp8_to_peft_model",
     "cast_1x128_packed_ue8m0",
+    "cast_1x32_mxfp8_swizzled",
     "cast_rowwise_fp8",
     "frozen_fp8_backend",
+    "frozen_fp8_backend_pref",
     "frozen_fp8_min_m",
     "frozen_fp8_mm_nn",
     "frozen_fp8_mm_nt",
@@ -36,14 +39,17 @@ __all__ = [
     "frozen_fp8_mode",
     "frozen_weight_version_key",
     "fused_attn_sigmoid_gate_fp8_fwd",
+    "fused_attn_sigmoid_gate_fp8_ho_fwd",
     "fused_post_norm_res_pre_norm_fp8_fwd",
     "fused_swiglu_fwd_fp8_drop",
     "pack_frozen_weight_fp8",
 ]
 
 _VALID_MODES = frozenset({"off", "bwd", "all"})
+_VALID_BACKENDS = frozenset({"auto", "deepgemm", "mxfp8", "scaled_mm"})
 _sm_cap_cache: dict[int, tuple[int, int]] = {}
 _deepgemm_dense_cache: list = []
+_mxfp8_support_cache: list[bool] = []
 
 
 def frozen_fp8_mode() -> str:
@@ -94,12 +100,94 @@ def _deep_gemm_dense():
     return _deepgemm_dense_cache[0]
 
 
+def _mxfp8_available() -> bool:
+    """Return True if PyTorch exposes Blackwell cuBLASLt ``BlockWise1x32`` MXFP8 scaled_mm."""
+    if not _mxfp8_support_cache:
+        ok = (
+            hasattr(F, "scaled_mm")
+            and hasattr(F, "ScalingType")
+            and hasattr(F.ScalingType, "BlockWise1x32")
+            and hasattr(F, "SwizzleType")
+            and hasattr(F.SwizzleType, "SWIZZLE_32_4_4")
+            and hasattr(torch, "float8_e8m0fnu")
+        )
+        _mxfp8_support_cache.append(ok)
+    return _mxfp8_support_cache[0]
+
+
+def _mxfp8_mm_nt(
+    aq: torch.Tensor,
+    asf: torch.Tensor,
+    bq: torch.Tensor,
+    bsf: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute ``aq @ bq.T`` via Blackwell cuBLASLt ``BlockWise1x32`` with zero-alloc ``aten._scaled_mm_v2.out``."""
+    direct_out = out is not None and out.is_contiguous() and out.dtype == torch.bfloat16
+    if direct_out and hasattr(torch.ops.aten, "_scaled_mm_v2") and "out" in torch.ops.aten._scaled_mm_v2.overloads():
+        ra = int(F.ScalingType.BlockWise1x32.value)
+        sa = int(F.SwizzleType.SWIZZLE_32_4_4.value)
+        torch.ops.aten._scaled_mm_v2.out(
+            aq,
+            bq.t(),
+            [asf],
+            [ra],
+            [sa],
+            [bsf],
+            [ra],
+            [sa],
+            None,
+            torch.bfloat16,
+            [],
+            False,
+            out=out,
+        )
+        return out
+    res = F.scaled_mm(
+        aq,
+        bq.t(),
+        scale_a=asf,
+        scale_recipe_a=F.ScalingType.BlockWise1x32,
+        scale_b=bsf,
+        scale_recipe_b=F.ScalingType.BlockWise1x32,
+        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
+        swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
+        output_dtype=torch.bfloat16,
+    )
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+def frozen_fp8_backend_pref() -> str:
+    """Return validated FP8 backend preference (``'auto'``, ``'mxfp8'``, ``'deepgemm'``, or ``'scaled_mm'``)."""
+    pref = env_str("HALO_MUSE_GLIMMER_FROZEN_FP8_BACKEND", "auto").strip().lower() or "auto"
+    if pref not in _VALID_BACKENDS:
+        raise ValueError(
+            f"HALO_MUSE_GLIMMER_FROZEN_FP8_BACKEND must be one of {sorted(_VALID_BACKENDS)}, got {pref!r}"
+        )
+    return pref
+
+
 def frozen_fp8_backend(device: torch.device) -> str | None:
-    """Select active FP8 backend for ``device``: ``'deepgemm'``, ``'scaled_mm'``, or ``None``."""
+    """Select active FP8 backend for ``device``: ``'mxfp8'``, ``'deepgemm'``, ``'scaled_mm'``, or ``None``."""
     major, _ = _device_sm(device)
+    if major < 9:
+        return None
+    pref = frozen_fp8_backend_pref()
+    if pref == "mxfp8":
+        return "mxfp8" if (major == 10 and _mxfp8_available()) else None
+    if pref == "deepgemm":
+        return "deepgemm" if (major == 10 and _deep_gemm_dense() is not None) else None
+    if pref == "scaled_mm":
+        return "scaled_mm" if hasattr(torch, "_scaled_mm") else None
+    if major == 10 and _mxfp8_available():
+        return "mxfp8"
     if major == 10 and _deep_gemm_dense() is not None:
         return "deepgemm"
-    if major >= 9 and hasattr(torch, "_scaled_mm"):
+    if hasattr(torch, "_scaled_mm"):
         return "scaled_mm"
     return None
 
@@ -217,6 +305,93 @@ def _cast_colwise_transposed_kernel(
     )
 
 
+@triton.jit
+def _cast_1x32_mxfp8_swizzled_kernel(
+    x_ptr,
+    q_ptr,
+    sf_i32_ptr,
+    rows,
+    stride_xm,
+    K: tl.constexpr,
+    K_SF_PAD: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_G4: tl.constexpr,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    """Single-pass ``1x32`` UE8M0 MXFP8 quantizer writing ``int32``-vectorized ``SWIZZLE_32_4_4`` scale tiles."""
+    pid_m = tl.program_id(0)
+    pid_g = tl.program_id(1)
+    m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    m_mask = m_offs < rows
+    m64 = m_offs.to(tl.int64)
+    k_offs = pid_g * (BLOCK_G4 * 128) + tl.arange(0, BLOCK_G4 * 128)
+    k_mask = k_offs < K
+    x_2d = tl.load(
+        x_ptr + m64[:, None] * stride_xm + k_offs[None, :],
+        mask=m_mask[:, None] & k_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    x_blk = tl.reshape(x_2d, (BLOCK_M, BLOCK_G4 * 4, 32))
+    exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(x_blk), axis=2), FLOOR, FMAX)
+    q_2d = tl.reshape((x_blk * inv[:, :, None]).to(tl.float8e4nv), (BLOCK_M, BLOCK_G4 * 128))
+    tl.store(q_ptr + m64[:, None] * K + k_offs[None, :], q_2d, mask=m_mask[:, None] & k_mask[None, :])
+    blk_k_starts = pid_g * (BLOCK_G4 * 128) + tl.arange(0, BLOCK_G4 * 4) * 32
+    exp_u32 = tl.where((blk_k_starts < K)[None, :], (exp & 0xFF).to(tl.uint32), 0)
+    even, odd = tl.split(tl.reshape(exp_u32, (BLOCK_M, BLOCK_G4, 2, 2)))
+    lo16, hi16 = tl.split(even | (odd << 8))
+    sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
+    g_tiles = pid_g * BLOCK_G4 + tl.arange(0, BLOCK_G4)
+    m_tile = m_offs // 128
+    m_sub = (m_offs % 128) // 32
+    m_in32 = m_offs % 32
+    sf_i32_idx = (
+        (m_tile[:, None] * (K_SF_PAD // 4) + g_tiles[None, :]) * 128 + m_in32[:, None] * 4 + m_sub[:, None]
+    )
+    tl.store(sf_i32_ptr + sf_i32_idx, sf_word, mask=m_mask[:, None] & (g_tiles[None, :] < (K_SF_PAD // 4)))
+
+
+def cast_1x32_mxfp8_swizzled(
+    x: torch.Tensor,
+    *,
+    q_out: torch.Tensor | None = None,
+    floor: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``x [M, K]`` (``K % 32 == 0``) to E4M3 and ``SWIZZLE_32_4_4`` ``float8_e8m0fnu`` scales."""
+    m, k = x.shape
+    m_pad = ((m + 127) // 128) * 128
+    k_sf_pad = ((k // 32 + 3) // 4) * 4
+    q = (
+        q_out[:m]
+        if (q_out is not None and q_out.shape[0] >= m and q_out.shape[1] == k)
+        else torch.empty((m, k), device=x.device, dtype=torch.float8_e4m3fn)
+    )
+    sf_u8 = torch.empty((m_pad, k_sf_pad), device=x.device, dtype=torch.uint8)
+    if k_sf_pad != (k // 32):
+        sf_u8.zero_()
+    elif m_pad != m:
+        sf_u8[(m // 128) * 128 :].zero_()
+    if m == 0:
+        return q, sf_u8.view(torch.float8_e8m0fnu)
+    n_g4 = triton.cdiv(k, 128)
+    bg4 = 2 if (n_g4 % 2 == 0) else 1
+    _cast_1x32_mxfp8_swizzled_kernel[(triton.cdiv(m, 32), triton.cdiv(n_g4, bg4))](
+        x,
+        q,
+        sf_u8.view(torch.int32),
+        m,
+        x.stride(0),
+        K=k,
+        K_SF_PAD=k_sf_pad,
+        BLOCK_M=32,
+        BLOCK_G4=bg4,
+        FLOOR=floor,
+        FMAX=E4M3_MAX,
+        num_warps=4,
+    )
+    return q, sf_u8.view(torch.float8_e8m0fnu)
+
+
 def cast_1x128_packed_ue8m0(x: torch.Tensor, *, floor: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``x [M, K]`` (``K % 128 == 0``) to E4M3 and MN-major packed int32 UE8M0 scales."""
     m, k = x.shape
@@ -316,7 +491,7 @@ def _is_eligible_weight(w: torch.Tensor, backend: str | None) -> bool:
     ):
         return False
     n, k = w.shape
-    align = 128 if backend == "deepgemm" else 16
+    align = 128 if backend == "deepgemm" else (32 if backend == "mxfp8" else 16)
     return n >= align and k >= align and (n % align == 0) and (k % align == 0)
 
 
@@ -326,14 +501,31 @@ def pack_frozen_weight_fp8(
     sources: tuple[torch.Tensor, ...] = (),
     need_fwd: bool = True,
     need_bwd: bool = True,
+    backend: str | None = None,
 ) -> FrozenFP8Weight | None:
     """Quantize an immutable ``[N, K]`` BF16 weight once for cached FP8 forward and/or input-adjoint GEMMs."""
-    backend = frozen_fp8_backend(weight.device)
-    if not _is_eligible_weight(weight, backend):
+    resolved = frozen_fp8_backend(weight.device) if backend is None else backend
+    if not _is_eligible_weight(weight, resolved):
         return None
     n, k = weight.shape
     vkey = frozen_weight_version_key(weight, sources)
-    if backend == "deepgemm":
+    if resolved == "mxfp8":
+        data_nt = sf_nt = data_nn = sf_nn = None
+        if need_fwd:
+            data_nt, sf_nt = cast_1x32_mxfp8_swizzled(weight, floor=1e-12)
+        if need_bwd:
+            data_nn, sf_nn = cast_1x32_mxfp8_swizzled(weight.t().contiguous(), floor=1e-12)
+        return FrozenFP8Weight(
+            backend="mxfp8",
+            data_nt=data_nt,
+            sf_nt=sf_nt,
+            data_nn=data_nn,
+            sf_nn=sf_nn,
+            n=n,
+            k=k,
+            version_key=vkey,
+        )
+    if resolved == "deepgemm":
         dg = _deep_gemm_dense()
         wq = torch.empty((n, k), device=weight.device, dtype=torch.float8_e4m3fn)
         sf_f32 = torch.empty((n // 128, k // 128), device=weight.device, dtype=torch.float32)
@@ -409,23 +601,28 @@ def _swiglu_fwd_fp8_drop_kernel(
     drop_seed,
     HAS_SEED_PTR: tl.constexpr,
     HAS_DROP: tl.constexpr,
+    MXFP8: tl.constexpr,
     ROWS: tl.constexpr,
+    GROUPS: tl.constexpr,
     FLOOR: tl.constexpr,
     FMAX: tl.constexpr,
 ):
-    """Single-pass ``silu(g)*u`` emitting bit-exact ``1x128`` UE8M0 FP8 and ``fmix32``-dropped BF16 from registers."""
+    """Single-pass ``silu(g)*u`` emitting bit-exact ``1x128`` or ``1x32`` UE8M0 FP8 and ``fmix32``-dropped BF16."""
     r = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     rmask = r < rows
     r64 = r.to(tl.int64)
     g = tl.program_id(1)
-    base_c = g * 512
+    base_c = g * (GROUPS * 128)
     offs = tl.arange(0, 128)
     packed = tl.zeros((ROWS,), dtype=tl.int32)
     out_dt = sw_drop_ptr.dtype.element_ty
     thr_u32 = thresh_u16.to(tl.uint32)
     seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if HAS_DROP else tl.full((), 0, tl.uint32)
     rm_u32 = (base_row + r).to(tl.uint32)
-    for j in tl.static_range(4):
+    m_tile = r64 // 128
+    m_sub = (r64 % 128) // 32
+    m_in32 = r64 % 32
+    for j in tl.static_range(GROUPS):
         c0 = base_c + j * 128
         c = c0 + offs
         mask = rmask[:, None] & (c < inter_dim)[None, :]
@@ -433,18 +630,32 @@ def _swiglu_fwd_fp8_drop_kernel(
         uv = tl.load(gu_ptr + r64[:, None] * stride_gu + inter_dim + c[None, :], mask=mask, other=0.0).to(tl.float32)
         sw_bf = ((gv * tl.sigmoid(gv)) * uv).to(out_dt)
         sw_f32 = sw_bf.to(tl.float32)
-        exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(sw_f32), axis=1), FLOOR, FMAX)
-        q = (sw_f32 * inv[:, None]).to(tl.float8e4nv)
-        tl.store(q_ptr + r64[:, None] * inter_dim + c[None, :], q, mask=mask)
-        valid_blk = c0 < inter_dim
-        packed = packed | tl.where(valid_blk, (exp & 0xFF) << (8 * j), 0)
+        if MXFP8:
+            sw_32 = tl.reshape(sw_f32, (ROWS, 4, 32))
+            exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(sw_32), axis=2), FLOOR, FMAX)
+            q = tl.reshape((sw_32 * inv[:, :, None]).to(tl.float8e4nv), (ROWS, 128))
+            tl.store(q_ptr + r64[:, None] * inter_dim + c[None, :], q, mask=mask)
+            exp_u32 = (exp & 0xFF).to(tl.uint32)
+            even, odd = tl.split(tl.reshape(exp_u32, (ROWS, 2, 2)))
+            lo16, hi16 = tl.split(even | (odd << 8))
+            sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
+            g_tile = g * GROUPS + j
+            sf_idx = (m_tile * sf_stride_m + g_tile) * 128 + m_in32 * 4 + m_sub
+            tl.store(sf_i32_ptr + sf_idx, sf_word, mask=rmask & (g_tile < sf_stride_m))
+        else:
+            exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(sw_f32), axis=1), FLOOR, FMAX)
+            q = (sw_f32 * inv[:, None]).to(tl.float8e4nv)
+            tl.store(q_ptr + r64[:, None] * inter_dim + c[None, :], q, mask=mask)
+            valid_blk = c0 < inter_dim
+            packed = packed | tl.where(valid_blk, (exp & 0xFF) << (8 * j), 0)
         if HAS_DROP:
             keep = fmix32_pair_keep_2d(rm_u32, c0, inter_dim, seed_u32, thr_u32, 128, True)
             sw_out = tl.where(keep, sw_f32 * drop_scale, 0.0).to(out_dt)
             tl.store(sw_drop_ptr + r64[:, None] * stride_sw + c[None, :], sw_out, mask=mask)
         else:
             tl.store(sw_drop_ptr + r64[:, None] * stride_sw + c[None, :], sw_bf, mask=mask)
-    tl.store(sf_i32_ptr + r64 * sf_stride_m + g.to(tl.int64) * sf_stride_g, packed, mask=rmask)
+    if not MXFP8:
+        tl.store(sf_i32_ptr + r64 * sf_stride_m + g.to(tl.int64) * sf_stride_g, packed, mask=rmask)
 
 
 def fused_swiglu_fwd_fp8_drop(
@@ -455,48 +666,72 @@ def fused_swiglu_fwd_fp8_drop(
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
     floor: float = 1e-4,
+    backend: str = "deepgemm",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute ``sw = silu(gate)*up`` once, emitting ``(sw_drop, q_fp8, sf_ue8m0)`` directly from registers."""
+    """Compute ``sw = silu(gate)*up`` once, emitting ``(sw_drop, q_fp8, sf)`` directly from registers."""
     rows, two_i = gate_up.shape
     inter = two_i // 2
-    ng = triton.cdiv(inter // 128, 4)
-    m_aligned = (rows + 3) // 4 * 4
     sw_drop = (
         sw_out[:rows]
         if (sw_out is not None and sw_out.shape[0] >= rows and sw_out.shape[1] == inter)
         else torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype)
     )
     q = torch.empty((rows, inter), device=gate_up.device, dtype=torch.float8_e4m3fn)
-    sf_full = torch.empty((ng, m_aligned), device=gate_up.device, dtype=torch.int32)
-    if m_aligned != rows:
-        sf_full[:, rows:].zero_()
-    sf = sf_full.t()[:rows, :]
+    is_mx = backend == "mxfp8"
+    if is_mx:
+        m_pad = ((rows + 127) // 128) * 128
+        k_sf_pad = ((inter // 32 + 3) // 4) * 4
+        sf_u8 = torch.empty((m_pad, k_sf_pad), device=gate_up.device, dtype=torch.uint8)
+        if k_sf_pad != (inter // 32):
+            sf_u8.zero_()
+        elif m_pad != rows:
+            sf_u8[(rows // 128) * 128 :].zero_()
+        sf_arg = sf_u8.view(torch.int32)
+        sf_ret = sf_u8.view(torch.float8_e8m0fnu)
+        rows_blk, groups = 16, 2
+        grid = (triton.cdiv(rows, rows_blk), triton.cdiv(inter // 128, groups))
+        sf_sm, sf_sg = k_sf_pad // 4, 1
+    else:
+        ng = triton.cdiv(inter // 128, 4)
+        m_aligned = (rows + 3) // 4 * 4
+        sf_full = torch.empty((ng, m_aligned), device=gate_up.device, dtype=torch.int32)
+        if m_aligned != rows:
+            sf_full[:, rows:].zero_()
+        sf_arg = sf_full.t()[:rows, :]
+        sf_ret = sf_arg
+        rows_blk, groups = 8, 4
+        grid = (triton.cdiv(rows, rows_blk), ng)
+        sf_sm, sf_sg = sf_arg.stride(0), sf_arg.stride(1)
+    if rows == 0:
+        return sw_drop, q, sf_ret
     has_drop = drop_p > 0.0
     seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, gate_up.device)
-    _swiglu_fwd_fp8_drop_kernel[(triton.cdiv(rows, 8), ng)](
+    _swiglu_fwd_fp8_drop_kernel[grid](
         gate_up,
         sw_drop,
         q,
-        sf,
+        sf_arg,
         seed_ptr,
         rows,
         inter,
         gate_up.stride(0),
         sw_drop.stride(0),
-        sf.stride(0),
-        sf.stride(1),
+        sf_sm,
+        sf_sg,
         int(base_row),
         drop_threshold_u16(drop_p),
         float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
         seed_i,
         HAS_SEED_PTR=has_seed_ptr,
         HAS_DROP=has_drop,
-        ROWS=8,
+        MXFP8=is_mx,
+        ROWS=rows_blk,
+        GROUPS=groups,
         FLOOR=floor,
         FMAX=E4M3_MAX,
         num_warps=4,
     )
-    return sw_drop, q, sf
+    return sw_drop, q, sf_ret
 
 
 def frozen_fp8_mm_nt_prequant(
@@ -506,11 +741,14 @@ def frozen_fp8_mm_nt_prequant(
     *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute DeepGEMM ``x @ W^T`` directly from caller-quantized ``(aq, asf)`` (``1x128`` packed UE8M0)."""
-    dg = _deep_gemm_dense()
-    assert dg is not None and w_fp8.data_nt is not None and w_fp8.sf_nt is not None
+    """Compute ``x @ W^T`` directly from caller-quantized ``(aq, asf)`` (DeepGEMM ``1x128`` or MXFP8 ``1x32``)."""
+    assert w_fp8.data_nt is not None and w_fp8.sf_nt is not None
     if aq.shape[0] == 0:
         return out if out is not None else torch.empty((0, w_fp8.n), device=aq.device, dtype=torch.bfloat16)
+    if w_fp8.backend == "mxfp8":
+        return _mxfp8_mm_nt(aq, asf, w_fp8.data_nt, w_fp8.sf_nt, out=out)
+    dg = _deep_gemm_dense()
+    assert dg is not None
     direct_out = out is not None and out.is_contiguous() and out.dtype == torch.bfloat16
     dst = out if direct_out else torch.empty((aq.shape[0], w_fp8.n), device=aq.device, dtype=torch.bfloat16)
     dg.fp8_gemm_nt((aq, asf), (w_fp8.data_nt, w_fp8.sf_nt), dst)
@@ -550,11 +788,12 @@ def _post_norm_res_pre_norm_fp8_fwd_1pass(
     WRITE_X_MID: tl.constexpr,
     WRITE_DROP: tl.constexpr,
     HAS_DROP: tl.constexpr,
+    MXFP8: tl.constexpr,
     N_BLKS: tl.constexpr,
     FLOOR: tl.constexpr,
     FMAX: tl.constexpr,
 ):
-    """Zero-reshape native-2D ``(N_BLKS, 128)`` sandwich RMSNorm emitting ``1x128`` UE8M0 FP8 and dropped BF16."""
+    """Zero-reshape native-2D ``(N_BLKS, 128)`` sandwich RMSNorm emitting ``1x128`` or ``1x32`` UE8M0 FP8."""
     row = tl.program_id(0).to(tl.int64)
     g = tl.arange(0, N_BLKS)
     cols = g[:, None] * 128 + tl.arange(0, 128)[None, :]
@@ -576,14 +815,29 @@ def _post_norm_res_pre_norm_fp8_fwd_1pass(
     w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     h_dt = ((x_mid * rstd_pre) * (1.0 + w_pre)).to(out_dt)
     h_f32 = tl.where(mask, h_dt.to(tl.float32), 0.0)
-    amax = tl.max(tl.abs(h_f32), axis=1)
-    exp, inv = _ue8m0_exp_and_inv(amax, FLOOR, FMAX)
-    q = (h_f32 * inv[:, None]).to(tl.float8e4nv)
-    tl.store(q_ptr + row * stride_q + cols, q, mask=mask)
-    exp_clean = tl.where(g < (hidden // 128), exp & 0xFF, 0)
-    packed = tl.sum(tl.reshape(exp_clean, (N_BLKS // 4, 4)) << (tl.arange(0, 4)[None, :] * 8), axis=1)
-    go = tl.arange(0, N_BLKS // 4)
-    tl.store(sf_ptr + row * sf_stride_m + go.to(tl.int64) * sf_stride_g, packed, mask=go < ng)
+    if MXFP8:
+        h_32 = tl.reshape(h_f32, (N_BLKS, 4, 32))
+        exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(h_32), axis=2), FLOOR, FMAX)
+        q = tl.reshape((h_32 * inv[:, :, None]).to(tl.float8e4nv), (N_BLKS, 128))
+        tl.store(q_ptr + row * stride_q + cols, q, mask=mask)
+        exp_u32 = (exp & 0xFF).to(tl.uint32)
+        even, odd = tl.split(tl.reshape(exp_u32, (N_BLKS, 2, 2)))
+        lo16, hi16 = tl.split(even | (odd << 8))
+        sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
+        m_tile = row // 128
+        m_sub = (row % 128) // 32
+        m_in32 = row % 32
+        sf_idx = (m_tile * ng + g.to(tl.int64)) * 128 + m_in32 * 4 + m_sub
+        tl.store(sf_ptr + sf_idx, sf_word, mask=g < ng)
+    else:
+        amax = tl.max(tl.abs(h_f32), axis=1)
+        exp, inv = _ue8m0_exp_and_inv(amax, FLOOR, FMAX)
+        q = (h_f32 * inv[:, None]).to(tl.float8e4nv)
+        tl.store(q_ptr + row * stride_q + cols, q, mask=mask)
+        exp_clean = tl.where(g < (hidden // 128), exp & 0xFF, 0)
+        packed = tl.sum(tl.reshape(exp_clean, (N_BLKS // 4, 4)) << (tl.arange(0, 4)[None, :] * 8), axis=1)
+        go = tl.arange(0, N_BLKS // 4)
+        tl.store(sf_ptr + row * sf_stride_m + go.to(tl.int64) * sf_stride_g, packed, mask=go < ng)
     if WRITE_DROP:
         if HAS_DROP:
             seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
@@ -613,26 +867,45 @@ def fused_post_norm_res_pre_norm_fp8_fwd(
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
     floor: float = 1e-4,
+    backend: str = "deepgemm",
 ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute ``(x_mid_or_None, h_q_fp8, h_sf_ue8m0, rstd_post, rstd_pre)`` skipping BF16 ``h_next`` write."""
+    """Compute ``(x_mid_or_None, h_q_fp8, h_sf, rstd_post, rstd_pre)`` skipping BF16 ``h_next`` write."""
     rows, hidden = y.shape
-    ng = triton.cdiv(hidden // 128, 4)
-    m_aligned = (rows + 3) // 4 * 4
     x_mid = (torch.empty_like(y) if x_mid_out is None else x_mid_out) if write_x_mid else y
     q = (
         q_out[:rows]
         if (q_out is not None and q_out.shape[0] >= rows and q_out.shape[1] == hidden)
         else torch.empty((rows, hidden), device=y.device, dtype=torch.float8_e4m3fn)
     )
-    sf_full = torch.empty((ng, m_aligned), device=y.device, dtype=torch.int32)
-    if m_aligned != rows:
-        sf_full[:, rows:].zero_()
-    sf = sf_full.t()[:rows, :]
+    is_mx = backend == "mxfp8"
+    if is_mx:
+        m_pad = ((rows + 127) // 128) * 128
+        k_sf_pad = ((hidden // 32 + 3) // 4) * 4
+        sf_u8 = torch.empty((m_pad, k_sf_pad), device=y.device, dtype=torch.uint8)
+        if k_sf_pad != (hidden // 32):
+            sf_u8.zero_()
+        elif m_pad != rows:
+            sf_u8[(rows // 128) * 128 :].zero_()
+        sf_arg = sf_u8.view(torch.int32)
+        sf_ret = sf_u8.view(torch.float8_e8m0fnu)
+        ng_arg = k_sf_pad // 4
+        sf_sm, sf_sg = 1, 1
+    else:
+        ng_arg = triton.cdiv(hidden // 128, 4)
+        m_aligned = (rows + 3) // 4 * 4
+        sf_full = torch.empty((ng_arg, m_aligned), device=y.device, dtype=torch.int32)
+        if m_aligned != rows:
+            sf_full[:, rows:].zero_()
+        sf_arg = sf_full.t()[:rows, :]
+        sf_ret = sf_arg
+        sf_sm, sf_sg = sf_arg.stride(0), sf_arg.stride(1)
     write_drop = h_next_drop_out is not None
     has_drop = write_drop and drop_p > 0.0
     h_drop = h_next_drop_out if write_drop else y
     rstd_post = torch.empty(rows, device=y.device, dtype=torch.float32)
     rstd_pre = torch.empty(rows, device=y.device, dtype=torch.float32)
+    if rows == 0:
+        return (x_mid if write_x_mid else None), q, sf_ret, rstd_post, rstd_pre
     seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y.device)
     n_blks = max(4, triton.next_power_of_2(triton.cdiv(hidden, 128)))
     _post_norm_res_pre_norm_fp8_fwd_1pass[(rows,)](
@@ -642,18 +915,18 @@ def fused_post_norm_res_pre_norm_fp8_fwd(
         w_pre,
         x_mid,
         q,
-        sf,
+        sf_arg,
         h_drop,
         rstd_post,
         rstd_pre,
         seed_ptr,
         y.stride(0),
         q.stride(0),
-        sf.stride(0),
-        sf.stride(1),
+        sf_sm,
+        sf_sg,
         h_drop.stride(0),
         hidden,
-        ng,
+        ng_arg,
         eps_post,
         eps_pre,
         int(base_row),
@@ -664,12 +937,13 @@ def fused_post_norm_res_pre_norm_fp8_fwd(
         WRITE_X_MID=write_x_mid,
         WRITE_DROP=write_drop,
         HAS_DROP=has_drop,
+        MXFP8=is_mx,
         N_BLKS=n_blks,
         FLOOR=floor,
         FMAX=E4M3_MAX,
         num_warps=8,
     )
-    return (x_mid if write_x_mid else None), q, sf, rstd_post, rstd_pre
+    return (x_mid if write_x_mid else None), q, sf_ret, rstd_post, rstd_pre
 
 
 @triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
@@ -698,11 +972,12 @@ def _attn_sigmoid_gate_fp8_fwd_kernel(
     SAVE_GATE: tl.constexpr,
     WRITE_DROP: tl.constexpr,
     HAS_DROP: tl.constexpr,
+    MXFP8: tl.constexpr,
     ROWS: tl.constexpr,
     FLOOR: tl.constexpr,
     FMAX: tl.constexpr,
 ):
-    """Single-pass ``attn * sigmoid(gate)`` emitting bit-exact ``1x128`` UE8M0 FP8 and ``fmix32``-dropped BF16."""
+    """Single-pass ``attn * sigmoid(gate)`` emitting ``1x128`` or ``1x32`` UE8M0 FP8 and ``fmix32``-dropped BF16."""
     r = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     rmask = r < rows
     r64 = r.to(tl.int64)
@@ -718,6 +993,9 @@ def _attn_sigmoid_gate_fp8_fwd_kernel(
         else tl.full((), 0, tl.uint32)
     )
     rm_u32 = (base_row + r).to(tl.uint32)
+    m_tile = r64 // 128
+    m_sub = (r64 % 128) // 32
+    m_in32 = r64 % 32
     for j in tl.static_range(4):
         c0 = base_c + j * 128
         c = c0 + offs
@@ -728,10 +1006,23 @@ def _attn_sigmoid_gate_fp8_fwd_kernel(
             tl.store(gate_save_ptr + r64[:, None] * stride_gate_save + c[None, :], g_raw, mask=mask)
         gated_bf = (a * tl.sigmoid(g_raw.to(tl.float32))).to(out_dt)
         gated_f32 = gated_bf.to(tl.float32)
-        exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(gated_f32), axis=1), FLOOR, FMAX)
-        q = (gated_f32 * inv[:, None]).to(tl.float8e4nv)
-        tl.store(q_ptr + r64[:, None] * stride_q + c[None, :], q, mask=mask)
-        packed = packed | tl.where(c0 < width, (exp & 0xFF) << (8 * j), 0)
+        if MXFP8:
+            g_32 = tl.reshape(gated_f32, (ROWS, 4, 32))
+            exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(g_32), axis=2), FLOOR, FMAX)
+            q = tl.reshape((g_32 * inv[:, :, None]).to(tl.float8e4nv), (ROWS, 128))
+            tl.store(q_ptr + r64[:, None] * stride_q + c[None, :], q, mask=mask)
+            exp_u32 = (exp & 0xFF).to(tl.uint32)
+            even, odd = tl.split(tl.reshape(exp_u32, (ROWS, 2, 2)))
+            lo16, hi16 = tl.split(even | (odd << 8))
+            sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
+            g_tile = g * 4 + j
+            sf_idx = (m_tile * sf_stride_m + g_tile) * 128 + m_in32 * 4 + m_sub
+            tl.store(sf_ptr + sf_idx, sf_word, mask=rmask & (g_tile < sf_stride_m))
+        else:
+            exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(gated_f32), axis=1), FLOOR, FMAX)
+            q = (gated_f32 * inv[:, None]).to(tl.float8e4nv)
+            tl.store(q_ptr + r64[:, None] * stride_q + c[None, :], q, mask=mask)
+            packed = packed | tl.where(c0 < width, (exp & 0xFF) << (8 * j), 0)
         if WRITE_DROP:
             if HAS_DROP:
                 keep = fmix32_pair_keep_2d(rm_u32, c0, width, seed_u32, thr_u32, 128, True)
@@ -739,7 +1030,8 @@ def _attn_sigmoid_gate_fp8_fwd_kernel(
                 tl.store(drop_out_ptr + r64[:, None] * stride_drop + c[None, :], dropped, mask=mask)
             else:
                 tl.store(drop_out_ptr + r64[:, None] * stride_drop + c[None, :], gated_bf, mask=mask)
-    tl.store(sf_ptr + r64 * sf_stride_m + g.to(tl.int64) * sf_stride_g, packed, mask=rmask)
+    if not MXFP8:
+        tl.store(sf_ptr + r64 * sf_stride_m + g.to(tl.int64) * sf_stride_g, packed, mask=rmask)
 
 
 def fused_attn_sigmoid_gate_fp8_fwd(
@@ -753,21 +1045,39 @@ def fused_attn_sigmoid_gate_fp8_fwd(
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
     floor: float = 1e-4,
+    backend: str = "deepgemm",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Compute ``attn * sigmoid(gate)`` directly into ``(q_fp8, sf_ue8m0, gate_save_or_None)`` + ``drop_out``."""
+    """Compute ``attn * sigmoid(gate)`` directly into ``(q_fp8, sf, gate_save_or_None)`` + ``drop_out``."""
     rows, width = attn_out.shape
     ng = triton.cdiv(width // 128, 4)
-    m_aligned = (rows + 3) // 4 * 4
     q = (
         q_out[:rows]
         if (q_out is not None and q_out.shape[0] >= rows and q_out.shape[1] == width)
         else torch.empty((rows, width), device=attn_out.device, dtype=torch.float8_e4m3fn)
     )
-    sf_full = torch.empty((ng, m_aligned), device=attn_out.device, dtype=torch.int32)
-    if m_aligned != rows:
-        sf_full[:, rows:].zero_()
-    sf = sf_full.t()[:rows, :]
+    is_mx = backend == "mxfp8"
+    if is_mx:
+        m_pad = ((rows + 127) // 128) * 128
+        k_sf_pad = ((width // 32 + 3) // 4) * 4
+        sf_u8 = torch.empty((m_pad, k_sf_pad), device=attn_out.device, dtype=torch.uint8)
+        if k_sf_pad != (width // 32):
+            sf_u8.zero_()
+        elif m_pad != rows:
+            sf_u8[(rows // 128) * 128 :].zero_()
+        sf_arg = sf_u8.view(torch.int32)
+        sf_ret = sf_u8.view(torch.float8_e8m0fnu)
+        sf_sm, sf_sg = k_sf_pad // 4, 1
+    else:
+        m_aligned = (rows + 3) // 4 * 4
+        sf_full = torch.empty((ng, m_aligned), device=attn_out.device, dtype=torch.int32)
+        if m_aligned != rows:
+            sf_full[:, rows:].zero_()
+        sf_arg = sf_full.t()[:rows, :]
+        sf_ret = sf_arg
+        sf_sm, sf_sg = sf_arg.stride(0), sf_arg.stride(1)
     gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
+    if rows == 0:
+        return q, sf_ret, gate_save
     write_drop = drop_out is not None
     has_drop = write_drop and drop_p > 0.0
     gate_save_arg = gate_save if save_gate else attn_out
@@ -778,7 +1088,7 @@ def fused_attn_sigmoid_gate_fp8_fwd(
         gate_view,
         gate_save_arg,
         q,
-        sf,
+        sf_arg,
         drop_arg,
         seed_ptr,
         rows,
@@ -787,8 +1097,8 @@ def fused_attn_sigmoid_gate_fp8_fwd(
         gate_view.stride(0),
         gate_save_arg.stride(0),
         q.stride(0),
-        sf.stride(0),
-        sf.stride(1),
+        sf_sm,
+        sf_sg,
         drop_arg.stride(0),
         int(base_row),
         drop_threshold_u16(drop_p) if has_drop else 0,
@@ -798,12 +1108,205 @@ def fused_attn_sigmoid_gate_fp8_fwd(
         SAVE_GATE=save_gate,
         WRITE_DROP=write_drop,
         HAS_DROP=has_drop,
+        MXFP8=is_mx,
         ROWS=8,
         FLOOR=floor,
         FMAX=E4M3_MAX,
         num_warps=4,
     )
-    return q, sf, gate_save
+    return q, sf_ret, gate_save
+
+
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _attn_sigmoid_gate_fp8_ho_fwd_kernel(
+    attn_ptr,
+    gate_in_ptr,
+    gate_save_ptr,
+    a_o_ptr,
+    q_ptr,
+    sf_ptr,
+    ho_ptr,
+    seed_ptr,
+    rows,
+    width,
+    rank,
+    stride_attn,
+    stride_gate_in,
+    stride_gate_save,
+    stride_ao,
+    stride_q,
+    sf_stride_m,
+    sf_stride_g,
+    stride_ho,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    SAVE_GATE: tl.constexpr,
+    HAS_DROP: tl.constexpr,
+    MXFP8: tl.constexpr,
+    BM: tl.constexpr,
+    R_PAD: tl.constexpr,
+    NG_TOTAL: tl.constexpr,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    """Single-pass ``attn*sigmoid(gate) -> (q_fp8, sf, gate_save, h_o)`` with zero BF16 drop-buffer traffic."""
+    pid_m = tl.program_id(0)
+    r = pid_m * BM + tl.arange(0, BM)
+    rmask = r < rows
+    r64 = r.to(tl.int64)
+    ro = tl.arange(0, R_PAD)
+    rank_mask = ro < rank
+    ro64 = ro.to(tl.int64)
+    offs = tl.arange(0, 128)
+    out_dt = attn_ptr.dtype.element_ty
+    thr_u32 = thresh_u16.to(tl.uint32)
+    seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if HAS_DROP else tl.full((), 0, tl.uint32)
+    rm_u32 = (base_row + r).to(tl.uint32)
+    m_tile = r64 // 128
+    m_sub = (r64 % 128) // 32
+    m_in32 = r64 % 32
+    acc_ho = tl.zeros((BM, R_PAD), dtype=tl.float32)
+    for g in range(NG_TOTAL):
+        base_c = g * 512
+        packed = tl.zeros((BM,), dtype=tl.int32)
+        for j in tl.static_range(4):
+            c0 = base_c + j * 128
+            c = c0 + offs
+            cmask = c < width
+            mask = rmask[:, None] & cmask[None, :]
+            a = tl.load(attn_ptr + r64[:, None] * stride_attn + c[None, :], mask=mask, other=0.0).to(tl.float32)
+            g_raw = tl.load(gate_in_ptr + r64[:, None] * stride_gate_in + c[None, :], mask=mask, other=0.0)
+            if SAVE_GATE:
+                tl.store(gate_save_ptr + r64[:, None] * stride_gate_save + c[None, :], g_raw, mask=mask)
+            gated_bf = (a * tl.sigmoid(g_raw.to(tl.float32))).to(out_dt)
+            gated_f32 = gated_bf.to(tl.float32)
+            if MXFP8:
+                g_32 = tl.reshape(gated_f32, (BM, 4, 32))
+                exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(g_32), axis=2), FLOOR, FMAX)
+                q = tl.reshape((g_32 * inv[:, :, None]).to(tl.float8e4nv), (BM, 128))
+                tl.store(q_ptr + r64[:, None] * stride_q + c[None, :], q, mask=mask)
+                exp_u32 = (exp & 0xFF).to(tl.uint32)
+                even, odd = tl.split(tl.reshape(exp_u32, (BM, 2, 2)))
+                lo16, hi16 = tl.split(even | (odd << 8))
+                sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
+                g_tile = g * 4 + j
+                sf_idx = (m_tile * sf_stride_m + g_tile) * 128 + m_in32 * 4 + m_sub
+                tl.store(sf_ptr + sf_idx, sf_word, mask=rmask & (g_tile < sf_stride_m))
+            else:
+                exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(gated_f32), axis=1), FLOOR, FMAX)
+                q = (gated_f32 * inv[:, None]).to(tl.float8e4nv)
+                tl.store(q_ptr + r64[:, None] * stride_q + c[None, :], q, mask=mask)
+                packed = packed | tl.where(c0 < width, (exp & 0xFF) << (8 * j), 0)
+            if HAS_DROP:
+                keep = fmix32_pair_keep_2d(rm_u32, c0, width, seed_u32, thr_u32, 128, True)
+                dropped = tl.where(keep, gated_f32 * drop_scale, 0.0).to(out_dt)
+            else:
+                dropped = gated_bf
+            ao_tile = tl.load(
+                a_o_ptr + ro64[:, None] * stride_ao + c[None, :],
+                mask=rank_mask[:, None] & cmask[None, :],
+                other=0.0,
+            )
+            acc_ho = tl.dot(dropped, tl.trans(ao_tile), acc_ho)
+        if not MXFP8:
+            tl.store(sf_ptr + r64 * sf_stride_m + g.to(tl.int64) * sf_stride_g, packed, mask=rmask)
+    tl.store(
+        ho_ptr + r64[:, None] * stride_ho + ro64[None, :],
+        acc_ho.to(out_dt),
+        mask=rmask[:, None] & rank_mask[None, :],
+    )
+
+
+def fused_attn_sigmoid_gate_fp8_ho_fwd(
+    attn_out: torch.Tensor,
+    gate_view: torch.Tensor,
+    a_o: torch.Tensor,
+    *,
+    save_gate: bool = True,
+    q_out: torch.Tensor | None = None,
+    drop_p: float = 0.0,
+    drop_seed: int | torch.Tensor = 0,
+    base_row: int = 0,
+    floor: float = 1e-4,
+    backend: str = "deepgemm",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Compute ``attn*sigmoid(gate)`` directly into ``(q_fp8, sf, gate_save, h_o)`` with zero BF16 drop buffer."""
+    rows, width = attn_out.shape
+    rank = a_o.shape[0]
+    ng = triton.cdiv(width // 128, 4)
+    q = (
+        q_out[:rows]
+        if (q_out is not None and q_out.shape[0] >= rows and q_out.shape[1] == width)
+        else torch.empty((rows, width), device=attn_out.device, dtype=torch.float8_e4m3fn)
+    )
+    is_mx = backend == "mxfp8"
+    if is_mx:
+        m_pad = ((rows + 127) // 128) * 128
+        k_sf_pad = ((width // 32 + 3) // 4) * 4
+        sf_u8 = torch.empty((m_pad, k_sf_pad), device=attn_out.device, dtype=torch.uint8)
+        if k_sf_pad != (width // 32):
+            sf_u8.zero_()
+        elif m_pad != rows:
+            sf_u8[(rows // 128) * 128 :].zero_()
+        sf_arg = sf_u8.view(torch.int32)
+        sf_ret = sf_u8.view(torch.float8_e8m0fnu)
+        sf_sm, sf_sg = k_sf_pad // 4, 1
+    else:
+        m_aligned = (rows + 3) // 4 * 4
+        sf_full = torch.empty((ng, m_aligned), device=attn_out.device, dtype=torch.int32)
+        if m_aligned != rows:
+            sf_full[:, rows:].zero_()
+        sf_arg = sf_full.t()[:rows, :]
+        sf_ret = sf_arg
+        sf_sm, sf_sg = sf_arg.stride(0), sf_arg.stride(1)
+    gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
+    ho = torch.empty((rows, rank), device=attn_out.device, dtype=attn_out.dtype)
+    if rows == 0:
+        return q, sf_ret, gate_save, ho
+    has_drop = drop_p > 0.0
+    gate_save_arg = gate_save if save_gate else attn_out
+    seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, attn_out.device)
+    r_pad = max(16, triton.next_power_of_2(rank))
+    _attn_sigmoid_gate_fp8_ho_fwd_kernel[(triton.cdiv(rows, 16),)](
+        attn_out,
+        gate_view,
+        gate_save_arg,
+        a_o,
+        q,
+        sf_arg,
+        ho,
+        seed_ptr,
+        rows,
+        width,
+        rank,
+        attn_out.stride(0),
+        gate_view.stride(0),
+        gate_save_arg.stride(0),
+        a_o.stride(0),
+        q.stride(0),
+        sf_sm,
+        sf_sg,
+        ho.stride(0),
+        int(base_row),
+        drop_threshold_u16(drop_p) if has_drop else 0,
+        float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+        seed_i,
+        HAS_SEED_PTR=has_seed_ptr,
+        SAVE_GATE=save_gate,
+        HAS_DROP=has_drop,
+        MXFP8=is_mx,
+        BM=16,
+        R_PAD=r_pad,
+        NG_TOTAL=ng,
+        FLOOR=floor,
+        FMAX=E4M3_MAX,
+        num_warps=4,
+        num_stages=1,
+    )
+    return q, sf_ret, gate_save, ho
 
 
 def frozen_fp8_mm_nt(
@@ -839,6 +1342,15 @@ def frozen_fp8_mm_nt(
     if not can_fp8:
         assert raw_w is not None, "raw_w required when FP8 path is ineligible"
         return torch.mm(x, raw_w.t(), out=out) if out is not None else torch.mm(x, raw_w.t())
+    if backend == "mxfp8":
+        if w_fp8 is not None and w_fp8.data_nt is not None:
+            wq, wsf = w_fp8.data_nt, w_fp8.sf_nt
+        else:
+            packed = pack_frozen_weight_fp8(raw_w, need_fwd=True, need_bwd=False, backend="mxfp8")
+            assert packed is not None
+            wq, wsf = packed.data_nt, packed.sf_nt
+        aq, asf = cast_1x32_mxfp8_swizzled(x, floor=1e-4)
+        return _mxfp8_mm_nt(aq, asf, wq, wsf, out=out)
     if backend == "deepgemm":
         dg = _deep_gemm_dense()
         n = w_fp8.n if w_fp8 is not None else raw_w.shape[0]
@@ -915,6 +1427,15 @@ def frozen_fp8_mm_nn(
     if not can_fp8:
         assert raw_w is not None, "raw_w required when FP8 path is ineligible"
         return torch.mm(dy, raw_w, out=out) if out is not None else torch.mm(dy, raw_w)
+    if backend == "mxfp8":
+        if w_fp8 is not None and w_fp8.data_nn is not None:
+            wq_kn, wsf = w_fp8.data_nn, w_fp8.sf_nn
+        else:
+            packed = pack_frozen_weight_fp8(raw_w, need_fwd=False, need_bwd=True, backend="mxfp8")
+            assert packed is not None
+            wq_kn, wsf = packed.data_nn, packed.sf_nn
+        aq, asf = cast_1x32_mxfp8_swizzled(dy, floor=0.0)
+        return _mxfp8_mm_nt(aq, asf, wq_kn, wsf, out=out)
     if backend == "deepgemm":
         dg = _deep_gemm_dense()
         k = w_fp8.k if w_fp8 is not None else raw_w.shape[1]
