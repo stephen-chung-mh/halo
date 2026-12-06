@@ -167,6 +167,16 @@ def test_bounded_lru_evicts_payloads_while_preserving_slot_state():
     clear_nvfp4_bwd_cache()
 
 
+def test_nvfp4_non_multiple_of_16_rows_falls_back_to_exact_mm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rule 3(b): non-multiple-of-16 hidden shapes must fall back to exact ``torch.mm`` before NVFP4 quantization."""
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "all")
+    monkeypatch.setattr("halo.kernels.lowp.nvfp4_adjoint.supports_nvfp4_adjoint", lambda _dev: True)
+    dy = torch.randn(20, 64, dtype=torch.bfloat16)
+    w_kn = torch.randn(64, 32, dtype=torch.bfloat16)
+    out = nvfp4_frozen_bwd_mm(dy, w_kn, role="down")
+    assert torch.equal(out, torch.mm(dy, w_kn))
+
+
 def test_non_multiple_of_16_rows_fallback_cleanly():
     """Non-multiple-of-16 hidden test shapes must fall back cleanly when BF16 weights are resident."""
     torch.manual_seed(4)

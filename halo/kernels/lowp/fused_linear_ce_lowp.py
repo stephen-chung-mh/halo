@@ -928,6 +928,11 @@ def lowp_head_ce_and_bwd_chunk(
 
     losses_c = torch.empty(m, device=device, dtype=torch.float32)
     correct_c = torch.empty(m, device=device, dtype=torch.int32) if return_acc else losses_c
+    if m == 0:
+        dx_empty = (
+            dx_out if dx_out is not None else torch.empty((0, hidden_dim), device=device, dtype=torch.bfloat16)
+        )
+        return losses_c, correct_c, dx_empty
     c_target = torch.empty(m, device=device, dtype=torch.float32)
     argmax_idx = torch.empty(m, device=device, dtype=torch.int64)
     c_argmax = torch.empty(m, device=device, dtype=torch.float32)
@@ -1032,8 +1037,16 @@ def lowp_head_ce_and_bwd_chunk(
             num_warps=8,
         )
         if m_pad == m:
-            dx_c = dx_out if dx_out is not None else torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
-            dg.fp8_gemm_nn((q_f8, sf_f8), (plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn), dx_c)
+            direct_dx = dx_out is not None and dx_out.is_contiguous() and dx_out.dtype == torch.bfloat16
+            dx_tmp = (
+                dx_out if direct_dx else torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
+            )
+            dg.fp8_gemm_nn((q_f8, sf_f8), (plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn), dx_tmp)
+            if dx_out is not None and not direct_dx:
+                dx_out.copy_(dx_tmp)
+                dx_c = dx_out
+            else:
+                dx_c = dx_tmp
         else:
             dx_pad = torch.empty((m_pad, hidden_dim), device=device, dtype=torch.bfloat16)
             dg.fp8_gemm_nn((q_f8, sf_f8), (plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn), dx_pad)

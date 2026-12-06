@@ -9,6 +9,7 @@ import logging
 import weakref
 from collections import OrderedDict
 from collections.abc import Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -49,6 +50,7 @@ _const_ring_steps: dict[int, torch.Tensor] = {}
 _graph_ring_step: dict[int, torch.Tensor] = {}
 _cache_max_entries: list[int | None] = [None]
 _warned_modes: set[str] = set()
+_active_graph_captures: list[Nvfp4GraphPhaseTable] = []
 
 
 def _round_up(value: int, multiple: int) -> int:
@@ -469,13 +471,19 @@ def _quant_nvfp4_ptx_delayed_kernel(
 
     prev_amax_i32 = tl.load(ring_ptr + read_idx)
     prev_amax = prev_amax_i32.to(tl.float32, bitcast=True)
-    safe_amax = tl.where((prev_amax > 1e-9) & (prev_amax < 1e30), prev_amax, 1.0)
+    is_valid = (prev_amax > 1e-9) & (prev_amax < 1e30)
+    # Grid-uniform predicated load/store on slot 3: 0 readers when valid, 0 writers when invalid.
+    fb_i32 = tl.load(ring_ptr + 3, mask=~is_valid, other=0)
+    fb_amax = fb_i32.to(tl.float32, bitcast=True)
+    fb_valid = (fb_amax > 1e-9) & (fb_amax < 1e30)
+    safe_amax = tl.where(is_valid, prev_amax, tl.where(fb_valid, fb_amax, 1.0))
     s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
     inv_s_glob = 1.0 / s_glob
 
     if pid_m == 0 and pid_k == 0:
         tl.store(out_s_glob_ptr, s_glob)
         tl.store(ring_ptr + clear_idx, prev_amax_i32 & 0)
+        tl.store(ring_ptr + 3, prev_amax_i32, mask=is_valid)
 
     m_local = tl.arange(0, BLOCK_M)
     m_offs = pid_m * BLOCK_M + m_local
@@ -583,8 +591,6 @@ class _WeightSlotState:
     """Tiny (< 32 B) per-weight metadata surviving bounded-LRU payload eviction across steps."""
 
     owner_ref: weakref.ReferenceType[torch.Tensor]
-    owner_storage: StorageWeakRef
-    src_storage: StorageWeakRef
     owner_version: int
     src_version: int
     weight_global_scale: torch.Tensor
@@ -592,6 +598,8 @@ class _WeightSlotState:
     s_glob_a_buf: torch.Tensor
     ring_step: int = 0
     ring_initialized: bool = False
+    owner_storage: StorageWeakRef | None = None
+    src_storage: StorageWeakRef | None = None
 
 
 @dataclass
@@ -629,19 +637,25 @@ def _storage_owner(tensor: torch.Tensor) -> torch.Tensor:
     return tensor._base if tensor._base is not None else tensor
 
 
+def _version_or_none(tensor: torch.Tensor) -> int | None:
+    return None if tensor.is_inference() else int(tensor._version)
+
+
 def _get_or_init_slot(key: _CacheKey, weight_kn: torch.Tensor, owner: torch.Tensor) -> _WeightSlotState:
-    is_inf = owner.is_inference() or weight_kn.is_inference()
+    owner_ver = _version_or_none(owner)
+    src_ver = _version_or_none(weight_kn)
     owner_sref = StorageWeakRef(owner.untyped_storage())
     src_sref = StorageWeakRef(weight_kn.untyped_storage())
     slot = _slot_state_cache.get(key)
     if (
-        not is_inf
-        and slot is not None
+        slot is not None
+        and owner_ver is not None
+        and src_ver is not None
         and slot.owner_ref() is owner
         and slot.owner_storage == owner_sref
         and slot.src_storage == src_sref
-        and slot.owner_version == owner._version
-        and slot.src_version == weight_kn._version
+        and slot.owner_version == owner_ver
+        and slot.src_version == src_ver
     ):
         return slot
     w_absmax = weight_kn.abs().amax().float().clamp(min=1e-12)
@@ -650,28 +664,32 @@ def _get_or_init_slot(key: _CacheKey, weight_kn: torch.Tensor, owner: torch.Tens
         owner_ref=weakref.ref(owner),
         owner_storage=owner_sref,
         src_storage=src_sref,
-        owner_version=-1 if is_inf else int(owner._version),
-        src_version=-1 if is_inf else int(weight_kn._version),
+        owner_version=(-1 if owner_ver is None else owner_ver),
+        src_version=(-1 if src_ver is None else src_ver),
         weight_global_scale=s_glob_w,
-        amax_ring=torch.zeros((3,), dtype=torch.int32, device=weight_kn.device),
+        amax_ring=torch.zeros((4,), dtype=torch.int32, device=weight_kn.device),
         s_glob_a_buf=torch.empty((), dtype=torch.float32, device=weight_kn.device),
     )
-    if not is_inf:
+    if owner_ver is not None and src_ver is not None:
         _slot_state_cache[key] = slot
     return slot
 
 
 def _is_entry_valid(entry: PackedNvfp4Weight, weight_kn: torch.Tensor, owner: torch.Tensor) -> bool:
-    if owner.is_inference() or weight_kn.is_inference():
+    owner_ver = _version_or_none(owner)
+    src_ver = _version_or_none(weight_kn)
+    q_ver = _version_or_none(entry.q_data)
+    sc_ver = _version_or_none(entry.scales)
+    if owner_ver is None or src_ver is None or q_ver is None or sc_ver is None:
         return False
     return (
         entry.owner_ref() is owner
         and entry.owner_storage == StorageWeakRef(owner.untyped_storage())
         and entry.src_storage == StorageWeakRef(weight_kn.untyped_storage())
-        and entry.owner_version == owner._version
-        and entry.src_version == weight_kn._version
-        and entry.q_data._version == entry.q_version
-        and entry.scales._version == entry.scales_version
+        and entry.owner_version == owner_ver
+        and entry.src_version == src_ver
+        and q_ver == entry.q_version
+        and sc_ver == entry.scales_version
     )
 
 
@@ -684,28 +702,31 @@ def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight:
         _packed_weight_cache.move_to_end(key)
         return entry
 
-    is_inf = owner.is_inference() or weight_kn.is_inference()
     slot = _get_or_init_slot(key, weight_kn, owner)
     limit = _cache_max_entries[0]
     q_u8, scales, s_glob = pack_nvfp4_weight_mse(weight_kn, global_scale=slot.weight_global_scale)
     q_data = q_u8.view(torch.float4_e2m1fn_x2) if hasattr(torch, "float4_e2m1fn_x2") else q_u8
+    owner_ver = _version_or_none(owner)
+    src_ver = _version_or_none(weight_kn)
+    q_ver = _version_or_none(q_data)
+    sc_ver = _version_or_none(scales)
     entry = PackedNvfp4Weight(
         owner_ref=weakref.ref(owner),
         owner_storage=StorageWeakRef(owner.untyped_storage()),
         src_storage=StorageWeakRef(weight_kn.untyped_storage()),
-        owner_version=-1 if is_inf else int(owner._version),
-        src_version=-1 if is_inf else int(weight_kn._version),
+        owner_version=(-1 if owner_ver is None else owner_ver),
+        src_version=(-1 if src_ver is None else src_ver),
         q_data=q_data,
         q_data_t=q_data.t(),
-        q_version=-1 if q_data.is_inference() else int(q_data._version),
+        q_version=(-1 if q_ver is None else q_ver),
         scales=scales,
-        scales_version=-1 if scales.is_inference() else int(scales._version),
+        scales_version=(-1 if sc_ver is None else sc_ver),
         global_scale=s_glob,
         slot=slot,
         k_dim=int(weight_kn.shape[0]),
         n_dim=int(weight_kn.shape[1]),
     )
-    if not is_inf and (limit is None or limit > 0):
+    if (limit is None or limit > 0) and owner_ver is not None and src_ver is not None:
         _packed_weight_cache[key] = entry
         _packed_weight_cache.move_to_end(key)
         if limit is not None:
@@ -763,11 +784,122 @@ def _graph_step_ptr(device: torch.device) -> torch.Tensor:
     return buf
 
 
-def snapshot_nvfp4_rings(device: torch.device) -> tuple[torch.device, list[tuple[_WeightSlotState, torch.Tensor, int, bool]]]:
-    """Snapshot all active delayed-scale rings on ``device`` so CUDA Graph side-stream warmup leaves step state intact."""
+class Nvfp4GraphPhaseTable:
+    """Per-occurrence modulo-3 delayed-scale phase buffer bound to one compiled CUDA Graph backward."""
+
+    _SLAB_LEN = 512
+    _MAX_PHASE_CACHE = 32
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.slots: list[_WeightSlotState] = []
+        self._slabs: list[torch.Tensor] = []
+        self._const_slabs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self._phase_cache: dict[tuple[int, ...], list[torch.Tensor]] = {}
+        self._finalized = False
+
+    def record_occurrence(self, slot: _WeightSlotState) -> torch.Tensor:
+        idx = len(self.slots)
+        slab_idx, offset = divmod(idx, self._SLAB_LEN)
+        while len(self._slabs) <= slab_idx:
+            self._slabs.append(torch.zeros((self._SLAB_LEN,), dtype=torch.int32, device=self.device))
+        self.slots.append(slot)
+        return self._slabs[slab_idx][offset : offset + 1]
+
+    def finalize(self) -> None:
+        if self._finalized:
+            return
+        self._finalized = True
+        n = len(self.slots)
+        if n == 0:
+            return
+        for slab_idx in range(len(self._slabs)):
+            used = min(self._SLAB_LEN, n - slab_idx * self._SLAB_LEN)
+            self._const_slabs.append(
+                (
+                    torch.full((used,), 0, dtype=torch.int32, device=self.device),
+                    torch.full((used,), 1, dtype=torch.int32, device=self.device),
+                    torch.full((used,), 2, dtype=torch.int32, device=self.device),
+                )
+            )
+
+    def prepare_replay(self) -> None:
+        n = len(self.slots)
+        if n == 0:
+            return
+        if not self._finalized:
+            self.finalize()
+        local_step: dict[int, int] = {}
+        phases: list[int] = []
+        for sl in self.slots:
+            sid = id(sl)
+            cur = local_step.get(sid, sl.ring_step)
+            phases.append(cur % 3)
+            local_step[sid] = cur + 1
+        p0 = phases[0]
+        if all(p == p0 for p in phases):
+            for slab_idx, slab in enumerate(self._slabs):
+                used = min(self._SLAB_LEN, n - slab_idx * self._SLAB_LEN)
+                slab[:used].copy_(self._const_slabs[slab_idx][p0])
+            return
+        phase_key = tuple(phases)
+        cached = self._phase_cache.get(phase_key)
+        if cached is not None:
+            for slab, src_dev in zip(self._slabs, cached, strict=True):
+                slab[: src_dev.numel()].copy_(src_dev)
+            return
+        # Build GPU-resident slices once per periodic pattern (zero pinned-host overwrite race).
+        dev_slices: list[torch.Tensor] = []
+        for slab_idx, slab in enumerate(self._slabs):
+            start = slab_idx * self._SLAB_LEN
+            used = min(self._SLAB_LEN, n - start)
+            src_dev = torch.tensor(phases[start : start + used], dtype=torch.int32, device=self.device)
+            slab[:used].copy_(src_dev)
+            dev_slices.append(src_dev)
+        if len(self._phase_cache) < self._MAX_PHASE_CACHE:
+            self._phase_cache[phase_key] = dev_slices
+
+    def commit_replay(self) -> None:
+        for sl in self.slots:
+            sl.ring_step += 1
+
+
+@contextmanager
+def capture_nvfp4_graph_slots(device: torch.device):
+    """Record every delayed NVFP4 slot occurrence touched during CUDA Graph backward capture."""
+    table = Nvfp4GraphPhaseTable(device)
+    _active_graph_captures.append(table)
+    try:
+        yield table
+    finally:
+        _active_graph_captures.pop()
+        table.finalize()
+
+
+def _seed_warmup_slot_to_step0(slot: _WeightSlotState) -> None:
+    """Reset a warmup-initialized slot to step 0 while keeping its most recent measured amax."""
+    vals = [int(v) for v in slot.amax_ring.tolist()]
+    newest = slot.ring_step % 3
+    prev = (slot.ring_step - 1) % 3
+    warm_i32 = 0
+    for idx in (newest, 3, prev, 0):
+        if vals[idx] != 0:
+            warm_i32 = vals[idx]
+            break
+    slot.amax_ring.zero_()
+    slot.amax_ring[0] = warm_i32
+    slot.amax_ring[3] = warm_i32
+    slot.ring_step = 0
+    slot.ring_initialized = True
+
+
+def snapshot_nvfp4_rings(
+    device: torch.device,
+) -> tuple[torch.device, list[tuple[_WeightSlotState, torch.Tensor, int, bool]]]:
+    """Snapshot all delayed-scale rings on ``device`` so graph side-stream warmup preserves state."""
     entries: list[tuple[_WeightSlotState, torch.Tensor, int, bool]] = []
     for slot in _slot_state_cache.values():
-        if slot.amax_ring.device == device and slot.ring_initialized:
+        if slot.amax_ring.device == device:
             entries.append((slot, slot.amax_ring.clone(), slot.ring_step, slot.ring_initialized))
     return (device, entries)
 
@@ -775,21 +907,33 @@ def snapshot_nvfp4_rings(device: torch.device) -> tuple[torch.device, list[tuple
 def restore_nvfp4_rings(
     snapshot: tuple[torch.device, list[tuple[_WeightSlotState, torch.Tensor, int, bool]]],
 ) -> None:
-    """Restore snapshotted delayed-scale rings and align the on-device graph step counter before capture."""
+    """Restore snapshotted delayed-scale rings and seed newly warmup-initialized slots at step 0."""
     device, entries = snapshot
-    if not entries:
-        return
-    base_step = entries[0][2]
+    seen: set[int] = set()
+    first_step: int | None = None
     for slot, ring_copy, step_val, init_val in entries:
-        slot.amax_ring.copy_(ring_copy)
-        slot.ring_step = step_val
-        slot.ring_initialized = init_val
-    # Initialize to (base_step - 1) mod 3 so the first replay's advance_nvfp4_ring_step lands on base_step.
-    _graph_step_ptr(device).fill_((base_step - 1) % 3)
+        seen.add(id(slot))
+        if init_val:
+            slot.amax_ring.copy_(ring_copy)
+            slot.ring_step = step_val
+            slot.ring_initialized = True
+            if first_step is None:
+                first_step = step_val
+        elif slot.ring_initialized:
+            _seed_warmup_slot_to_step0(slot)
+            if first_step is None:
+                first_step = 0
+    for slot in _slot_state_cache.values():
+        if slot.amax_ring.device == device and id(slot) not in seen and slot.ring_initialized:
+            _seed_warmup_slot_to_step0(slot)
+            if first_step is None:
+                first_step = 0
+    if first_step is not None:
+        _graph_step_ptr(device).fill_((first_step - 1) % 3)
 
 
 def advance_nvfp4_ring_step(device: torch.device) -> None:
-    """Advance the on-device modulo-3 delayed-scale ring counter right before a CUDA Graph backward replay."""
+    """Legacy shared-counter advance kept for standalone callers outside ``Nvfp4GraphPhaseTable``."""
     if device.type != "cuda":
         return
     buf = _graph_ring_step.get(device.index or 0)
@@ -851,6 +995,12 @@ def nvfp4_frozen_bwd_mm(
         entry = get_or_pack_nvfp4_weight(weight_kn)
 
     orig_m = m_dim
+    if m_dim == 0:
+        res = torch.empty((0, entry.n_dim), dtype=grad_out.dtype, device=grad_out.device)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
     if m_dim % 16 != 0:
         m_pad16 = _round_up(m_dim, 16)
         g_pad = torch.zeros((m_pad16, k_dim), dtype=grad_out.dtype, device=grad_out.device)
@@ -888,13 +1038,21 @@ def nvfp4_frozen_bwd_mm(
     else:
         if not slot.ring_initialized:
             amax0 = grad_out.abs().amax().float().clamp(min=1e-12)
-            slot.amax_ring[0] = amax0.view(torch.int32)
+            amax0_i32 = amax0.view(torch.int32)
+            slot.amax_ring[0] = amax0_i32
             slot.amax_ring[1] = 0
             slot.amax_ring[2] = 0
+            slot.amax_ring[3] = amax0_i32
             slot.ring_step = 0
             slot.ring_initialized = True
         step = slot.ring_step
-        step_ptr = _graph_step_ptr(grad_out.device) if capturing else _const_step_ptr(grad_out.device, step % 3)
+        if capturing:
+            if _active_graph_captures and _active_graph_captures[-1].device == grad_out.device:
+                step_ptr = _active_graph_captures[-1].record_occurrence(slot)
+            else:
+                step_ptr = _graph_step_ptr(grad_out.device)
+        else:
+            step_ptr = _const_step_ptr(grad_out.device, step % 3)
         use_wide = m_dim >= 4096 and (k_dim // 16) % 16 == 0
         k_grp = 16 if use_wide else 4
         q_warps = 4 if use_wide else 2
@@ -983,7 +1141,13 @@ def prepare_nvfp4_delayed_prequant(
     if m_pad != m_dim or k_sf_pad != (entry.k_dim // 16):
         out_sf.zero_()
     capturing = torch.cuda.is_current_stream_capturing()
-    step_ptr = _graph_step_ptr(device) if capturing else _const_step_ptr(device, slot.ring_step % 3)
+    if capturing:
+        if _active_graph_captures and _active_graph_captures[-1].device == device:
+            step_ptr = _active_graph_captures[-1].record_occurrence(slot)
+        else:
+            step_ptr = _graph_step_ptr(device)
+    else:
+        step_ptr = _const_step_ptr(device, slot.ring_step % 3)
     return Nvfp4DelayedPrequantPlan(
         out_q=out_q,
         out_sf=out_sf,

@@ -14,7 +14,8 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag, env_int, env_str
 from halo.kernels.lowp.nvfp4_adjoint import (
-    advance_nvfp4_ring_step,
+    Nvfp4GraphPhaseTable,
+    capture_nvfp4_graph_slots,
     restore_nvfp4_rings,
     snapshot_nvfp4_rings,
 )
@@ -22,7 +23,18 @@ from halo.kernels.lowp.nvfp4_adjoint import (
 logger = logging.getLogger(__name__)
 
 _GRAD_SLAB_ALIGN_BYTES = 512
+_SEED_HOST_RING_SLOTS = 64
 _active_grad_slabs: weakref.WeakSet[StaticGradSlab] = weakref.WeakSet()
+
+
+def _tensor_version_safe(tensor: torch.Tensor) -> int | None:
+    """Return ``tensor._version`` or ``None`` for ``inference_mode()`` tensors without a counter."""
+    if tensor.is_inference():
+        return None
+    try:
+        return int(tensor._version)
+    except RuntimeError:
+        return None
 
 
 def contiguous_grad_slab_if_exact(shards: Sequence[torch.Tensor]) -> torch.Tensor | None:
@@ -142,12 +154,28 @@ class StaticGradSlab:
                 v.copy_(p.grad)
             p.grad = v
 
-    def detach_params(self) -> None:
-        """Clear ``p.grad`` references pointing into this slab before releasing VRAM."""
+    def detach_params(self, *, preserve_grads: bool = False) -> None:
+        """Detach ``p.grad`` views from this slab; clone live grads when ``preserve_grads=True``."""
         _active_grad_slabs.discard(self)
         for p, v in zip(self.params, self.views, strict=True):
             if p.grad is v:
-                p.grad = None
+                p.grad = v.detach().clone() if preserve_grads else None
+
+
+class _InFlightGuard:
+    """Auto-clears ``runner.in_flight`` if a forward autograd context is GC-ed without backward."""
+
+    def __init__(self, runner: StaticCompiledDecoderGraph, flight_id: int) -> None:
+        self._runner = runner
+        self._flight_id = flight_id
+        self._armed = True
+
+    def disarm(self) -> None:
+        self._armed = False
+
+    def __del__(self) -> None:
+        if self._armed and self._runner._flight_id == self._flight_id:
+            self._runner.in_flight = False
 
 
 class _StaticCompiledDecoderFn(torch.autograd.Function):
@@ -160,11 +188,16 @@ class _StaticCompiledDecoderFn(torch.autograd.Function):
     ) -> torch.Tensor:
         ctx.runner = runner
         ctx.needs_dx_in = bool(ctx.needs_input_grad[0])
-        return runner._replay_forward(hidden_states)
+        out = runner._replay_forward(hidden_states)
+        ctx._in_flight_guard = _InFlightGuard(runner, runner._flight_id)
+        return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
+        guard: _InFlightGuard | None = getattr(ctx, "_in_flight_guard", None)
+        if guard is not None:
+            guard.disarm()
         runner: StaticCompiledDecoderGraph = ctx.runner
         dx_in = runner._replay_backward(grad_out, return_dx_in=ctx.needs_dx_in)
         return dx_in, None, None
@@ -202,10 +235,12 @@ class StaticCompiledDecoderGraph:
         self.overlap_mode = overlap_mode
         self.needs_dx_in = needs_dx_in
         self.in_flight = False
+        self._flight_id = 0
         self._last_cos_ref: weakref.ReferenceType[torch.Tensor] | None = None
         self._last_cos_ver: int | None = None
         self._last_sin_ref: weakref.ReferenceType[torch.Tensor] | None = None
         self._last_sin_ver: int | None = None
+        self._nvfp4_phase_table: Nvfp4GraphPhaseTable | None = None
 
         self.grad_slab = StaticGradSlab(params)
         self.grad_anchor = torch.zeros((1,), device=device, dtype=dtype, requires_grad=True)
@@ -214,9 +249,14 @@ class StaticCompiledDecoderGraph:
         self.static_sin = sin_sample.detach().clone() if sin_sample is not None else None
         self.static_dy = torch.zeros_like(self.static_x)
         self.static_seeds_dev = torch.zeros((num_layers, seeds_per_layer), device=device, dtype=torch.int32)
-        self.static_seeds_host = torch.zeros((num_layers, seeds_per_layer), device="cpu", dtype=torch.int32)
+        # Ring of pinned host slots avoids CPU overwrite races across deeply queued async microbatches.
+        self._seed_host_ring = torch.zeros(
+            (_SEED_HOST_RING_SLOTS, num_layers, seeds_per_layer), device="cpu", dtype=torch.int32
+        )
         if device.type == "cuda":
-            self.static_seeds_host = self.static_seeds_host.pin_memory()
+            self._seed_host_ring = self._seed_host_ring.pin_memory()
+        self._seed_host_idx = 0
+        self.static_seeds_host = self._seed_host_ring[0]
 
         self._pool = torch.cuda.graph_pool_handle() if device.type == "cuda" else None
         self._dw_stream = (
@@ -238,7 +278,8 @@ class StaticCompiledDecoderGraph:
         # Preserve any already-accumulated p.grad (e.g. microbatch 1 of a multi-microbatch step) across capture.
         saved_grads = [p.grad for p in self.grad_slab.params]
         nvfp4_snap = None
-        captured_ok = False
+        nvfp4_restored = False
+        succeeded = False
         try:
             # Flush cached blocks from prior eager step(s) on default stream before side-stream warmup
             # so s_cap reuses freed pages instead of doubling peak_mem_reserved_gib.
@@ -273,7 +314,7 @@ class StaticCompiledDecoderGraph:
             torch.cuda.synchronize(device)
             del s_cap
             restore_nvfp4_rings(nvfp4_snap)
-            nvfp4_snap = None
+            nvfp4_restored = True
             gc.collect()
             torch.cuda.empty_cache()
 
@@ -285,7 +326,9 @@ class StaticCompiledDecoderGraph:
                 h_out, saves_cap = run_fwd_layers(
                     self.static_x, self.static_cos, self.static_sin, self.static_seeds_dev
                 )
-            with torch.cuda.graph(g_bwd, pool=self._pool):
+            with capture_nvfp4_graph_slots(device) as phase_table, torch.cuda.graph(
+                g_bwd, pool=self._pool
+            ):
                 dx_in = run_bwd_layers(
                     self.static_dy,
                     saves_cap,
@@ -300,16 +343,17 @@ class StaticCompiledDecoderGraph:
                     ev_end.record(self._dw_stream)
                     torch.cuda.current_stream(device).wait_event(ev_end)
             torch.cuda.synchronize(device)
-            captured_ok = True
+            succeeded = True
         finally:
-            if nvfp4_snap is not None:
+            if nvfp4_snap is not None and not nvfp4_restored:
                 restore_nvfp4_rings(nvfp4_snap)
-            if not captured_ok:
-                _active_grad_slabs.discard(self.grad_slab)
+            if not succeeded:
+                self.grad_slab.detach_params(preserve_grads=False)
             for p, g in zip(self.grad_slab.params, saved_grads, strict=True):
                 p.grad = g
         self._g_fwd = g_fwd
         self._g_bwd = g_bwd
+        self._nvfp4_phase_table = phase_table
         self._saves_cap = saves_cap
         self.static_h_out = h_out
         self.static_dx_in = dx_in
@@ -321,46 +365,60 @@ class StaticCompiledDecoderGraph:
         seeds_2d: Sequence[Sequence[int]],
     ) -> None:
         if self.static_cos is not None and cos is not None:
-            same_cos = (
-                self._last_cos_ref is not None and self._last_cos_ref() is cos and self._last_cos_ver == cos._version
-            )
-            if not same_cos:
+            cver = _tensor_version_safe(cos)
+            if not (
+                cver is not None
+                and self._last_cos_ref is not None
+                and self._last_cos_ref() is cos
+                and self._last_cos_ver == cver
+            ):
                 self.static_cos.copy_(cos)
-                self._last_cos_ref = weakref.ref(cos)
-                self._last_cos_ver = cos._version
+                self._last_cos_ref = weakref.ref(cos) if cver is not None else None
+                self._last_cos_ver = cver
         if self.static_sin is not None and sin is not None:
-            same_sin = (
-                self._last_sin_ref is not None and self._last_sin_ref() is sin and self._last_sin_ver == sin._version
-            )
-            if not same_sin:
+            sver = _tensor_version_safe(sin)
+            if not (
+                sver is not None
+                and self._last_sin_ref is not None
+                and self._last_sin_ref() is sin
+                and self._last_sin_ver == sver
+            ):
                 self.static_sin.copy_(sin)
-                self._last_sin_ref = weakref.ref(sin)
-                self._last_sin_ver = sin._version
+                self._last_sin_ref = weakref.ref(sin) if sver is not None else None
+                self._last_sin_ver = sver
         if self.seeds_per_layer > 0:
-            self.static_seeds_host.copy_(torch.tensor(seeds_2d, dtype=torch.int32))
-            self.static_seeds_dev.copy_(self.static_seeds_host, non_blocking=self.device.type == "cuda")
+            host_slot = self._seed_host_ring[self._seed_host_idx]
+            self._seed_host_idx = (self._seed_host_idx + 1) % _SEED_HOST_RING_SLOTS
+            self.static_seeds_host = host_slot
+            host_slot.copy_(torch.tensor(seeds_2d, dtype=torch.int32))
+            self.static_seeds_dev.copy_(host_slot, non_blocking=self.device.type == "cuda")
 
     def _replay_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        self._flight_id += 1
         self.in_flight = True
         if hidden_states.data_ptr() != self.static_x.data_ptr():
             self.static_x.copy_(hidden_states.detach())
         if self._g_fwd is not None:
             self._g_fwd.replay()
             assert self.static_h_out is not None
-            return self.static_h_out
+            return self.static_h_out.detach()
         assert self._cpu_fwd is not None
         h_out, saves = self._cpu_fwd(self.static_x, self.static_cos, self.static_sin, self.static_seeds_dev)
         self._saves_cap = saves
         self.static_h_out = h_out
-        return h_out
+        return h_out.detach()
 
     def _replay_backward(self, grad_out: torch.Tensor, *, return_dx_in: bool) -> torch.Tensor | None:
         self.in_flight = False
         self.static_dy.copy_(grad_out.detach())
         self.grad_slab.prepare_for_backward()
         if self._g_bwd is not None:
-            advance_nvfp4_ring_step(self.device)
+            phase_table = self._nvfp4_phase_table
+            if phase_table is not None:
+                phase_table.prepare_replay()
             self._g_bwd.replay()
+            if phase_table is not None:
+                phase_table.commit_replay()
             if return_dx_in and self.static_dx_in is not None:
                 return self.static_dx_in.clone()
             return None
@@ -387,10 +445,11 @@ class StaticCompiledDecoderGraph:
         return _StaticCompiledDecoderFn.apply(hidden_states, self, self.grad_anchor)
 
     def release(self) -> None:
-        """Release CUDA graph executable, private pool references, and static slabs."""
-        self.grad_slab.detach_params()
+        """Release CUDA graph executable, private pool references, and slabs (preserving live grads)."""
+        self.grad_slab.detach_params(preserve_grads=True)
         self._g_fwd = None
         self._g_bwd = None
+        self._nvfp4_phase_table = None
         self._saves_cap = []
         self.static_h_out = None
         self.static_dx_in = None
@@ -405,7 +464,21 @@ class StaticDecoderGraphCache:
         self._key: tuple | None = None
         self._graph: StaticCompiledDecoderGraph | None = None
         self._seen_calls: dict[tuple, int] = {}
+        self._last_seen_key: tuple | None = None
+        self._consecutive_seen: int = 0
         self._failed_keys: set[tuple] = set()
+
+    def observe_key(self, key: tuple) -> None:
+        """Track consecutive shape stability across forwards and block recapture thrash on eviction."""
+        if self._graph is not None and self._key != key:
+            if self._key is not None:
+                self._failed_keys.add(self._key)
+            self.clear()
+        if key != self._last_seen_key:
+            self._last_seen_key = key
+            self._consecutive_seen = 1
+        else:
+            self._consecutive_seen += 1
 
     def get_or_build(
         self,
@@ -416,12 +489,18 @@ class StaticDecoderGraphCache:
             return None
         if self._graph is not None and self._key == key:
             return None if self._graph.in_flight else self._graph
-        seen = self._seen_calls.get(key, 0)
         warmup = static_graph_warmup_calls()
-        if seen < warmup:
-            self._seen_calls[key] = seen + 1
-            return None
+        if self._last_seen_key == key:
+            if self._consecutive_seen <= warmup:
+                return None
+        else:
+            seen = self._seen_calls.get(key, 0)
+            if seen < warmup:
+                self._seen_calls[key] = seen + 1
+                return None
         if self._graph is not None:
+            if self._key is not None:
+                self._failed_keys.add(self._key)
             self.clear()
         try:
             graph = builder()

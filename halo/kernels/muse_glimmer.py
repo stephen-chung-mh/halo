@@ -18,7 +18,11 @@ from halo.kernels.lora_epilogues import (
     stateless_dropout_add_,
     warm_lora_epilogue_kernels,
 )
-from halo.kernels.lowp.frozen_fp8 import _ue8m0_exp_and_inv
+from halo.kernels.lowp.frozen_fp8 import (
+    _ue8m0_exp_and_inv,
+    fused_attn_sigmoid_gate_fp8_fwd,
+    fused_post_norm_res_pre_norm_fp8_fwd,
+)
 from halo.kernels.lowp.nvfp4_adjoint import (
     Nvfp4DelayedPrequantPlan,
     nvfp4_emit_1d_block,
@@ -193,12 +197,17 @@ def _centered_rmsnorm_bwd_dx_1pass(
         clear_idx = (step + 2) % 3
         prev_amax_i32 = tl.load(ring_ptr + read_idx)
         prev_amax = prev_amax_i32.to(tl.float32, bitcast=True)
-        safe_amax = tl.where((prev_amax > 1e-9) & (prev_amax < 1e30), prev_amax, 1.0)
+        is_valid = (prev_amax > 1e-9) & (prev_amax < 1e30)
+        fb_i32 = tl.load(ring_ptr + 3, mask=~is_valid, other=0)
+        fb_amax = fb_i32.to(tl.float32, bitcast=True)
+        fb_valid = (fb_amax > 1e-9) & (fb_amax < 1e30)
+        safe_amax = tl.where(is_valid, prev_amax, tl.where(fb_valid, fb_amax, 1.0))
         s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
         inv_s_glob = 1.0 / s_glob
         if row == 0:
             tl.store(out_s_glob_ptr, s_glob)
             tl.store(ring_ptr + clear_idx, prev_amax_i32 & 0)
+            tl.store(ring_ptr + 3, prev_amax_i32, mask=is_valid)
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden
     rstd = tl.load(rstd_ptr + row)
@@ -2548,10 +2557,10 @@ def warm_muse_glimmer_kernels(
     *,
     lora_rank: int = 64,
 ) -> None:
-    """Compile every Triton kernel in this module once on a 1-token dummy batch at model load."""
+    """Compile every Triton kernel in this module once on a 16-aligned dummy batch at model load."""
     if device.type != "cuda":
         return
-    x = torch.zeros((1, hidden_size), device=device, dtype=dtype)
+    x = torch.zeros((16, hidden_size), device=device, dtype=dtype)
     w = torch.zeros(hidden_size, device=device, dtype=norm_weight_dtype)
     y, rstd = centered_rmsnorm_fwd(x, w, 1e-6)
     centered_rmsnorm_fwd(x, w, 1e-6, drop_out=torch.empty_like(x), drop_p=0.05, drop_seed=1)
@@ -2577,11 +2586,12 @@ def warm_muse_glimmer_kernels(
 
     q_cols = n_q_heads * head_dim
     k_cols = n_kv_heads * head_dim
-    qkvg = torch.zeros((4, q_cols + 2 * k_cols + q_cols), device=device, dtype=dtype)
-    cos_b1 = torch.ones((1, 2, head_dim), device=device, dtype=dtype)
-    sin_b1 = torch.zeros((1, 2, head_dim), device=device, dtype=dtype)
-    cos_b2 = torch.ones((2, 2, head_dim), device=device, dtype=dtype)
-    sin_b2 = torch.zeros((2, 2, head_dim), device=device, dtype=dtype)
+    # Use seq_len=16 so Triton compiles with tt.divisibility=16 matching every canonical training shape.
+    qkvg = torch.zeros((32, q_cols + 2 * k_cols + q_cols), device=device, dtype=dtype)
+    cos_b1 = torch.ones((1, 16, head_dim), device=device, dtype=dtype)
+    sin_b1 = torch.zeros((1, 16, head_dim), device=device, dtype=dtype)
+    cos_b2 = torch.ones((2, 16, head_dim), device=device, dtype=dtype)
+    sin_b2 = torch.zeros((2, 16, head_dim), device=device, dtype=dtype)
     is_blackwell = _is_blackwell(device)
     for c_arg, s_arg in ((cos_b1, sin_b1), (cos_b2, sin_b2), (None, None)):
         qr, kr, vr, q_rs, k_rs = fused_qkv_qk_norm_scale_rope_fwd(
@@ -2589,7 +2599,7 @@ def warm_muse_glimmer_kernels(
             c_arg,
             s_arg,
             batch=2,
-            seq_len=2,
+            seq_len=16,
             n_q_heads=n_q_heads,
             n_kv_heads=n_kv_heads,
             head_dim=head_dim,
@@ -2608,7 +2618,7 @@ def warm_muse_glimmer_kernels(
                     c_arg,
                     s_arg,
                     batch=2,
-                    seq_len=2,
+                    seq_len=16,
                     n_q_heads=n_q_heads,
                     n_kv_heads=n_kv_heads,
                     head_dim=head_dim,
@@ -2621,28 +2631,28 @@ def warm_muse_glimmer_kernels(
                     qr, kr, vr, qr, kr, q_rs, k_rs, c_arg, s_arg, dqkvg, qk_scale=3.87, _force_1tok=True, _force_chunk_h=chunk_h
                 )
 
-    attn_2d = torch.zeros((1, q_cols), device=device, dtype=dtype)
-    qkvg_1 = qkvg[:1]
-    gated, gate_save = fused_attn_sigmoid_gate_fwd(attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=True)
-    fused_attn_sigmoid_gate_fwd(attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=False)
-    o_drop_1 = torch.empty_like(attn_2d)
+    attn_2d = torch.zeros((16, q_cols), device=device, dtype=dtype)
+    qkvg_16 = qkvg[:16]
+    gated, gate_save = fused_attn_sigmoid_gate_fwd(attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], save_gate=True)
+    fused_attn_sigmoid_gate_fwd(attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], save_gate=False)
+    o_drop_16 = torch.empty_like(attn_2d)
     for nw in (8, 16):
         fused_attn_sigmoid_gate_fwd(
-            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=True, drop_out=o_drop_1, drop_p=0.05, drop_seed=1, _num_warps=nw
+            attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], save_gate=True, drop_out=o_drop_16, drop_p=0.05, drop_seed=1, _num_warps=nw
         )
         fused_attn_sigmoid_gate_fwd(
-            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=False, drop_out=o_drop_1, drop_p=0.05, drop_seed=1, _num_warps=nw
+            attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], save_gate=False, drop_out=o_drop_16, drop_p=0.05, drop_seed=1, _num_warps=nw
         )
-    fused_attn_sigmoid_gate_bwd(gated, attn_2d, gate_save, qkvg_1[:, q_cols + 2 * k_cols :], recompute_gated_inplace=True)
+    fused_attn_sigmoid_gate_bwd(gated, attn_2d, gate_save, qkvg_16[:, q_cols + 2 * k_cols :], recompute_gated_inplace=True)
     fused_attn_sigmoid_gate_bwd(
-        gated, attn_2d, gate_save, qkvg_1[:, q_cols + 2 * k_cols :], recompute_gated_inplace=True, drop_p=0.05, drop_seed=1
+        gated, attn_2d, gate_save, qkvg_16[:, q_cols + 2 * k_cols :], recompute_gated_inplace=True, drop_p=0.05, drop_seed=1
     )
     fused_attn_sigmoid_gate_bwd(
-        gated, attn_2d, gate_save, qkvg_1[:, q_cols + 2 * k_cols :], recompute_gated_inplace=False
+        gated, attn_2d, gate_save, qkvg_16[:, q_cols + 2 * k_cols :], recompute_gated_inplace=False
     )
 
-    gu = torch.zeros((4, 2 * inter), device=device, dtype=dtype)
-    dy = torch.zeros((4, inter), device=device, dtype=dtype)
+    gu = torch.zeros((16, 2 * inter), device=device, dtype=dtype)
+    dy = torch.zeros((16, inter), device=device, dtype=dtype)
     fused_swiglu_packed_bwd_with_out(gu[:1], dy[:1], write_swiglu_inplace=True)
     fused_swiglu_packed_bwd_with_out(gu[:1], dy[:1], write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
     fused_swiglu_packed_bwd_with_out(gu[:1], dy[:1], write_swiglu_inplace=False)
@@ -2650,51 +2660,62 @@ def warm_muse_glimmer_kernels(
     fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
     fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=False)
     if not is_blackwell:
-        amax4 = torch.zeros((4,), device=device, dtype=torch.int32)
-        fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1, row_amax_out=amax4)
-        fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, row_amax_out=amax4)
-    replay_dropped_swiglu_(gu[:1], dy[:1], 0.05, 1, 1)
-    expand_swiglu_derivative_(gu[:1], gu[:1].clone(), 1)
+        amax16 = torch.zeros((16,), device=device, dtype=torch.int32)
+        fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1, row_amax_out=amax16)
+        fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, row_amax_out=amax16)
+    replay_dropped_swiglu_(gu, dy, 0.05, 1, 1)
+    expand_swiglu_derivative_(gu, gu.clone(), 1)
     if supports_nvfp4_adjoint(device) and hidden_size % 16 == 0:
-        x16 = torch.zeros((16, hidden_size), device=device, dtype=dtype)
         rstd16 = torch.ones((16,), device=device, dtype=torch.float32)
         k_sf_pad = ((hidden_size // 16 + 3) // 4) * 4
         plan16 = Nvfp4DelayedPrequantPlan(
             out_q=torch.empty((16, hidden_size // 2), device=device, dtype=torch.uint8),
             out_sf=torch.zeros((128, k_sf_pad), device=device, dtype=torch.float8_e4m3fn),
-            ring=torch.zeros((3,), device=device, dtype=torch.int32),
+            ring=torch.zeros((4,), device=device, dtype=torch.int32),
             s_glob_buf=torch.empty((), device=device, dtype=torch.float32),
             step_ptr=torch.zeros((1,), device=device, dtype=torch.int32),
             k_sf_pad=k_sf_pad,
             headroom=16.0,
             advance_step=False,
         )
-        centered_rmsnorm_bwd_dx(x16, x16, w, rstd16, nvfp4_plan=plan16)
-        centered_rmsnorm_bwd_dx(x16, x16, w, rstd16, residual=x16, nvfp4_plan=plan16)
+        centered_rmsnorm_bwd_dx(x, x, w, rstd16, nvfp4_plan=plan16)
+        centered_rmsnorm_bwd_dx(x, x, w, rstd16, residual=x, nvfp4_plan=plan16)
     if is_blackwell and hidden_size <= _MAX_SINGLE_PASS_HIDDEN and hidden_size % 128 == 0:
         seed_dev = torch.ones((), device=device, dtype=torch.int32)
         ng = (hidden_size // 128 + 3) // 4
-        q1 = torch.empty((1, hidden_size), device=device, dtype=torch.float8_e4m3fn)
-        sf1 = torch.zeros((ng, 4), device=device, dtype=torch.int32).t()[:1, :]
+        q16 = torch.empty((16, hidden_size), device=device, dtype=torch.float8_e4m3fn)
+        sf16 = torch.zeros((ng, 16), device=device, dtype=torch.int32).t()[:16, :]
+        x_drop16 = torch.empty_like(x)
         for sd in (1, seed_dev):
             fused_post_norm_res_pre_norm_fwd(
-                x, y, w, 1e-6, w, 1e-6, write_x_mid=True, h_next_drop_out=torch.empty_like(x), drop_p=0.05, drop_seed=sd
+                x, y, w, 1e-6, w, 1e-6, write_x_mid=True, h_next_drop_out=x_drop16, drop_p=0.05, drop_seed=sd
             )
             fused_post_norm_res_pre_norm_fwd(
-                x, y, w, 1e-6, w, 1e-6, write_x_mid=True, fp8_1x128_out=(q1, sf1)
+                x, y, w, 1e-6, w, 1e-6, write_x_mid=True, fp8_1x128_out=(q16, sf16)
             )
             fused_post_norm_res_pre_norm_fwd(
                 x, y, w, 1e-6, w, 1e-6, write_x_mid=True,
-                h_next_drop_out=torch.empty_like(x), drop_p=0.05, drop_seed=sd, fp8_1x128_out=(q1, sf1),
+                h_next_drop_out=x_drop16, drop_p=0.05, drop_seed=sd, fp8_1x128_out=(q16, sf16),
             )
+            fused_post_norm_res_pre_norm_fp8_fwd(
+                x, y, w, 1e-6, w, 1e-6, write_x_mid=True, q_out=q16, h_next_drop_out=x_drop16, drop_p=0.05, drop_seed=sd
+            )
+        if q_cols % 128 == 0:
+            qo16 = torch.empty((16, q_cols), device=device, dtype=torch.float8_e4m3fn)
+            for save_g in (True, False):
+                for sd in (1, seed_dev):
+                    fused_attn_sigmoid_gate_fp8_fwd(
+                        attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], save_gate=save_g,
+                        q_out=qo16, drop_out=o_drop_16, drop_p=0.05, drop_seed=sd,
+                    )
         if hidden_size > 4096 and hidden_size % 512 == 0:
             for sd in (1, seed_dev):
                 seed_i, seed_ptr, has_seed_ptr = split_drop_seed(sd, device)
-                rstd_tmp = torch.empty((1,), device=device, dtype=torch.float32)
+                rstd_tmp = torch.empty((16,), device=device, dtype=torch.float32)
                 for w_drop in (False, True):
-                    _post_norm_res_pre_norm_fwd_tiled_fp8_1x128[(1,)](
-                        x, y, w, w, x, x, x, q1, sf1, rstd_tmp, rstd_tmp, seed_ptr,
-                        x.stride(0), x.stride(0), x.stride(0), q1.stride(0), sf1.stride(0), sf1.stride(1),
+                    _post_norm_res_pre_norm_fwd_tiled_fp8_1x128[(16,)](
+                        x, y, w, w, x, x, x, q16, sf16, rstd_tmp, rstd_tmp, seed_ptr,
+                        x.stride(0), x.stride(0), x.stride(0), q16.stride(0), sf16.stride(0), sf16.stride(1),
                         1e-6, 1e-6, 0, drop_threshold_u16(0.05) if w_drop else 0,
                         float(1.0 / 0.95) if w_drop else 1.0, seed_i,
                         HAS_SEED_PTR=has_seed_ptr, WRITE_H_NEXT_BF16=not w_drop, WRITE_H_NEXT_DROP=w_drop,
@@ -2702,29 +2723,29 @@ def warm_muse_glimmer_kernels(
                     )
     elif not is_blackwell:
         seed_dev = torch.ones((), device=device, dtype=torch.int32)
-        qh1 = torch.empty((1, hidden_size), device=device, dtype=torch.float8_e4m3fn)
-        sh1 = torch.empty((1, 1), device=device, dtype=torch.float32)
-        centered_rmsnorm_bwd_dx(y, x, w, rstd, row_fp8_out=(qh1, sh1))
-        centered_rmsnorm_bwd_dx(y, x, w, rstd, residual=x, row_fp8_out=(qh1, sh1))
+        qh16 = torch.empty((16, hidden_size), device=device, dtype=torch.float8_e4m3fn)
+        sh16 = torch.empty((16, 1), device=device, dtype=torch.float32)
+        centered_rmsnorm_bwd_dx(y, x, w, rstd, row_fp8_out=(qh16, sh16))
+        centered_rmsnorm_bwd_dx(y, x, w, rstd, residual=x, row_fp8_out=(qh16, sh16))
         for sd in (1, seed_dev):
             fused_post_norm_res_pre_norm_fwd(
-                x, y, w, 1e-6, w, 1e-6, write_x_mid=True, row_fp8_out=(qh1, sh1)
+                x, y, w, 1e-6, w, 1e-6, write_x_mid=True, row_fp8_out=(qh16, sh16)
             )
             fused_post_norm_res_pre_norm_fwd(
                 x, y, w, 1e-6, w, 1e-6, write_x_mid=True,
-                h_next_drop_out=torch.empty_like(x), drop_p=0.05, drop_seed=sd, row_fp8_out=(qh1, sh1),
+                h_next_drop_out=torch.empty_like(x), drop_p=0.05, drop_seed=sd, row_fp8_out=(qh16, sh16),
             )
         if q_cols <= _MAX_SINGLE_PASS_HIDDEN:
-            qq1 = torch.empty((1, q_cols), device=device, dtype=torch.float8_e4m3fn)
-            sq1 = torch.empty((1, 1), device=device, dtype=torch.float32)
+            qq16 = torch.empty((16, q_cols), device=device, dtype=torch.float8_e4m3fn)
+            sq16 = torch.empty((16, 1), device=device, dtype=torch.float32)
             for save_g in (True, False):
                 fused_attn_sigmoid_gate_fwd(
-                    attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=save_g, row_fp8_out=(qq1, sq1)
+                    attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], save_gate=save_g, row_fp8_out=(qq16, sq16)
                 )
                 for sd in (1, seed_dev):
                     for w_cnt in (8, 16):
                         fused_attn_sigmoid_gate_fwd(
-                            attn_2d, qkvg_1[:, q_cols + 2 * k_cols :], save_gate=save_g,
-                            drop_out=o_drop_1, drop_p=0.05, drop_seed=sd, row_fp8_out=(qq1, sq1), _num_warps=w_cnt,
+                            attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], save_gate=save_g,
+                            drop_out=o_drop_16, drop_p=0.05, drop_seed=sd, row_fp8_out=(qq16, sq16), _num_warps=w_cnt,
                         )
     warm_lora_epilogue_kernels(device, dtype, hidden_size, q_cols, k_cols, inter, lora_rank=lora_rank)
