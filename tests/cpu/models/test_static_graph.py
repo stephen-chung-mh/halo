@@ -26,8 +26,6 @@ from halo.models.static_graph import (
 )
 from halo.trainers.parallelism.grad_clipping import local_grad_norm_sq
 
-pytestmark = pytest.mark.cpu
-
 
 def test_static_grad_slab_alignment_and_accumulation_modes():
     p1 = nn.Parameter(torch.randn(7, 13, dtype=torch.bfloat16))
@@ -272,3 +270,7 @@ def test_contiguous_grad_slab_norm_matches_exact():
 
     slab.detach_params()
     assert contiguous_grad_slab_if_exact(shards) is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

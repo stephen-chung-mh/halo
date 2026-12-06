@@ -5,12 +5,12 @@ from __future__ import annotations
 import pytest
 import torch.nn as nn
 
-from halo.models.families.muse_glimmer import (
+from halo.models.host_embedding import maybe_offload_frozen_embedding, restore_frozen_embedding
+from halo.models.remat_planner import (
     TIER_ATTN_KEPT_DOWN_EXEMPT,
     TIER_FULL_SAVE,
     resolve_layer_tiers,
 )
-from halo.models.host_embedding import maybe_offload_frozen_embedding, restore_frozen_embedding
 
 
 def test_host_embedding_skips_cpu_trainable_and_small_tables():

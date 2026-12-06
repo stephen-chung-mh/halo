@@ -202,3 +202,7 @@ def test_lora_cache_packing_sync_and_state_dict_clone_on_generic_block(adapter_d
     ptrs = [v.untyped_storage().data_ptr() for v in sd.values() if torch.is_tensor(v)]
     assert all(v.is_contiguous() for v in sd.values() if torch.is_tensor(v))
     assert len(ptrs) == len(set(ptrs))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
