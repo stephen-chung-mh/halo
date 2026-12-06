@@ -506,15 +506,17 @@ def frozen_fp8_mm_nt(
     m, k = x.shape
     min_m_eff = frozen_fp8_min_m() if min_m is None else min_m
     backend = w_fp8.backend if w_fp8 is not None else (frozen_fp8_backend(x.device) if raw_w is not None else None)
+    raw_resident = raw_w is not None and raw_w.untyped_storage().nbytes() > 0
     can_fp8 = (
         backend is not None
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.stride(1) == 1
         and m >= min_m_eff
+        and (backend != "scaled_mm" or m % 16 == 0 or not raw_resident)
         and (
             (w_fp8 is not None and w_fp8.data_nt is not None)
-            or (raw_w is not None and _is_eligible_weight(raw_w, backend))
+            or (raw_resident and _is_eligible_weight(raw_w, backend))
         )
     )
     if not can_fp8:
@@ -538,8 +540,15 @@ def frozen_fp8_mm_nt(
     else:
         wq, ws = cast_rowwise_fp8(raw_w)
         wsf = ws.t().contiguous()
-    aq, asf = cast_rowwise_fp8(x)
-    res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
+    if m % 16 != 0:
+        m_pad = ((m + 15) // 16) * 16
+        x_pad = torch.zeros((m_pad, k), device=x.device, dtype=x.dtype)
+        x_pad[:m].copy_(x)
+        aq, asf = cast_rowwise_fp8(x_pad)
+        res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)[:m]
+    else:
+        aq, asf = cast_rowwise_fp8(x)
+        res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
     if out is not None:
         out.copy_(res)
         return out
@@ -558,15 +567,17 @@ def frozen_fp8_mm_nn(
     m, n = dy.shape
     min_m_eff = frozen_fp8_min_m() if min_m is None else min_m
     backend = w_fp8.backend if w_fp8 is not None else (frozen_fp8_backend(dy.device) if raw_w is not None else None)
+    raw_resident = raw_w is not None and raw_w.untyped_storage().nbytes() > 0
     can_fp8 = (
         backend is not None
         and dy.is_cuda
         and dy.dtype == torch.bfloat16
         and dy.stride(1) == 1
         and m >= min_m_eff
+        and (backend != "scaled_mm" or m % 16 == 0 or not raw_resident)
         and (
             (w_fp8 is not None and w_fp8.data_nn is not None)
-            or (raw_w is not None and _is_eligible_weight(raw_w, backend))
+            or (raw_resident and _is_eligible_weight(raw_w, backend))
         )
     )
     if not can_fp8:
@@ -589,8 +600,15 @@ def frozen_fp8_mm_nn(
         wq_kn, wsf = w_fp8.data_nn, w_fp8.sf_nn
     else:
         wq_kn, wsf = _cast_colwise_transposed_fp8(raw_w)
-    aq, asf = cast_rowwise_fp8(dy)
-    res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
+    if m % 16 != 0:
+        m_pad = ((m + 15) // 16) * 16
+        dy_pad = torch.zeros((m_pad, n), device=dy.device, dtype=dy.dtype)
+        dy_pad[:m].copy_(dy)
+        aq, asf = cast_rowwise_fp8(dy_pad)
+        res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)[:m]
+    else:
+        aq, asf = cast_rowwise_fp8(dy)
+        res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
     if out is not None:
         out.copy_(res)
         return out

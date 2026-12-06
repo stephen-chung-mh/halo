@@ -533,16 +533,19 @@ def _attach_frozen_fp8_packs(
     use_cached = (mode == "all") or (tokens <= 8192)
     tail_rows = tokens % _MLP_TILE_TOKENS
     tile_safe = (tokens <= _MLP_TILE_TOKENS) or (tail_rows == 0) or (tail_rows >= min_m)
+    nvfp4_mode = nvfp4_bwd_mode() if nvfp4_bwd_enabled(device) else "off"
+    align16_required = (backend == "scaled_mm") or (nvfp4_mode != "off")
+    align_safe = (not align16_required) or ((tokens % 16 == 0) and (tail_rows % 16 == 0))
     offload_base = (
         mode == "all"
         and use_cached
         and tokens >= min_m
         and tile_safe
+        and align_safe
         and get_global_world_size() == 1
         and env_flag("HALO_MUSE_GLIMMER_FROZEN_FP8_OFFLOAD_BASE", True)
     )
     need_fwd = mode == "all"
-    nvfp4_mode = nvfp4_bwd_mode() if nvfp4_bwd_enabled(device) else "off"
     nvfp4_qkvg_on = nvfp4_bwd_uses("qkvg", device)
     nvfp4_o_on = nvfp4_bwd_uses("o", device)
     nvfp4_gu_on = nvfp4_bwd_uses("gu", device)

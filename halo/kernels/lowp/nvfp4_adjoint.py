@@ -757,11 +757,12 @@ def nvfp4_frozen_bwd_mm(
         return torch.mm(grad_out, weight_kn, out=out)
 
     m_dim, k_dim = int(grad_out.shape[0]), int(grad_out.shape[1])
+    w_resident = weight_kn is not None and weight_kn.untyped_storage().nbytes() > 0
     if packed is not None:
         if (
             grad_out.dtype != torch.bfloat16
             or grad_out.device != packed.q_data.device
-            or m_dim < 16
+            or ((m_dim < 16 or m_dim % 16 != 0) and w_resident)
             or k_dim != packed.k_dim
             or k_dim < 32
             or k_dim % 32 != 0
@@ -775,7 +776,7 @@ def nvfp4_frozen_bwd_mm(
             grad_out.dtype != torch.bfloat16
             or weight_kn.dtype != torch.bfloat16
             or grad_out.device != weight_kn.device
-            or m_dim < 16
+            or ((m_dim < 16 or m_dim % 16 != 0) and w_resident)
             or k_dim < 32
             or k_dim % 32 != 0
             or n_dim % 16 != 0
@@ -783,7 +784,14 @@ def nvfp4_frozen_bwd_mm(
             return torch.mm(grad_out, weight_kn, out=out)
         entry = get_or_pack_nvfp4_weight(weight_kn)
 
-    if grad_out.stride(1) != 1:
+    orig_m = m_dim
+    if m_dim % 16 != 0:
+        m_pad16 = _round_up(m_dim, 16)
+        g_pad = torch.zeros((m_pad16, k_dim), dtype=grad_out.dtype, device=grad_out.device)
+        g_pad[:m_dim].copy_(grad_out)
+        grad_out = g_pad
+        m_dim = m_pad16
+    elif grad_out.stride(1) != 1:
         grad_out = grad_out.contiguous()
 
     slot = entry.slot
@@ -856,6 +864,8 @@ def nvfp4_frozen_bwd_mm(
         swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
         output_dtype=grad_out.dtype,
     )
+    if orig_m != m_dim:
+        res = res[:orig_m]
     if out is not None:
         out.copy_(res)
         return out
