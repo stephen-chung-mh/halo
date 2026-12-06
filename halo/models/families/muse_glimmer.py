@@ -310,6 +310,8 @@ def _restore_layer_bf16_shadow(layer: nn.Module) -> bool:
     shadow = getattr(layer, _FP8_SHADOW_ATTR, None)
     if shadow is None:
         return False
+    # Release cached GPU FP8 weights before regrowing BF16 storages so restore never peaks at FP8 + BF16.
+    setattr(layer, _FP8_PACK_ATTR, None)
     for st, nbytes, cpu_buf, dev in shadow:
         if st.nbytes() == 0:
             st.resize_(nbytes)
