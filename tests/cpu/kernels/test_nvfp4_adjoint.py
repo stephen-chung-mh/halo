@@ -177,5 +177,15 @@ def test_nvfp4_non_multiple_of_16_rows_falls_back_to_exact_mm(monkeypatch: pytes
     assert torch.equal(out, torch.mm(dy, w_kn))
 
 
+def test_non_multiple_of_16_rows_fallback_cleanly():
+    """Non-multiple-of-16 hidden test shapes must fall back cleanly when BF16 weights are resident."""
+    torch.manual_seed(4)
+    w = torch.randn(64, 32, dtype=torch.bfloat16)
+    with env_pinned("HALO_NVFP4_FROZEN_BWD", "all"):
+        for m in (7, 17, 25, 31):
+            g = torch.randn(m, 64, dtype=torch.bfloat16)
+            assert torch.equal(nvfp4_frozen_bwd_mm(g, w, role="down"), torch.mm(g, w))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

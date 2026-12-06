@@ -155,5 +155,16 @@ def test_scaled_mm_non_multiple_of_16_rows_falls_back_to_exact_mm(monkeypatch: p
     assert torch.equal(dx, torch.mm(dy, w))
 
 
+def test_non_multiple_of_16_fallback_for_hidden_shapes() -> None:
+    """Non-multiple-of-16 hidden test shapes must fall back cleanly to exact BF16 matmul without alignment crashes."""
+    torch.manual_seed(3)
+    w = torch.randn(32, 64, dtype=torch.bfloat16)
+    for m in (7, 17, 25, 31):
+        x = torch.randn(m, 64, dtype=torch.bfloat16)
+        dy = torch.randn(m, 32, dtype=torch.bfloat16)
+        assert torch.equal(frozen_fp8_mm_nt(x, None, w, min_m=1), torch.mm(x, w.t()))
+        assert torch.equal(frozen_fp8_mm_nn(dy, None, w, min_m=1), torch.mm(dy, w))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
