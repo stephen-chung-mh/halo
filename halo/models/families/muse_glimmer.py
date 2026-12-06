@@ -1723,6 +1723,27 @@ def _o_proj_fwd(
     return y_o, h_o
 
 
+def _arena_fp8_alias_if_disjoint(
+    buf: torch.Tensor | None, rows: int, cols: int, live: tuple[torch.Tensor | None, ...]
+) -> torch.Tensor | None:
+    """Return a zero-byte ``float8_e4m3fn`` view inside ``buf`` iff its byte span is disjoint from ``live``."""
+    if buf is None or not buf.is_contiguous() or buf.numel() * buf.element_size() < rows * cols:
+        return None
+    q_start = buf.data_ptr()
+    q_end = q_start + rows * cols
+    for t in live:
+        if t is None or t.numel() == 0:
+            continue
+        t_start = t.data_ptr()
+        if t.ndim == 2 and t.shape[0] > 0:
+            t_span = ((t.shape[0] - 1) * t.stride(0) + t.shape[1] * t.stride(1)) * t.element_size()
+        else:
+            t_span = t.numel() * t.element_size()
+        if q_start < t_start + t_span and t_start < q_end:
+            return None
+    return buf.view(torch.float8_e4m3fn).reshape(-1)[: rows * cols].view(rows, cols)
+
+
 def _post_attn_pre_ff_norm_fwd(
     x_2d: torch.Tensor, y_o: torch.Tensor, binding: _LayerBinding, tokens: int, hidden: int, inter: int,
     mlp_tile: int, tier: int, seed_gu: int | torch.Tensor, shared_gu: bool, keep_x_mid: bool,
@@ -1757,14 +1778,23 @@ def _post_attn_pre_ff_norm_fwd(
     if (
         use_h2_dual
         and not use_gu_aug
+        and tier == TIER_FULL_SAVE
+        and tokens <= 2048
         and h2_tile_safe
         and hidden <= 8192
         and _can_fused_fp8_prequant(binding, "gu", tokens, hidden, x_2d.device, x_2d.dtype)
     ):
+        x_mid_dst = fwd_arena.x_mid if (fwd_arena is not None and not keep_x_mid) else None
+        h2_q_dst = _arena_fp8_alias_if_disjoint(
+            fwd_arena.h2 if fwd_arena is not None else None,
+            tokens,
+            hidden,
+            (x_2d, y_o, x_mid_dst, h2_dual_buf),
+        )
         x_mid, h2_q, h2_sf, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fp8_fwd(
             x_2d, y_o, binding.w_post_attn, binding.eps_post_attn, binding.w_pre_ff, binding.eps_pre_ff,
-            write_x_mid=True, x_mid_out=(fwd_arena.x_mid if (fwd_arena is not None and not keep_x_mid) else None),
-            h_next_drop_out=h2_dual_buf, drop_p=binding.drop_gu, drop_seed=seed_gu,
+            write_x_mid=True, x_mid_out=x_mid_dst,
+            q_out=h2_q_dst, h_next_drop_out=h2_dual_buf, drop_p=binding.drop_gu, drop_seed=seed_gu,
         )
         h2_fp8 = (h2_q, h2_sf)
         h2 = h2_dual_buf
@@ -1796,10 +1826,16 @@ def _post_ff_norm_fwd(
             and fwd_arena.h1_drop_disjoint_from_ydown and not fwd_arena.y_down_disjoint
         )
         next_h1_drop = fwd_arena.h1_drop if next_use_h1_dual else None
-        if next_use_h1_dual and next_fp8_qkvg and x_mid.shape[1] <= 8192:
+        if next_use_h1_dual and next_fp8_qkvg and x_mid.shape[0] <= 2048 and x_mid.shape[1] <= 8192:
+            h1_q_dst = _arena_fp8_alias_if_disjoint(
+                fwd_arena.h1,
+                x_mid.shape[0],
+                x_mid.shape[1],
+                (x_mid, y_down, next_h1_drop, fwd_arena.qkvg),
+            )
             x_out, h1_q, h1_sf, rstd_post_ff, rstd_in_next = fused_post_norm_res_pre_norm_fp8_fwd(
                 x_mid, y_down, binding.w_post_ff, binding.eps_post_ff, next_w_in, next_eps_in,
-                write_x_mid=True, h_next_drop_out=next_h1_drop,
+                write_x_mid=True, q_out=h1_q_dst, h_next_drop_out=next_h1_drop,
                 drop_p=next_drop_qkv, drop_seed=next_seed_q,
             )
             fwd_arena.prefetched_h1 = ((h1_q, h1_sf), next_h1_drop, rstd_in_next)
@@ -1932,10 +1968,18 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             and o_dual_buf is not None
             and _can_fused_fp8_prequant(binding, "o", tokens, q_cols, x_2d.device, dt)
         ):
+            gate_view = qkvg[:, q_cols + 2 * k_cols :]
+            gated_q_dst = _arena_fp8_alias_if_disjoint(
+                fwd_arena.gated_attn if fwd_arena is not None else None,
+                tokens,
+                q_cols,
+                (attn_out_2d, gate_view, o_dual_buf),
+            )
             gated_q, gated_sf, gate_pre = fused_attn_sigmoid_gate_fp8_fwd(
                 attn_out_2d,
-                qkvg[:, q_cols + 2 * k_cols :],
+                gate_view,
                 save_gate=keep_attn,
+                q_out=gated_q_dst,
                 drop_out=o_dual_buf,
                 drop_p=binding.drop_o,
                 drop_seed=seed_o,
@@ -1998,6 +2042,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                     if invert_post_ff
                     else torch.empty((tokens, hidden), device=x.device, dtype=dt)
                 )
+                del h2, h2_in, h2_fp8
                 h_d = torch.empty((tokens, lc.a_d.shape[0]), device=x.device, dtype=dt)
                 tile_s = fwd_arena.sw_rows
                 for t0 in range(0, tokens, tile_s):
@@ -2019,7 +2064,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                         hd_t = fused_drop_mm_fwd(sw_t, lc.a_d, binding.drop_d, seed_d, base_row=t0, inplace_x=True)
                         fused_lora_b_add_(yd_t, hd_t, lc.b_d, binding.lora_d.scaling)
                     h_d[t0:t1].copy_(hd_t)
-                del h2, h2_in, h2_fp8
             else:
                 sw_dst = (
                     fwd_arena.sw_buf[:tokens] if (fwd_arena is not None and fwd_arena.sw_rows >= tokens) else None
@@ -3139,9 +3183,14 @@ def _static_fwd_layer(
         and o_dual_buf is not None
         and _can_fused_fp8_prequant(binding, "o", tokens, q_cols, x.device, dt)
     ):
+        attn_2d = attn_out.reshape(tokens, q_cols)
+        gate_view = qkvg[:, q_cols + 2 * k_cols :]
+        gated_q_dst = _arena_fp8_alias_if_disjoint(
+            fwd_arena.gated_attn, tokens, q_cols, (attn_2d, gate_view, o_dual_buf)
+        )
         gated_q, gated_sf, gate_pre = fused_attn_sigmoid_gate_fp8_fwd(
-            attn_out.reshape(tokens, q_cols), qkvg[:, q_cols + 2 * k_cols :], save_gate=True,
-            drop_out=o_dual_buf, drop_p=binding.drop_o, drop_seed=seed_o,
+            attn_2d, gate_view, save_gate=True,
+            q_out=gated_q_dst, drop_out=o_dual_buf, drop_p=binding.drop_o, drop_seed=seed_o,
         )
         gated_attn = None
         gated_fp8 = (gated_q, gated_sf)

@@ -16,8 +16,8 @@ from halo.env import env_int, env_str
 from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.masked_lora import (
     drop_threshold_u16,
+    fmix32,
     fmix32_pair_keep_2d,
-    fmix32_pair_keep_row,
     resolve_seed_u32,
     split_drop_seed,
 )
@@ -502,36 +502,6 @@ def frozen_fp8_mm_nt_prequant(
     return dst
 
 
-@triton.jit
-def _store_row_fp8_1x128(
-    val_f32,
-    q_ptr,
-    sf_ptr,
-    row,
-    cols,
-    mask,
-    stride_q,
-    sf_stride_m,
-    sf_stride_g,
-    width,
-    ng,
-    BLOCK: tl.constexpr,
-    FLOOR: tl.constexpr,
-    FMAX: tl.constexpr,
-):
-    val_2d = tl.reshape(tl.where(mask, val_f32, 0.0), (BLOCK // 128, 128))
-    amax = tl.max(tl.abs(val_2d), axis=1)
-    exp, inv = _ue8m0_exp_and_inv(amax, FLOOR, FMAX)
-    q_1d = tl.reshape((val_2d * inv[:, None]).to(tl.float8e4nv), (BLOCK,))
-    tl.store(q_ptr + row * stride_q + cols, q_1d, mask=mask)
-    blk_idx = tl.reshape(tl.arange(0, BLOCK // 128), (BLOCK // 512, 4))
-    exp_2d = tl.where(blk_idx < (width // 128), tl.reshape(exp & 0xFF, (BLOCK // 512, 4)), 0)
-    shifts = tl.arange(0, 4)[None, :] * 8
-    packed = tl.sum(exp_2d << shifts, axis=1)
-    g_offs = tl.arange(0, BLOCK // 512)
-    tl.store(sf_ptr + row * sf_stride_m + g_offs.to(tl.int64) * sf_stride_g, packed, mask=g_offs < ng)
-
-
 @triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _post_norm_res_pre_norm_fp8_fwd_1pass(
     res_ptr,
@@ -562,18 +532,18 @@ def _post_norm_res_pre_norm_fp8_fwd_1pass(
     WRITE_X_MID: tl.constexpr,
     WRITE_DROP: tl.constexpr,
     HAS_DROP: tl.constexpr,
-    EVEN_WIDTH: tl.constexpr,
-    BLOCK: tl.constexpr,
+    N_BLKS: tl.constexpr,
     FLOOR: tl.constexpr,
     FMAX: tl.constexpr,
 ):
-    """Register-resident sandwich RMSNorm emitting ``1x128`` UE8M0 FP8 and ``fmix32``-dropped BF16 directly."""
+    """Zero-reshape native-2D ``(N_BLKS, 128)`` sandwich RMSNorm emitting ``1x128`` UE8M0 FP8 and dropped BF16."""
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
+    g = tl.arange(0, N_BLKS)
+    cols = g[:, None] * 128 + tl.arange(0, 128)[None, :]
     mask = cols < hidden
     off = row * stride_row + cols
     y = tl.load(y_ptr + off, mask=mask, other=0.0).to(tl.float32)
-    rstd_post = tl.rsqrt(tl.sum(y * y, axis=0) / hidden + eps_post)
+    rstd_post = tl.rsqrt(tl.sum(y * y) / hidden + eps_post)
     tl.store(rstd_post_ptr + row, rstd_post)
     w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     out_dt = x_mid_ptr.dtype.element_ty
@@ -583,20 +553,26 @@ def _post_norm_res_pre_norm_fp8_fwd_1pass(
     if WRITE_X_MID:
         tl.store(x_mid_ptr + off, x_mid_dt, mask=mask)
     x_mid = x_mid_dt.to(tl.float32)
-    rstd_pre = tl.rsqrt(tl.sum(x_mid * x_mid, axis=0) / hidden + eps_pre)
+    rstd_pre = tl.rsqrt(tl.sum(x_mid * x_mid) / hidden + eps_pre)
     tl.store(rstd_pre_ptr + row, rstd_pre)
     w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     h_dt = ((x_mid * rstd_pre) * (1.0 + w_pre)).to(out_dt)
-    h_f32 = h_dt.to(tl.float32)
-    _store_row_fp8_1x128(
-        h_f32, q_ptr, sf_ptr, row, cols, mask, stride_q, sf_stride_m, sf_stride_g, hidden, ng, BLOCK, FLOOR, FMAX
-    )
+    h_f32 = tl.where(mask, h_dt.to(tl.float32), 0.0)
+    amax = tl.max(tl.abs(h_f32), axis=1)
+    exp, inv = _ue8m0_exp_and_inv(amax, FLOOR, FMAX)
+    q = (h_f32 * inv[:, None]).to(tl.float8e4nv)
+    tl.store(q_ptr + row * stride_q + cols, q, mask=mask)
+    exp_clean = tl.where(g < (hidden // 128), exp & 0xFF, 0)
+    packed = tl.sum(tl.reshape(exp_clean, (N_BLKS // 4, 4)) << (tl.arange(0, 4)[None, :] * 8), axis=1)
+    go = tl.arange(0, N_BLKS // 4)
+    tl.store(sf_ptr + row * sf_stride_m + go.to(tl.int64) * sf_stride_g, packed, mask=go < ng)
     if WRITE_DROP:
         if HAS_DROP:
             seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
-            keep = fmix32_pair_keep_row(
-                base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
-            )
+            pidx = ((base_row + row) * (hidden // 2) + g[:, None] * 64 + tl.arange(0, 64)[None, :]).to(tl.uint32)
+            hv = fmix32(pidx ^ seed_u32)
+            t32 = thresh_u16.to(tl.uint32)
+            keep = tl.interleave((hv & 0xFFFF) >= t32, (hv >> 16) >= t32)
             h_drop_dt = tl.where(keep, h_f32 * drop_scale, 0.0).to(h_drop_ptr.dtype.element_ty)
             tl.store(h_drop_ptr + row * stride_h_drop + cols, h_drop_dt, mask=mask)
         else:
@@ -637,7 +613,7 @@ def fused_post_norm_res_pre_norm_fp8_fwd(
     rstd_post = torch.empty(rows, device=y.device, dtype=torch.float32)
     rstd_pre = torch.empty(rows, device=y.device, dtype=torch.float32)
     seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y.device)
-    block = max(512, triton.next_power_of_2(hidden))
+    n_blks = max(4, triton.next_power_of_2(triton.cdiv(hidden, 128)))
     _post_norm_res_pre_norm_fp8_fwd_1pass[(rows,)](
         residual,
         y,
@@ -667,11 +643,10 @@ def fused_post_norm_res_pre_norm_fp8_fwd(
         WRITE_X_MID=write_x_mid,
         WRITE_DROP=write_drop,
         HAS_DROP=has_drop,
-        EVEN_WIDTH=(hidden % 2 == 0),
-        BLOCK=block,
+        N_BLKS=n_blks,
         FLOOR=floor,
         FMAX=E4M3_MAX,
-        num_warps=(8 if rows <= 2048 else 4),
+        num_warps=8,
     )
     return (x_mid if write_x_mid else None), q, sf, rstd_post, rstd_pre
 
@@ -923,6 +898,7 @@ def frozen_fp8_mm_nn(
         res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)[:m]
     else:
         aq, asf = cast_rowwise_fp8(dy)
+        # Hopper cuBLASLt regresses with out= on wide-K (K=39,936 gate_up bwd); wins on K <= 20,000.
         if out is not None and n <= 20000:
             torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
             return out
