@@ -164,11 +164,3 @@ def multi_tensor_l2_norm_sq(shards: Sequence[Tensor], *, device: torch.device) -
             batch_sum = _launch_batch_l2_sq(tensors[start : start + _MAX_TENSORS_PER_LAUNCH], t_dev).to(device)
             total = batch_sum if total is None else total + batch_sum
     return total if total is not None else torch.zeros((), device=device, dtype=torch.float32)
-
-
-def warm_multi_tensor_norm(device: torch.device, dtype: torch.dtype) -> None:
-    """Compile the multi-tensor L2 squared-norm Triton binary once at load time."""
-    if device.type != "cuda" or dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        return
-    t = torch.zeros((64,), device=device, dtype=dtype)
-    multi_tensor_l2_norm_sq((t,), device=device)

@@ -8,6 +8,7 @@ from peft import LoraConfig, get_peft_model
 from torch import nn
 
 from halo.kernels.lowp.frozen_fp8 import (
+    FrozenFP8Weight,
     apply_frozen_fp8_to_peft_model,
     frozen_fp8_backend,
     frozen_fp8_min_m,
@@ -122,6 +123,36 @@ def test_apply_frozen_fp8_to_non_muse_peft_model_parity_and_merge() -> None:
         y_merged = cand_model(x)
     assert torch.allclose(y_merged, y_ref.detach(), atol=1e-5, rtol=1e-5)
     cand_model.unmerge_adapter()
+
+
+def test_scaled_mm_non_multiple_of_16_rows_falls_back_to_exact_mm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rule 3(b): non-multiple-of-16 hidden shapes must fall back cleanly without invoking Hopper ``_scaled_mm``."""
+    called_scaled = False
+
+    def _forbid_scaled(*_args, **_kwargs):
+        nonlocal called_scaled
+        called_scaled = True
+        raise AssertionError("_scaled_mm must not run when m % 16 != 0")
+
+    monkeypatch.setattr(torch, "_scaled_mm", _forbid_scaled)
+    x = torch.randn(20, 64, dtype=torch.bfloat16)
+    w = torch.randn(32, 64, dtype=torch.bfloat16)
+    dy = torch.randn(20, 32, dtype=torch.bfloat16)
+    fake_pack = FrozenFP8Weight(
+        backend="scaled_mm",
+        data_nt=torch.empty((32, 64), dtype=torch.int8),
+        sf_nt=torch.ones((1, 32), dtype=torch.float32),
+        data_nn=torch.empty((64, 32), dtype=torch.int8),
+        sf_nn=torch.ones((1, 64), dtype=torch.float32),
+        n=32,
+        k=64,
+        version_key=(),
+    )
+    y = frozen_fp8_mm_nt(x, fake_pack, w, min_m=16)
+    dx = frozen_fp8_mm_nn(dy, fake_pack, w, min_m=16)
+    assert not called_scaled
+    assert torch.equal(y, torch.mm(x, w.t()))
+    assert torch.equal(dx, torch.mm(dy, w))
 
 
 def test_non_multiple_of_16_fallback_for_hidden_shapes() -> None:

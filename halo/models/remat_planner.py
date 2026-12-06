@@ -65,7 +65,9 @@ class _ForwardTransientArena:
             if qkvg_end + tokens * hidden <= total_elems
             else None
         )
-        self.prefetched_h1: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor] | None = None
+        self.prefetched_h1: (
+            tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor | None, torch.Tensor] | None
+        ) = None
         self.h1_drop_disjoint_from_ydown = self.h1_drop is not None and qkvg_cols >= hidden
         self.o_aug_cols = o_aug_cols
         gated_start = qkvg_end if gated_after_qkvg else 0

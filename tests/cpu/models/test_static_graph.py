@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
+
 import pytest
 import torch
 from torch import nn
 
 from halo.kernels.lora_epilogues import fused_add_dropout_mm_, fused_drop_mm_fwd, stateless_dropout, stateless_dropout_
+from halo.kernels.lowp.frozen_fp8 import frozen_weight_version_key
+from halo.kernels.lowp.nvfp4_adjoint import (
+    Nvfp4GraphPhaseTable,
+    _seed_warmup_slot_to_step0,
+    _WeightSlotState,
+)
 from halo.kernels.masked_lora import scalar_seed_int, split_drop_seed
 from halo.kernels.muse_glimmer import (
     centered_rmsnorm_bwd_dx,
@@ -318,6 +327,233 @@ def test_update_inputs_refreshes_cos_sin_on_address_reuse():
     assert torch.all(graph.static_cos == 6.0)
     assert torch.all(graph.static_sin == 7.0)
     graph.release()
+
+
+def test_static_grad_slab_detach_preserves_mid_step_grads():
+    """Bug R1: mid-step graph eviction clones live slab grads; post-zero_grad leaves None."""
+    p1 = nn.Parameter(torch.randn(4, 4, dtype=torch.bfloat16))
+    p2 = nn.Parameter(torch.randn(4, 4, dtype=torch.bfloat16))
+    slab = StaticGradSlab([p1, p2])
+    slab.prepare_for_backward()
+    p1.grad.fill_(1.5)
+    p2.grad.fill_(2.5)
+
+    slab.detach_params(preserve_grads=True)
+    assert p1.grad is not None and p1.grad is not slab.views[0]
+    assert p2.grad is not None and p2.grad is not slab.views[1]
+    assert torch.all(p1.grad == 1.5) and torch.all(p2.grad == 2.5)
+    slab.slab.zero_()
+    assert torch.all(p1.grad == 1.5) and torch.all(p2.grad == 2.5)
+
+    slab2 = StaticGradSlab([p1, p2])
+    p1.grad = None
+    p2.grad = None
+    slab2.detach_params(preserve_grads=True)
+    assert p1.grad is None and p2.grad is None
+
+
+def test_static_decoder_graph_cache_h200_4k5_no_recapture_thrash(monkeypatch):
+    """Bug R6: alternating [8192, 8192, 4096] (official H200 4096x5) triggers 0 graph captures."""
+    monkeypatch.setenv("HALO_STATIC_GRAPH_WARMUP_CALLS", "1")
+    cache = StaticDecoderGraphCache()
+    builds = 0
+    w = nn.Parameter(torch.randn(4, 4))
+
+    def builder():
+        nonlocal builds
+        builds += 1
+        return StaticCompiledDecoderGraph(
+            params=[w],
+            x_sample=torch.zeros(1, 2, 4),
+            cos_sample=None,
+            sin_sample=None,
+            num_layers=1,
+            seeds_per_layer=1,
+            overlap_mode="none",
+            needs_dx_in=False,
+            run_fwd_layers=lambda x, c, s, sd: (x @ w.t(), [x]),
+            run_bwd_layers=lambda dy, sv, c, s, sd, ds, ov: None,
+        )
+
+    for _ in range(10):
+        cache.observe_key(("8192",))
+        cache.observe_key(("8192",))
+        cache.observe_key(("4096",))
+        assert cache.get_or_build(("4096",), builder) is None
+    assert builds == 0
+
+    cache2 = StaticDecoderGraphCache()
+    builds2 = 0
+
+    def builder2():
+        nonlocal builds2
+        builds2 += 1
+        return builder()
+
+    for _ in range(10):
+        cache2.observe_key(("2048",))
+        cache2.get_or_build(("2048",), builder2)
+        cache2.observe_key(("2048",))
+        cache2.get_or_build(("2048",), builder2)
+        cache2.observe_key(("1024",))
+        cache2.get_or_build(("1024",), builder2)
+    assert builds2 <= 1
+
+
+def test_static_graph_update_inputs_weakref_beats_aba_reuse():
+    """Bug R7: fresh ephemeral cos/sin tensors always copy even if allocator reuses data_ptr."""
+    w = nn.Parameter(torch.randn(4, 4))
+    cos0 = torch.full((1, 2, 4), 1.0)
+    sin0 = torch.full((1, 2, 4), 2.0)
+    g = StaticCompiledDecoderGraph(
+        params=[w],
+        x_sample=torch.zeros(1, 2, 4),
+        cos_sample=cos0,
+        sin_sample=sin0,
+        num_layers=1,
+        seeds_per_layer=1,
+        overlap_mode="none",
+        needs_dx_in=False,
+        run_fwd_layers=lambda x, c, s, sd: (x @ w.t(), [x]),
+        run_bwd_layers=lambda dy, sv, c, s, sd, ds, ov: None,
+    )
+    for step in range(1, 5):
+        c_tmp = torch.full((1, 2, 4), float(step))
+        s_tmp = torch.full((1, 2, 4), float(step + 10))
+        g.update_inputs(c_tmp, s_tmp, [[step]])
+        assert torch.all(g.static_cos == float(step))
+        assert torch.all(g.static_sin == float(step + 10))
+        del c_tmp, s_tmp
+        gc.collect()
+
+
+def test_static_graph_update_inputs_inference_mode_safe():
+    """Bug R8: inference_mode() cos/sin tensors without _version never raise RuntimeError."""
+    w = nn.Parameter(torch.randn(4, 4))
+    g = StaticCompiledDecoderGraph(
+        params=[w],
+        x_sample=torch.zeros(1, 2, 4),
+        cos_sample=torch.zeros(1, 2, 4),
+        sin_sample=torch.zeros(1, 2, 4),
+        num_layers=1,
+        seeds_per_layer=1,
+        overlap_mode="none",
+        needs_dx_in=False,
+        run_fwd_layers=lambda x, c, s, sd: (x @ w.t(), [x]),
+        run_bwd_layers=lambda dy, sv, c, s, sd, ds, ov: None,
+    )
+    with torch.inference_mode():
+        c_inf = torch.full((1, 2, 4), 3.5)
+        s_inf = torch.full((1, 2, 4), 4.5)
+    g.update_inputs(c_inf, s_inf, [[7]])
+    assert torch.all(g.static_cos == 3.5)
+    assert torch.all(g.static_sin == 4.5)
+
+
+def test_static_graph_in_flight_resets_when_forward_discarded():
+    """Bug R10: discarding forward output without calling .backward() resets runner.in_flight."""
+    w = nn.Parameter(torch.randn(4, 4))
+    g = StaticCompiledDecoderGraph(
+        params=[w],
+        x_sample=torch.zeros(1, 2, 4),
+        cos_sample=None,
+        sin_sample=None,
+        num_layers=1,
+        seeds_per_layer=1,
+        overlap_mode="none",
+        needs_dx_in=False,
+        run_fwd_layers=lambda x, c, s, sd: (x @ w.t(), [x]),
+        run_bwd_layers=lambda dy, sv, c, s, sd, ds, ov: None,
+    )
+    x = torch.randn(1, 2, 4)
+    out = g.apply(x, None, None, [[1]])
+    assert g.in_flight is True
+    del out
+    gc.collect()
+    assert g.in_flight is False
+
+
+def test_static_graph_seed_host_ring_rotates_distinct_slots():
+    """Async pinned seed host ring uses distinct slots across consecutive queued microbatches."""
+    w = nn.Parameter(torch.randn(4, 4))
+    g = StaticCompiledDecoderGraph(
+        params=[w],
+        x_sample=torch.zeros(1, 2, 4),
+        cos_sample=None,
+        sin_sample=None,
+        num_layers=2,
+        seeds_per_layer=2,
+        overlap_mode="none",
+        needs_dx_in=False,
+        run_fwd_layers=lambda x, c, s, sd: (x @ w.t(), [x]),
+        run_bwd_layers=lambda dy, sv, c, s, sd, ds, ov: None,
+    )
+    ptrs = []
+    for step in range(70):
+        g.update_inputs(None, None, [[step, step + 1], [step + 2, step + 3]])
+        ptrs.append(g.static_seeds_host.data_ptr())
+        assert int(g.static_seeds_dev[0, 0].item()) == step
+    assert len(set(ptrs[:64])) == 64
+    assert ptrs[64] == ptrs[0]
+
+
+def test_nvfp4_graph_phase_table_multi_occurrence_and_warmup_reset():
+    """Bug R2-Ext: multi-occurrence tiled slots stay periodic and warmup reset preserves newest amax."""
+    owner = torch.zeros(4)
+    s_attn = _WeightSlotState(
+        owner_ref=weakref.ref(owner),
+        owner_version=0,
+        src_version=0,
+        weight_global_scale=torch.tensor(1.0),
+        amax_ring=torch.tensor([0, 0, 1065353216, 1056964608], dtype=torch.int32),
+        s_glob_a_buf=torch.empty(()),
+        ring_step=2,
+        ring_initialized=True,
+    )
+    s_mlp = _WeightSlotState(
+        owner_ref=weakref.ref(owner),
+        owner_version=0,
+        src_version=0,
+        weight_global_scale=torch.tensor(1.0),
+        amax_ring=torch.zeros((4,), dtype=torch.int32),
+        s_glob_a_buf=torch.empty(()),
+        ring_step=0,
+        ring_initialized=True,
+    )
+    _seed_warmup_slot_to_step0(s_attn)
+    assert s_attn.ring_step == 0 and int(s_attn.amax_ring[0].item()) == 1065353216
+    assert int(s_attn.amax_ring[3].item()) == 1065353216
+
+    tbl = Nvfp4GraphPhaseTable(torch.device("cpu"))
+    p_attn = tbl.record_occurrence(s_attn)
+    p_mlp0 = tbl.record_occurrence(s_mlp)
+    p_mlp1 = tbl.record_occurrence(s_mlp)
+    tbl.finalize()
+
+    expected = [(0, 0, 1), (1, 2, 0), (2, 1, 2), (0, 0, 1)]
+    for exp in expected:
+        tbl.prepare_replay()
+        assert (int(p_attn.item()), int(p_mlp0.item()), int(p_mlp1.item())) == exp
+        tbl.commit_replay()
+    assert len(tbl._phase_cache) == 3
+
+
+def test_frozen_weight_version_key_same_address_rebind_and_inference_mode():
+    """Bug R18: same-address weight.data rebind and inference_mode() tensors never hit stale FP8 packs."""
+    backing = bytearray(128)
+    w = nn.Parameter(torch.frombuffer(backing, dtype=torch.float32).view(8, 4), requires_grad=False)
+    w.fill_(3.0)
+    k0 = frozen_weight_version_key(w)
+    other = torch.frombuffer(backing, dtype=torch.float32).view(8, 4)
+    other.fill_(7.0)
+    w.data = other
+    k1 = frozen_weight_version_key(w)
+    assert k1 != k0
+    with torch.inference_mode():
+        inf_w = w.clone()
+        ki0 = frozen_weight_version_key(inf_w)
+        ki1 = frozen_weight_version_key(inf_w)
+    assert ki0 != ki1
 
 
 if __name__ == "__main__":
