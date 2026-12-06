@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.env import env_flag
 from halo.kernels.lora_epilogues import (
     _is_blackwell,
     fused_add_dropout_mm_,
@@ -49,6 +50,26 @@ __all__ = [
 _MAX_SINGLE_PASS_HIDDEN = 8192
 _ELEM_BLOCK = 2048
 _QK_BLOCK_H = 4
+_PDL_MAX_ROWS = 4096
+_HAS_TRITON_PDL = hasattr(getattr(getattr(tl, "extra", None), "cuda", None), "gdc_wait")
+_pdl_cap_cache: dict[int, bool] = {}
+
+
+def _pdl_launch_kw(device: torch.device, rows: int) -> dict[str, bool]:
+    """Enable SM90+ Triton hardware Programmatic Dependent Launch for short/mid shapes (``rows <= 4096``)."""
+    if (
+        not _HAS_TRITON_PDL
+        or rows > _PDL_MAX_ROWS
+        or device.type != "cuda"
+        or not env_flag("HALO_MUSE_GLIMMER_TRITON_PDL", True)
+    ):
+        return {}
+    idx = device.index or 0
+    ok = _pdl_cap_cache.get(idx)
+    if ok is None:
+        ok = torch.cuda.get_device_capability(device)[0] >= 9
+        _pdl_cap_cache[idx] = ok
+    return {"launch_pdl": True} if ok else {}
 
 
 def _single_pass_block(hidden: int) -> int:
@@ -390,6 +411,7 @@ def centered_rmsnorm_fwd(
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
+            **_pdl_launch_kw(x.device, rows),
         )
         return dst, rstd
     xf = x.float()
@@ -437,6 +459,7 @@ def centered_rmsnorm_recompute(
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
+            **_pdl_launch_kw(x.device, rows),
         )
         return out
     out = (x.float() * rstd.unsqueeze(-1) * (1.0 + weight.float())).to(x.dtype)
@@ -503,6 +526,7 @@ def centered_rmsnorm_bwd_dx(
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=(16 if (hidden > 4096 and (residual is not None or has_dy_add)) else 8),
+            **_pdl_launch_kw(x.device, rows),
         )
         return dx
     dy_eff = dy
@@ -549,6 +573,7 @@ def fused_post_norm_res_fwd(
             eps,
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
+            **_pdl_launch_kw(y.device, rows),
         )
         return out, rstd
     normed, rstd = centered_rmsnorm_fwd(y, weight, eps)
@@ -609,6 +634,7 @@ def fused_post_norm_res_pre_norm_fwd(
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
+            **_pdl_launch_kw(y.device, rows),
         )
         return (x_mid if write_x_mid else None), h_next, rstd_post, rstd_pre
     x_mid, rstd_post = fused_post_norm_res_fwd(residual, y, w_post, eps_post)
@@ -675,6 +701,7 @@ def fused_post_norm_res_pre_norm_recompute(
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=8,
+            **_pdl_launch_kw(y.device, rows),
         )
         return x_mid, (h_next if write_h_next else None)
     x_mid = residual + centered_rmsnorm_recompute(y, w_post, rstd_post)
@@ -743,6 +770,7 @@ def fused_sandwich_bwd(
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             num_warps=(16 if hidden > 4096 else 8),
+            **_pdl_launch_kw(y_o.device, rows),
         )
         return dx_mid, dy_o
     dx_mid = centered_rmsnorm_bwd_dx(
@@ -1209,6 +1237,7 @@ def fused_qkv_qk_norm_scale_rope_fwd(
                 N_KV_HEADS=n_kv_heads,
                 HALF_D=head_dim // 2,
                 num_warps=4,
+                **_pdl_launch_kw(qkvg.device, tokens),
             )
             return q_out, k_out, v_out, q_rstd, k_rstd
         q_blocks = triton.cdiv(n_q_heads, _QK_BLOCK_H)
@@ -1314,6 +1343,7 @@ def fused_qkv_qk_norm_scale_rope_bwd(
                 N_KV_HEADS=n_kv_heads,
                 HALF_D=head_dim // 2,
                 num_warps=8,
+                **_pdl_launch_kw(dqkvg.device, tokens),
             )
             return
         q_blocks = triton.cdiv(n_q_heads, _QK_BLOCK_H)
@@ -1517,6 +1547,7 @@ def fused_attn_sigmoid_gate_fwd(
             EVEN_WIDTH=(width % 2 == 0),
             BLOCK=blk,
             num_warps=warps,
+            **_pdl_launch_kw(attn_out.device, rows),
         )
         return gated, gate_save
     if save_gate:
@@ -1567,6 +1598,7 @@ def fused_attn_sigmoid_gate_bwd(
             EVEN_WIDTH=(width % 2 == 0),
             BLOCK=blk,
             num_warps=8,
+            **_pdl_launch_kw(attn_out.device, rows),
         )
         return d_attn
     sig = torch.sigmoid(gate_pre.float())
@@ -1783,6 +1815,7 @@ def fused_swiglu_packed_bwd_with_out(
                 BLOCK_N=1024,
                 BLOCK_M=4,
                 num_warps=4,
+                **_pdl_launch_kw(gate_up.device, rows),
             )
             return d_gate_up
         grid = (rows, triton.cdiv(inter, _ELEM_BLOCK))

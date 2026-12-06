@@ -291,6 +291,7 @@ class TileOffloadSession:
             self._host_tiles = range(start, self.n_tiles)
         self._layer_host_tiles: dict[int, range | tuple[int, ...]] = {}
         self._gpu_stage: tuple[torch.Tensor, ...] = ()
+        self._gpu_consumed: tuple[torch.cuda.Event, ...] | None = None
         self._next_writer_slot: int | None = None
         all_host = len(self._host_tiles) == self.n_tiles
         self._resident_count = min(2, self.n_tiles) if keep_terminal_tiles and all_host else 0
@@ -466,11 +467,16 @@ class TileOffloadSession:
         t0 = tile_idx * self.tile_rows
         return min(self.tile_rows, self.tokens - t0)
 
+    def _backward_slot(self, layer_idx: int, tile_idx: int) -> int:
+        if tile_idx == 3 and len(self._slot_keys) == 3 and not self.replays_tile(tile_idx, layer_idx):
+            return 2
+        return tile_idx & 1
+
     def _enqueue_h2d(self, layer_idx: int, tile_idx: int) -> None:
         if self.replays_tile(tile_idx, layer_idx):
             return
         key = (layer_idx, tile_idx)
-        slot = tile_idx & 1
+        slot = self._backward_slot(layer_idx, tile_idx)
         if self._slot_keys[slot] == key or layer_idx not in self._layer_slabs:
             return
         rows = self._tile_rows_for(tile_idx)
@@ -511,9 +517,12 @@ class TileOffloadSession:
     def start_backward_prefetch(self) -> None:
         """Called at decoder exit so the first offloaded tiles stream H2D behind the LM head + CE."""
         if self._next_writer_slot is not None:
-            # record_stream above keeps the extra storage safe until its final outgoing copy completes.
-            self._gpu_stage = self._gpu_stage[:2]
+            # The copy stream retains the forward writer order. Give its third slot a backward reader event.
             self._next_writer_slot = None
+            self._slot_keys.append(None)
+            self._last_restore.append(None)
+            if self.device.type == "cuda":
+                self._gpu_consumed = (*self._gpu_consumed, torch.cuda.Event())
         if not self._layer_slabs:
             return
         if self._resident_layer is not None and any(
@@ -524,9 +533,8 @@ class TileOffloadSession:
                 return
         if self.device.type == "cuda":
             main_stream = torch.cuda.current_stream(self.device)
-            # Ensure both staging slots are free from any final forward compute before H2D overwrites them.
-            self._gpu_consumed[0].record(main_stream)
-            self._gpu_consumed[1].record(main_stream)
+            for consumed in self._gpu_consumed:
+                consumed.record(main_stream)
             if self._resident_layer is not None:
                 for slot in range(self._resident_count):
                     self._h2d_events[self._resident_layer, slot] = self._gpu_consumed[slot]
@@ -549,16 +557,18 @@ class TileOffloadSession:
             ready = self._h2d_events.get((layer_idx, tile_idx))
             if ready is not None:
                 torch.cuda.current_stream(self.device).wait_event(ready)
-        return self._gpu_stage[tile_idx & 1][:rows]
+        return self._gpu_stage[self._backward_slot(layer_idx, tile_idx)][:rows]
 
     def release_bwd_tile(self, layer_idx: int, tile_idx: int, *, next_slot_free: bool = False) -> None:
         """Record consumption of ``gpu_stage[slot]`` and prefetch the next tile in backward order."""
-        slot = tile_idx & 1
+        slot = self._backward_slot(layer_idx, tile_idx)
         if self.device.type == "cuda":
             self._gpu_consumed[slot].record(torch.cuda.current_stream(self.device))
         if next_slot_free and tile_idx + 4 == self.n_tiles and not self.replays_tile(tile_idx + 3, layer_idx):
-            # The resident tile can prefetch across layers after the other slot queues its nearer reader.
-            return
+            if len(self._slot_keys) == 2:
+                return
+            # Slot 2 can take the terminal restore while slot 1 still holds this layer's next reader.
+            self._enqueue_h2d(layer_idx, tile_idx + 3)
         self._prefetch_next_for_slot(layer_idx, tile_idx, skip_same_layer=next_slot_free)
 
     def prefetch_after_resident_tile(self, layer_idx: int, tile_idx: int) -> None:
@@ -607,7 +617,7 @@ class TileOffloadSession:
             if self._compute_stream is not None:
                 # Cover both the last compute reader and any copies queued by an abandoned forward.
                 self.pool.copy_stream.wait_stream(self._compute_stream)
-                for consumed in self.pool._gpu_consumed or ():
+                for consumed in self._gpu_consumed or ():
                     self.pool.copy_stream.wait_event(consumed)
             self.pool.return_stage()
             self._owns_stage = False

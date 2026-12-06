@@ -404,5 +404,6 @@ def _available_activation_bytes(
         base_margin = max(_COMPACT_MIN_HEADROOM_BYTES, int(total * _COMPACT_HEADROOM_FRACTION))
     else:
         base_margin = max(_MIN_HEADROOM_BYTES, int(total * _HEADROOM_FRACTION))
-    headroom = base_margin + ce_scratch + attn_bwd_scratch + mlp_tile_scratch
+    # CE head, attention backward, and MLP tile backward are strictly time-disjoint phases.
+    headroom = base_margin + max(ce_scratch, attn_bwd_scratch, mlp_tile_scratch)
     return max(0, total - allocated - headroom)
