@@ -893,13 +893,312 @@ def test_dual_output_post_norm_res_pre_norm_and_arena_h2_drop_layout():
     torch.testing.assert_close(r2_dual, r2_ref, atol=0.0, rtol=0.0)
     torch.testing.assert_close(drop_out, drop_ref, atol=0.0, rtol=0.0)
 
-    # Verify h2_drop_full sits strictly past sw_buf[:mlp_tile] at 16k-equivalent geometry (inter == 3 * hidden).
+    # Verify h2_drop_full sits strictly past sw_buf[:mlp_tile] at 16k-equivalent geometry (inter == 3 * hidden),
+    # and o_drop_buf is disjoint from gated_aug when W_o_aug and W_gu_aug borders are active.
     arena = muse_glimmer._ForwardTransientArena(
-        tokens=16, hidden=8, q_cols=8, qkvg_cols=16, inter=24, sw_rows=16, device=torch.device("cpu"), dtype=torch.bfloat16
+        tokens=16,
+        hidden=8,
+        q_cols=6,
+        qkvg_cols=16,
+        inter=24,
+        sw_rows=16,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gu_aug_cols=4,
+        o_aug_cols=2,
     )
     assert arena.h2_drop_full is not None and arena.h2_drop_full.shape == (16, 8)
     sw_tile_end = arena.sw_buf.storage_offset() + 8 * 24
     assert arena.h2_drop_full.storage_offset() >= sw_tile_end
+    assert arena.o_drop_buf is not None and arena.o_drop_buf.shape == (16, 6)
+    assert arena.o_drop_buf.storage_offset() >= arena.gated_aug.storage_offset() + arena.gated_aug.numel()
+
+
+def test_strided_sandwich_bwd_and_dual_h2_drop_with_w_aug():
+    torch.manual_seed(17)
+    rows, hidden, pad = 12, 64, 16
+    dh2_aug = torch.randn(rows, hidden + pad, dtype=torch.bfloat16)
+    dh2_strided = dh2_aug[:, :hidden]
+    assert not dh2_strided.is_contiguous()
+    dx_res = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    x_mid = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    y_o = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    w_pre = torch.randn(hidden, dtype=torch.bfloat16) * 0.1
+    w_post = torch.randn(hidden, dtype=torch.bfloat16) * 0.1
+    rstd_pre = torch.rand(rows, dtype=torch.float32) + 0.5
+    rstd_post = torch.rand(rows, dtype=torch.float32) + 0.5
+    dx_ref, dyo_ref = muse_glimmer.fused_sandwich_bwd(
+        dh2_strided.contiguous(), dx_res, x_mid, y_o, w_pre, rstd_pre, w_post, rstd_post
+    )
+    dx_str, dyo_str = muse_glimmer.fused_sandwich_bwd(
+        dh2_strided, dx_res, x_mid, y_o, w_pre, rstd_pre, w_post, rstd_post
+    )
+    torch.testing.assert_close(dx_str, dx_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(dyo_str, dyo_ref, atol=0.0, rtol=0.0)
+
+
+def test_interlayer_forward_sandwich_and_save_tier1_lora_h_false(monkeypatch):
+    monkeypatch.setattr(muse_glimmer, "_force_w_aug_override", True)
+    ref_model = _build_peft_tiny_model(lora_dropout=0.25)
+    fus_model = copy.deepcopy(ref_model)
+    ref_layers = ref_model.base_model.model.model.language_model.layers
+    fus_layers = fus_model.base_model.model.model.language_model.layers
+    hidden = ref_model.config.text_config.hidden_size
+    seq_len = 16
+    pos_ids = torch.arange(seq_len).unsqueeze(0)
+    seeds = [(11, 11, 11, 23, 31, 31, 41), (13, 13, 13, 29, 37, 37, 43)]
+
+    torch.manual_seed(77)
+    xr = torch.randn(1, seq_len, hidden, requires_grad=True)
+    xf = xr.detach().clone().requires_grad_(True)
+    pos_emb = ref_model.base_model.model.model.language_model.rotary_emb(xr, pos_ids)
+
+    hr = xr
+    for idx, layer in enumerate(ref_layers[:2]):
+        hr = _eager_layer_with_stateless_dropout(layer, hr, pos_emb, _reference_attn_callable, 0.25, seeds[idx])
+
+    bindings = [muse_glimmer._bind_layer(layer, torch.float32) for layer in fus_layers[:2]]
+    assert all(b is not None for b in bindings)
+    muse_glimmer._sync_lora_caches(b.lora_cache for b in bindings)
+    b0 = bindings[0]
+    q_cols = b0.n_q_heads * b0.head_dim
+    k_cols = b0.n_kv_heads * b0.head_dim
+    arena = muse_glimmer._ForwardTransientArena(
+        tokens=seq_len,
+        hidden=hidden,
+        q_cols=q_cols,
+        qkvg_cols=2 * q_cols + 2 * k_cols,
+        inter=b0.inter_dim,
+        sw_rows=8,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        gu_aug_cols=b0.lora_cache.gu_aug_cols,
+        o_aug_cols=b0.lora_cache.o_aug_cols,
+    )
+    hf = xf
+    for idx, b in enumerate(bindings):
+        nb = bindings[idx + 1] if idx + 1 < len(bindings) else None
+        ns = seeds[idx + 1] if idx + 1 < len(bindings) else None
+        next_in = (nb.w_in, nb.eps_in, ns[0], nb.drop_qkv, True) if nb is not None else None
+        hf = muse_glimmer._MuseGlimmerFusedLayerFn.apply(
+            hf,
+            b.lora_q.a, b.lora_q.b, b.lora_k.a, b.lora_k.b, b.lora_v.a, b.lora_v.b,
+            b.lora_o.a, b.lora_o.b, b.lora_g.a, b.lora_g.b, b.lora_u.a, b.lora_u.b,
+            b.lora_d.a, b.lora_d.b,
+            pos_emb[0], pos_emb[1], b, _reference_attn_callable,
+            TIER_ATTN_KEPT_DOWN_EXEMPT, 8, seeds[idx], None, idx, False,
+            idx == 0, arena, False, (), False, False, next_in,
+        )
+    assert arena.prefetched_h1 is None
+    # Verify real-ratio 32k arena (inter == 3*hidden, sw_rows == tokens//4) drops disjoint y_down bloat,
+    # and 16k-ratio arena (sw_rows == tokens) exposes disjoint h1_drop for inter-layer dual-output fusion.
+    arena_32k_ratio = muse_glimmer._ForwardTransientArena(
+        tokens=32,
+        hidden=64,
+        q_cols=40,
+        qkvg_cols=84,
+        inter=192,
+        sw_rows=8,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gu_aug_cols=8,
+        o_aug_cols=4,
+    )
+    assert not arena_32k_ratio.y_down_disjoint
+    arena_16k_ratio = muse_glimmer._ForwardTransientArena(
+        tokens=16,
+        hidden=64,
+        q_cols=40,
+        qkvg_cols=84,
+        inter=192,
+        sw_rows=16,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gu_aug_cols=8,
+        o_aug_cols=4,
+    )
+    assert not arena_16k_ratio.y_down_disjoint and arena_16k_ratio.h1_drop_disjoint_from_ydown
+    torch.testing.assert_close(hf, hr, atol=1e-4, rtol=1e-4)
+    go = torch.randn_like(hr)
+    hr.backward(go)
+    hf.backward(go)
+    torch.testing.assert_close(xf.grad, xr.grad, atol=2e-4, rtol=2e-4)
+    for (nr, pr), (nf, pf) in zip(
+        ref_layers[:2].named_parameters(), fus_layers[:2].named_parameters(), strict=True
+    ):
+        if pr.requires_grad:
+            torch.testing.assert_close(pf.grad, pr.grad, atol=5e-4, rtol=5e-4, msg=lambda m: f"{nf}: {m}")
+
+    # Verify save_tier1_lora_h=False reduces Tier-1 cost by exact 3 * bytes_r per layer.
+    t_with = muse_glimmer.used_tier_bytes(
+        [TIER_ATTN_KEPT_DOWN_EXEMPT] * 4,
+        ["sliding_attention"] * 4,
+        tokens=1024,
+        hidden_size=64,
+        q_dim=64,
+        kv_dim=16,
+        inter_dim=128,
+        n_q_heads=4,
+        element_size=2,
+        lora_rank=16,
+        save_tier1_lora_h=True,
+    )
+    t_without = muse_glimmer.used_tier_bytes(
+        [TIER_ATTN_KEPT_DOWN_EXEMPT] * 4,
+        ["sliding_attention"] * 4,
+        tokens=1024,
+        hidden_size=64,
+        q_dim=64,
+        kv_dim=16,
+        inter_dim=128,
+        n_q_heads=4,
+        element_size=2,
+        lora_rank=16,
+        save_tier1_lora_h=False,
+    )
+    assert t_with - t_without == 4 * 3 * 1024 * 16 * 2
+
+
+def test_strided_stateless_dropout_add_parity():
+    torch.manual_seed(99)
+    rows, width, pad = 16, 64, 16
+    base = torch.randn(rows, width, dtype=torch.bfloat16)
+    src = torch.randn(rows, width, dtype=torch.bfloat16)
+    for base_row in (0, 7):
+        for p in (0.0, 0.05):
+            dst_c = base.clone()
+            dst_s_buf = torch.randn(rows, width + pad, dtype=torch.bfloat16)
+            dst_s_buf[:, :width].copy_(base)
+            sentinel = dst_s_buf[:, width:].clone()
+            stateless_dropout_add_(dst_c, src, p, 42, base_row=base_row)
+            stateless_dropout_add_(dst_s_buf[:, :width], src, p, 42, base_row=base_row)
+            torch.testing.assert_close(dst_s_buf[:, :width], dst_c, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(dst_s_buf[:, width:], sentinel, atol=0.0, rtol=0.0)
+
+
+def test_inplace_backward_dual_output_h1_and_h2_drop_parity():
+    torch.manual_seed(123)
+    rows, hidden, pad = 12, 64, 16
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    y = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    dy = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    da = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    add_t = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    w1 = torch.randn(hidden, dtype=torch.bfloat16) * 0.1
+    w2 = torch.randn(hidden, dtype=torch.bfloat16) * 0.1
+    r1 = torch.rand(rows, dtype=torch.float32) + 0.5
+    r2 = torch.rand(rows, dtype=torch.float32) + 0.5
+
+    # H1: centered_rmsnorm_bwd_dx emitting h1_drop in-place over dy_add
+    h1_ref = muse_glimmer.centered_rmsnorm_recompute(x, w1, r1, drop_p=0.05, drop_seed=55)
+    dx_ref = muse_glimmer.centered_rmsnorm_bwd_dx(
+        dy, x, w1, r1, add_to=add_t, dy_add=da, dy_add_drop_p=0.05, dy_add_seed=55
+    )
+    da_ip = da.clone()
+    dx_ip = muse_glimmer.centered_rmsnorm_bwd_dx(
+        dy, x, w1, r1, add_to=add_t, dy_add=da_ip, dy_add_drop_p=0.05, dy_add_seed=55, h_drop_out=da_ip
+    )
+    torch.testing.assert_close(dx_ip, dx_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(da_ip, h1_ref, atol=0.0, rtol=0.0)
+
+    # H2: fused_sandwich_bwd emitting h2_drop in-place over strided dh2 while preserving border sentinel
+    dh2_aug = torch.randn(rows, hidden + pad, dtype=torch.bfloat16)
+    dh2_aug[:, :hidden].copy_(dy)
+    sentinel = dh2_aug[:, hidden:].clone()
+    dxm_ref, dyo_ref = muse_glimmer.fused_sandwich_bwd(dy, add_t, x, y, w1, r1, w2, r2)
+    dxm_ip, dyo_ip = muse_glimmer.fused_sandwich_bwd(
+        dh2_aug[:, :hidden], add_t, x, y, w1, r1, w2, r2, h_pre_drop_out=dh2_aug[:, :hidden], drop_p=0.05, drop_seed=55
+    )
+    torch.testing.assert_close(dxm_ip, dxm_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(dyo_ip, dyo_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(dh2_aug[:, :hidden], h1_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(dh2_aug[:, hidden:], sentinel, atol=0.0, rtol=0.0)
+
+
+def test_forward_transient_arena_interval_disjointness_across_geometries():
+    """Verify non-overlapping slab element spans for every simultaneously live buffer pair across 1k-32k layouts."""
+
+    def _span(tensor: torch.Tensor) -> tuple[int, int]:
+        start = tensor.storage_offset()
+        max_off = sum((s - 1) * st for s, st in zip(tensor.shape, tensor.stride(), strict=True))
+        return start, start + max_off + 1
+
+    def _disjoint(a: torch.Tensor, b: torch.Tensor) -> bool:
+        a0, a1 = _span(a)
+        b0, b1 = _span(b)
+        return a1 <= b0 or b1 <= a0
+
+    # Exact Muse-Glimmer proportions scaled 1/64 in width and 1/64 in token count (H=104, Q=64, QKVG=136, I=312, r=2).
+    hidden, q_cols, qkvg_cols, inter = 104, 64, 136, 312
+    cases = [
+        (16, 16, 0, 0),      # 1k untiled Hopper
+        (64, 64, 4, 2),      # 4k untiled Blackwell W_aug
+        (256, 128, 4, 2),    # 16k tiled Blackwell W_aug (mlp_tile=128)
+        (512, 128, 4, 2),    # 32k tiled Blackwell W_aug (host-first (0,1,3,2) requires disjoint y_down!)
+        (512, 128, 0, 0),    # 32k tiled Hopper non-augmented
+    ]
+    for tokens, sw_rows, gu_aug, o_aug in cases:
+        arena = muse_glimmer._ForwardTransientArena(
+            tokens=tokens,
+            hidden=hidden,
+            q_cols=q_cols,
+            qkvg_cols=qkvg_cols,
+            inter=inter,
+            sw_rows=sw_rows,
+            device=torch.device("cpu"),
+            dtype=torch.bfloat16,
+            gu_aug_cols=gu_aug,
+            o_aug_cols=o_aug,
+        )
+        # Attention phase: h1, qkvg, and optional h1_drop are simultaneously live; gated_aug never overlaps qkvg.
+        assert _disjoint(arena.h1, arena.qkvg)
+        if arena.h1_drop is not None:
+            assert _disjoint(arena.h1, arena.h1_drop)
+            assert _disjoint(arena.qkvg, arena.h1_drop)
+        assert _disjoint(arena.qkvg, arena.gated_aug)
+        if arena.o_drop_buf is not None:
+            assert _disjoint(arena.o_drop_buf, arena.gated_aug)
+            if arena.o_drop_disjoint_from_qkvg:
+                assert _disjoint(arena.o_drop_buf, arena.h1)
+                assert _disjoint(arena.o_drop_buf, arena.qkvg)
+        # MLP phase: x_mid, h2_aug, sw_buf are pairwise disjoint.
+        assert _disjoint(arena.x_mid, arena.h2_aug)
+        assert _disjoint(arena.x_mid, arena.sw_buf)
+        assert _disjoint(arena.h2_aug, arena.sw_buf)
+        assert _disjoint(arena.y_down, arena.x_mid)
+        assert _disjoint(arena.y_down, arena.sw_buf)
+        # Tiled W_aug: disjoint y_down is unconditionally safe; aliased y_down must stay strictly behind unread
+        # h2_aug tiles in monotonic (0, 1, ...) order (out-of-order schedules skip arena.y_down via is_monotonic_tiles).
+        if gu_aug > 0 and tokens > sw_rows:
+            if arena.y_down_disjoint:
+                assert _disjoint(arena.y_down, arena.h2_aug)
+                if arena.h2_drop_tiled is not None:
+                    assert _disjoint(arena.h2_drop_tiled, arena.y_down)
+            else:
+                for t1 in range(sw_rows, tokens, sw_rows):
+                    assert _disjoint(arena.y_down[:t1], arena.h2_aug[t1:])
+        # Dual-output h2_drop_full sits strictly inside sw_buf and never overlaps x_mid or h2_aug.
+        if arena.h2_drop_full is not None:
+            assert _disjoint(arena.h2_drop_full, arena.x_mid)
+            assert _disjoint(arena.h2_drop_full, arena.h2_aug)
+
+
+def test_fused_attn_sigmoid_gate_fwd_dual_drop_parity():
+    torch.manual_seed(31)
+    attn = torch.randn(16, 64, dtype=torch.bfloat16)
+    qkvg = torch.randn(16, 136, dtype=torch.bfloat16)
+    gate_view = qkvg[:, 72:]
+    gated_ref, gate_save_ref = muse_glimmer.fused_attn_sigmoid_gate_fwd(attn, gate_view, save_gate=True)
+    drop_ref = stateless_dropout(gated_ref, 0.05, 777)
+
+    gated_aug = torch.empty((16, 72), dtype=torch.bfloat16)
+    drop_out = torch.empty((16, 64), dtype=torch.bfloat16)
+    gated_dual, gate_save_dual = muse_glimmer.fused_attn_sigmoid_gate_fwd(
+        attn, gate_view, save_gate=True, gated_out=gated_aug[:, :64], drop_out=drop_out, drop_p=0.05, drop_seed=777
+    )
+    assert torch.equal(gated_dual, gated_ref)
+    assert torch.equal(gate_save_dual, gate_save_ref)
+    assert torch.equal(drop_out, drop_ref)
 
 
 if __name__ == "__main__":
