@@ -1898,7 +1898,14 @@ def fused_post_norm_res_pre_norm_nvfp4_fwd(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute ``(x_mid, rstd_post, rstd_pre)`` while emitting delayed-scale NVFP4 into ``plan`` and optional ``h_drop``."""
     rows, hidden = y.shape
+    if y.stride(1) != 1 or residual.stride(1) != 1 or residual.stride(0) != y.stride(0):
+        y = y.contiguous()
+        residual = residual.contiguous()
     x_mid = torch.empty_like(y) if x_mid_out is None else x_mid_out
+    if x_mid.stride(1) != 1 or x_mid.stride(0) != y.stride(0):
+        raise ValueError(
+            f"x_mid_out stride {x_mid.stride()} must match y stride {y.stride()} with unit inner stride"
+        )
     rstd_post = torch.empty((rows,), device=y.device, dtype=torch.float32)
     rstd_pre = torch.empty((rows,), device=y.device, dtype=torch.float32)
     if rows == 0:
@@ -1906,6 +1913,8 @@ def fused_post_norm_res_pre_norm_nvfp4_fwd(
     write_drop = h_next_drop_out is not None
     has_drop = write_drop and drop_p > 0.0
     h_drop_arg = h_next_drop_out if write_drop else x_mid
+    if h_drop_arg.stride(1) != 1:
+        raise ValueError(f"h_next_drop_out requires unit inner stride, got {h_drop_arg.stride()}")
     inv_sq_arg = inv_sq if inv_sq is not None else w_pre
     seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y.device)
     _post_norm_res_pre_norm_nvfp4_fwd_tiled[(rows,)](

@@ -350,9 +350,13 @@ def _base_mm_nt(
 ) -> torch.Tensor:
     if fp8 is not None and fp8.mode == "all":
         if slot == "gu" and fp8.nvfp4_fwd_gu is not None:
-            return nvfp4_frozen_fwd_mm(x, fp8.nvfp4_fwd_gu, out=out)
+            if x.shape[0] >= fp8.min_m or w.numel() == 0:
+                return nvfp4_frozen_fwd_mm(x, fp8.nvfp4_fwd_gu, out=out)
+            return torch.mm(x, w.t(), out=out) if out is not None else torch.mm(x, w.t())
         if slot == "down" and fp8.nvfp4_fwd_down is not None:
-            return nvfp4_frozen_fwd_mm(x, fp8.nvfp4_fwd_down, out=out)
+            if x.shape[0] >= fp8.min_m or w.numel() == 0:
+                return nvfp4_frozen_fwd_mm(x, fp8.nvfp4_fwd_down, out=out)
+            return torch.mm(x, w.t(), out=out) if out is not None else torch.mm(x, w.t())
         return frozen_fp8_mm_nt(x, getattr(fp8, slot), w, out=out, min_m=fp8.min_m)
     return torch.mm(x, w.t(), out=out) if out is not None else torch.mm(x, w.t())
 
@@ -587,6 +591,35 @@ def _use_1k_deepgemm_sub_backend(
     return True
 
 
+_NVFP4_FWD_MIN_TOKENS = 1536
+
+
+def _resolve_effective_nvfp4_fwd_mode(
+    layers,
+    *,
+    fp8_mode: str,
+    tokens: int,
+    device: torch.device,
+) -> str:
+    """Resolve effective forward NVFP4 mode with 16-alignment and small-batch sticky R19 guard.
+
+    Standalone small-token steps (``tokens <= 1536``, e.g. ``1024x1``) stay on FP8 to preserve ``loss_mean``
+    headroom unless layers already hold matching shadowed NVFP4-fwd packs from a larger-token step.
+    """
+    if fp8_mode != "all" or not nvfp4_fwd_enabled(device):
+        return "off"
+    tail_rows = tokens % _MLP_TILE_TOKENS
+    if (tokens % 16 != 0) or (tail_rows % 16 != 0):
+        return "off"
+    raw_mode = nvfp4_fwd_mode()
+    if tokens <= _NVFP4_FWD_MIN_TOKENS:
+        first_cached = getattr(layers[0], _FP8_PACK_ATTR, None) if layers else None
+        if first_cached is not None and first_cached[1].nvfp4_fwd_mode == raw_mode:
+            return raw_mode
+        return "off"
+    return raw_mode
+
+
 def _attach_frozen_fp8_packs(
     layers,
     bindings: list[_LayerBinding],
@@ -610,11 +643,9 @@ def _attach_frozen_fp8_packs(
     use_cached = (mode == "all") or (tokens <= 8192)
     tail_rows = tokens % _MLP_TILE_TOKENS
     nvfp4_mode = nvfp4_bwd_mode() if nvfp4_bwd_enabled(device) else "off"
-    nvfp4_fwd = nvfp4_fwd_mode() if (mode == "all" and nvfp4_fwd_enabled(device)) else "off"
+    nvfp4_fwd = _resolve_effective_nvfp4_fwd_mode(layers, fp8_mode=mode, tokens=tokens, device=device)
     align16_required = (backend == "scaled_mm") or (nvfp4_mode != "off") or (nvfp4_fwd != "off")
     align_safe = (not align16_required) or ((tokens % 16 == 0) and (tail_rows % 16 == 0))
-    if not align_safe:
-        nvfp4_fwd = "off"
     offload_base = (
         mode == "all"
         and use_cached
@@ -659,6 +690,7 @@ def _attach_frozen_fp8_packs(
         sub_backends = (backend, o_be, backend, down_be)
         cached = getattr(layer, _FP8_PACK_ATTR, None)
         shadow_active = getattr(layer, _FP8_SHADOW_ATTR, None) is not None
+        w_pre_ff_vkey = frozen_weight_version_key(binding.w_pre_ff)
         shadow_valid = (
             shadow_active
             and cached is not None
@@ -669,6 +701,7 @@ def _attach_frozen_fp8_packs(
             and cached[1].backend == backend
             and cached[1].sub_backends == sub_backends
             and (cached[1].reconstruct_bwd == reconstruct_bwd or (reconstruct_bwd and not cached[1].reconstruct_bwd))
+            and (cached[1].nvfp4_fwd_gu is None or (len(cached[0]) > 11 and cached[0][11] == w_pre_ff_vkey))
         )
         if shadow_active and (not offload_base or not shadow_valid):
             _restore_layer_bf16_shadow(layer)
@@ -740,6 +773,7 @@ def _attach_frozen_fp8_packs(
                     frozen_weight_version_key(binding.w_o, o_s),
                     frozen_weight_version_key(binding.w_gu, gu_s),
                     frozen_weight_version_key(binding.w_down, down_s),
+                    w_pre_ff_vkey,
                 )
                 if cached is not None and cached[0] == vkey:
                     pack = cached[1]
@@ -4920,7 +4954,9 @@ def _build_text_model_forward(original):
         has_fp8_shadows = any(getattr(lyr, _FP8_SHADOW_ATTR, None) is not None for lyr in layers)
         cur_fp8_be = (frozen_fp8_backend(hidden_states.device) or "") if fp8_mode != "off" else ""
         cur_nvfp4 = nvfp4_bwd_mode() if nvfp4_bwd_enabled(hidden_states.device) else "off"
-        cur_nvfp4_fwd = nvfp4_fwd_mode() if (fp8_mode == "all" and nvfp4_fwd_enabled(hidden_states.device)) else "off"
+        cur_nvfp4_fwd = _resolve_effective_nvfp4_fwd_mode(
+            layers, fp8_mode=fp8_mode, tokens=tokens, device=hidden_states.device
+        )
         if (
             graph_cache is not None
             and graph_cache._graph is not None

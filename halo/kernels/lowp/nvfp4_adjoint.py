@@ -871,6 +871,38 @@ def pack_nvfp4_adjoint_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight | No
     return get_or_pack_nvfp4_weight(weight_kn)
 
 
+def _nvfp4_frobenius_energy_ratio(
+    weight_kn: torch.Tensor,
+    q_u8: torch.Tensor,
+    scales_swiz: torch.Tensor,
+    s_glob: torch.Tensor,
+) -> torch.Tensor:
+    """Data-free spherical energy factor ``||W||_F / ||W_hat||_F`` restoring MMSE weight clipping norm shrinkage."""
+    k_dim, n_dim = int(weight_kn.shape[0]), int(weight_kn.shape[1])
+    k_sf = k_dim // 16
+    r_pad, k_sf_pad = int(scales_swiz.shape[0]), int(scales_swiz.shape[1])
+    sf_lin = (
+        scales_swiz.reshape(r_pad // 128, k_sf_pad // 4, 32, 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .reshape(r_pad, k_sf_pad)[:n_dim, :k_sf]
+        .float()
+        * s_glob.float()
+    )
+    lut_sq = torch.tensor(
+        [0.0, 0.25, 1.0, 2.25, 4.0, 9.0, 16.0, 36.0], device=weight_kn.device, dtype=torch.float32
+    )
+    w_nk = weight_kn.t()
+    orig_sq = torch.zeros((), device=weight_kn.device, dtype=torch.float32)
+    hat_sq = torch.zeros((), device=weight_kn.device, dtype=torch.float32)
+    for r0 in range(0, n_dim, 4096):
+        r1 = min(r0 + 4096, n_dim)
+        qb = q_u8[r0:r1].view(r1 - r0, k_sf, 8)
+        blk_sq = (lut_sq[(qb & 7).to(torch.long)] + lut_sq[((qb >> 4) & 7).to(torch.long)]).sum(dim=-1)
+        hat_sq = hat_sq + (blk_sq * sf_lin[r0:r1].square()).sum()
+        orig_sq = orig_sq + w_nk[r0:r1].float().square().sum()
+    return (orig_sq / hat_sq.clamp(min=1e-24)).sqrt().clamp(0.95, 1.10)
+
+
 @torch.no_grad()
 def pack_nvfp4_fwd_weight(
     weight_nk: torch.Tensor,
@@ -880,7 +912,8 @@ def pack_nvfp4_fwd_weight(
 ) -> PackedNvfp4Weight | None:
     """Pack eligible ``[N, K]`` frozen BF16 weight for forward ``x @ W^T`` NVFP4 execution.
 
-    When ``norm_weight`` (length ``K``) is provided, applies data-free static Norm-Weight SmoothQuant
+    Applies data-free spherical energy conservation ``g_glob = ||W||_F / ||W_hat||_F`` folded into ``global_scale``,
+    and when ``norm_weight`` (length ``K``) is provided, applies data-free static Norm-Weight SmoothQuant
     ``sq = clamp((|scale_norm| / max(|W_col|))^0.5, 0.25, 4.0)`` absorbed into ``W`` and returned as ``inv_sq``.
     """
     if (
@@ -909,6 +942,7 @@ def pack_nvfp4_fwd_weight(
     skey: _SlotKey = ("fwd", *_cache_key(weight_nk))
     slot = _get_or_init_slot(skey, w_kn, owner)
     q_u8, scales, s_glob = pack_nvfp4_weight_mse(w_kn, global_scale=slot.weight_global_scale)
+    s_glob = (s_glob * _nvfp4_frobenius_energy_ratio(w_kn, q_u8, scales, s_glob)).reshape(())
     q_data = q_u8.view(torch.float4_e2m1fn_x2) if hasattr(torch, "float4_e2m1fn_x2") else q_u8
     q_ver = _version_or_none(q_data)
     sc_ver = _version_or_none(scales)
