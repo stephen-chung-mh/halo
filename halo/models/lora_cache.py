@@ -35,6 +35,12 @@ def _ensure_lora_optim_hook() -> None:
     _lora_optim_hook_registered = True
 
 
+def lora_optim_epoch() -> int:
+    """Return global optimizer-step epoch (catching fused optimizers that skip ``Tensor._version`` bumps)."""
+    _ensure_lora_optim_hook()
+    return _lora_optim_epoch
+
+
 def _clone_shared_packed_state_dict(_module: nn.Module, destination: dict, prefix: str, _local_metadata: dict) -> dict:
     """Clone shared/strided packed frozen-base views on ``state_dict()`` so ``safetensors`` saves succeed."""
     seen: set[int] = set()

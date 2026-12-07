@@ -17,6 +17,7 @@ from halo.kernels.lowp.frozen_fp8 import (
     frozen_fp8_mm_nn,
     frozen_fp8_mm_nt,
     frozen_fp8_mode,
+    frozen_fp8_mxfp8_w_aug_enabled,
     frozen_fp8_reconstruct_bwd_mode,
     frozen_weight_version_key,
     pack_frozen_weight_fp8,
@@ -250,6 +251,13 @@ def test_frozen_fp8_reconstruct_bwd_mode_and_has_bwd(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_RECONSTRUCT_BWD", "bogus")
     with pytest.raises(ValueError, match="HALO_MUSE_GLIMMER_FROZEN_FP8_RECONSTRUCT_BWD"):
         frozen_fp8_reconstruct_bwd_mode()
+
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_MXFP8_W_AUG", raising=False)
+    assert frozen_fp8_mxfp8_w_aug_enabled() is True
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_MXFP8_W_AUG", "0")
+    assert frozen_fp8_mxfp8_w_aug_enabled() is False
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_MXFP8_W_AUG", "1")
+    assert frozen_fp8_mxfp8_w_aug_enabled() is True
 
     recon_pack = FrozenFP8Weight(
         backend="scaled_mm",

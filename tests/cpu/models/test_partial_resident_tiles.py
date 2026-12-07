@@ -6,10 +6,15 @@ import pytest
 import torch
 
 from halo.kernels.lora_epilogues import (
+    b32_int4_packed_row_bytes,
+    b32_int4_packed_tile_bytes,
     b128_int8_packed_row_bytes,
     b128_int8_packed_tile_bytes,
+    fused_b32_int4_swiglu_packed_bwd_with_out,
     fused_b128_swiglu_packed_bwd_with_out,
+    fused_glu_fwd_and_quant_b32_int4,
     fused_glu_fwd_and_quant_b128,
+    fused_lora_b_swiglu_quant_b32_int4,
 )
 from halo.kernels.muse_glimmer import fused_swiglu_packed_bwd_with_out
 from halo.models.activation_offload import PinnedTileOffloadPool, TileOffloadSession
@@ -721,6 +726,241 @@ def test_resolve_mixed_int8_tier0_cap_eliminates_h200_16k_and_b200_hidden_pcie()
         int8_tile_bytes=int8_tile,
         **base_kw,
     ) == (None, None)
+
+
+def test_b32_int4_swiglu_codec_exact_forward_and_tight_backward():
+    rows, inter = 13, 256
+    row_bytes = b32_int4_packed_row_bytes(inter)
+    assert row_bytes == inter + 2 * (inter // 32) * 2
+    assert b32_int4_packed_tile_bytes(rows, inter) == rows * row_bytes
+    assert row_bytes != b128_int8_packed_row_bytes(inter)
+    torch.manual_seed(61)
+    gu = torch.randn(rows, 2 * inter, dtype=torch.bfloat16)
+    gu[0].zero_()
+    dsw = torch.randn(rows, inter, dtype=torch.bfloat16)
+
+    sw_amax = torch.full((rows,), -1, dtype=torch.int32)
+    sw_q, packed = fused_glu_fwd_and_quant_b32_int4(gu, row_amax_out=sw_amax)
+    sw_ref = (gu[:, :inter].float() * torch.sigmoid(gu[:, :inter].float()) * gu[:, inter:].float()).to(torch.bfloat16)
+    assert packed.dtype == torch.uint8
+    assert packed.shape == (rows, row_bytes)
+    torch.testing.assert_close(sw_q, sw_ref, atol=0.0, rtol=0.0)
+    assert torch.equal(sw_amax, sw_q.abs().amax(dim=-1).float().view(torch.int32))
+    assert int(sw_amax[0].item()) == 0
+
+    # Row-slicing packed_out parity and out= buffer capture parity.
+    stage = torch.empty((rows + 3, row_bytes), dtype=torch.uint8)
+    sw_staged, packed_staged = fused_glu_fwd_and_quant_b32_int4(gu, packed_out=stage[:rows])
+    assert packed_staged.data_ptr() == stage.data_ptr()
+    assert torch.equal(sw_q, sw_staged) and torch.equal(packed, packed_staged)
+
+    packed_before = packed.clone()
+    dsw_q = dsw.clone()
+    dsw_ref = dsw.clone()
+    dgu_amax = torch.full((rows,), -1, dtype=torch.int32)
+    dgu_buf = torch.empty((rows, 2 * inter), dtype=torch.bfloat16)
+    dgu_q = fused_b32_int4_swiglu_packed_bwd_with_out(
+        packed, dsw_q, drop_p=0.1, drop_seed=41, base_row=16, row_amax_out=dgu_amax, out=dgu_buf
+    )
+    assert dgu_q.data_ptr() == dgu_buf.data_ptr()
+    dgu_ref = fused_swiglu_packed_bwd_with_out(gu, dsw_ref, drop_p=0.1, drop_seed=41, base_row=16)
+
+    assert torch.equal(packed, packed_before)
+    assert torch.isfinite(dgu_q).all() and torch.isfinite(dsw_q).all()
+    assert torch.equal(dgu_q[0], torch.zeros_like(dgu_q[0]))
+    assert torch.equal(dgu_amax, dgu_q.abs().amax(dim=-1).float().view(torch.int32))
+    assert int(dgu_amax[0].item()) == 0
+    assert float((dgu_q.float() - dgu_ref.float()).norm() / dgu_ref.float().norm()) < 0.15
+    assert float((dsw_q.float() - dsw_ref.float()).norm() / dsw_ref.float().norm()) < 0.15
+    assert (
+        float(torch.nn.functional.cosine_similarity(dgu_q.float().flatten(), dgu_ref.float().flatten(), dim=0)) > 0.985
+    )
+    assert (
+        float(torch.nn.functional.cosine_similarity(dsw_q.float().flatten(), dsw_ref.float().flatten(), dim=0)) > 0.985
+    )
+
+    # Hopper LoRA-B + SwiGLU + B32 INT4 CPU fallback parity.
+    h_g = torch.randn(rows, 16, dtype=torch.bfloat16)
+    b_g = torch.randn(inter, 16, dtype=torch.bfloat16) * 0.05
+    h_u = torch.randn(rows, 16, dtype=torch.bfloat16)
+    b_u = torch.randn(inter, 16, dtype=torch.bfloat16) * 0.05
+    sw_lb, pk_lb = fused_lora_b_swiglu_quant_b32_int4(gu, h_g, b_g, 0.5, h_u, b_u, 0.5)
+    gu_lb = gu.clone()
+    gu_lb[:, :inter] = (gu_lb[:, :inter].float() + (h_g.float() @ b_g.float().t()) * 0.5).to(torch.bfloat16)
+    gu_lb[:, inter:] = (gu_lb[:, inter:].float() + (h_u.float() @ b_u.float().t()) * 0.5).to(torch.bfloat16)
+    sw_lb_ref, pk_lb_ref = fused_glu_fwd_and_quant_b32_int4(gu_lb)
+    assert torch.equal(sw_lb, sw_lb_ref) and torch.equal(pk_lb, pk_lb_ref)
+
+    # Empty-row R14 fast-return + guard checks.
+    empty_amax = torch.empty((0,), dtype=torch.int32)
+    empty_sw, empty_pk = fused_glu_fwd_and_quant_b32_int4(
+        torch.empty((0, 2 * inter), dtype=torch.bfloat16), row_amax_out=empty_amax
+    )
+    assert empty_sw.shape == (0, inter) and empty_pk.shape == (0, row_bytes)
+    assert fused_b32_int4_swiglu_packed_bwd_with_out(
+        empty_pk, torch.empty((0, inter), dtype=torch.bfloat16), row_amax_out=empty_amax
+    ).shape == (0, 2 * inter)
+
+    with pytest.raises(ValueError, match="2D"):
+        fused_b32_int4_swiglu_packed_bwd_with_out(
+            torch.zeros((b32_int4_packed_tile_bytes(4, 256),), dtype=torch.uint8),
+            torch.zeros((4, 256), dtype=torch.bfloat16),
+        )
+    packed_16 = torch.zeros((16, row_bytes), dtype=torch.uint8)
+    dsw_16 = torch.zeros((16, 256), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        fused_b32_int4_swiglu_packed_bwd_with_out(
+            packed_16,
+            dsw_16,
+            row_amax_out=torch.zeros((16,), dtype=torch.int32),
+            nvfp4_plan=object(),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="CUDA"):
+        fused_b32_int4_swiglu_packed_bwd_with_out(packed_16, dsw_16, nvfp4_plan=object())  # type: ignore[arg-type]
+
+
+def test_b32_int4_layer_resident_and_host_offload_autograd():
+    model = _build_peft_tiny_model(lora_dropout=0.05)
+    layer = model.base_model.model.model.language_model.layers[3]
+    hidden = model.config.text_config.hidden_size
+    inter_dim = model.config.text_config.intermediate_size
+    torch.manual_seed(67)
+    x = torch.randn(1, 30, hidden, requires_grad=True)
+    cotangent = torch.randn_like(x)
+    seeds = (11, 11, 11, 22, 33, 33, 44)
+    binding = _bind_layer(layer, x.dtype)
+    assert binding is not None
+    _sync_lora_caches((binding.lora_cache,))
+    params = tuple(p for p in layer.parameters() if p.requires_grad)
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    out_ref = _MuseGlimmerFusedLayerFn.apply(
+        x_ref,
+        binding.lora_q.a, binding.lora_q.b,
+        binding.lora_k.a, binding.lora_k.b,
+        binding.lora_v.a, binding.lora_v.b,
+        binding.lora_o.a, binding.lora_o.b,
+        binding.lora_g.a, binding.lora_g.b,
+        binding.lora_u.a, binding.lora_u.b,
+        binding.lora_d.a, binding.lora_d.b,
+        None, None, binding, _reference_attn_callable,
+        TIER_ATTN_KEPT_DOWN_EXEMPT, 8, seeds, None, 3, False, False, None, False, (), False, True, None, False,
+    )
+    g_ref = torch.autograd.grad(out_ref, (x_ref, *params), cotangent, retain_graph=False)
+
+    # Full-coverage 2-host + 2-resident B32 INT4 tiles through TileOffloadSession + _MuseGlimmerFusedLayerFn.
+    pool = PinnedTileOffloadPool(torch.device("cpu"))
+    session = TileOffloadSession(
+        pool,
+        [3],
+        tokens=30,
+        tile_rows=8,
+        cols=b32_int4_packed_row_bytes(inter_dim),
+        dtype=torch.uint8,
+        host_first_two_tiles=True,
+        max_host_bytes=1 << 20,
+    )
+    x_q = x.detach().clone().requires_grad_(True)
+    out_q = _MuseGlimmerFusedLayerFn.apply(
+        x_q,
+        binding.lora_q.a, binding.lora_q.b,
+        binding.lora_k.a, binding.lora_k.b,
+        binding.lora_v.a, binding.lora_v.b,
+        binding.lora_o.a, binding.lora_o.b,
+        binding.lora_g.a, binding.lora_g.b,
+        binding.lora_u.a, binding.lora_u.b,
+        binding.lora_d.a, binding.lora_d.b,
+        None, None, binding, _reference_attn_callable,
+        TIER_ATTN_KEPT_DOWN_EXEMPT, 8, seeds, session, 3, False, False, None, False, (2, 3), True, True, None, True,
+    )
+    session.start_backward_prefetch()
+    g_q = torch.autograd.grad(out_q, (x_q, *params), cotangent, retain_graph=False)
+    session.release_all()
+    assert not pool._stage_in_use
+    torch.testing.assert_close(out_q, out_ref, atol=1e-5, rtol=1e-5)
+    for a, b in zip(g_q, g_ref, strict=True):
+        if b.norm().item() > 1e-6:
+            assert float((a - b).norm() / b.norm()) < 0.18
+            assert float(torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0)) > 0.98
+
+
+def test_b32_int4_planner_eliminates_b200_32k_and_h200_16k_pcie():
+    layer_types = ["full_attention" if i % 4 == 3 else "sliding_attention" for i in range(52)]
+    inv = frozenset(range(51))
+    base_kw = {
+        "hidden_size": 6656,
+        "q_dim": 4096,
+        "kv_dim": 256,
+        "inter_dim": 19968,
+        "n_q_heads": 32,
+        "element_size": 2,
+        "lora_rank": 64,
+        "invertible_post_mlp": inv,
+    }
+    raw_tile = 8192 * 2 * 19968 * 2
+    b32_tile = b32_int4_packed_tile_bytes(8192, 19968)
+    assert b32_tile == 184_025_088
+
+    # 1) B200 32768x1 (c28dad6b warm 122.57 GiB): 100% HBM-resident (208/208 tiles), 0 PCIe, 0 SWA recompute.
+    avail_b200_32k = int(122.57 * 1024**3)
+    tiers_32k = resolve_layer_tiers(52, layer_types, tokens=32768, available_bytes=avail_b200_32k, **base_kw)
+    cap_32k, off_32k = resolve_mixed_int8_tier0_cap(
+        tiers_32k,
+        layer_types,
+        tokens=32768,
+        tile_rows=8192,
+        available_bytes=avail_b200_32k,
+        raw_tile_bytes=raw_tile,
+        int8_tile_bytes=b32_tile,
+        stage_deduct_bytes=2 * b32_tile,
+        **base_kw,
+    )
+    assert cap_32k == 0 and off_32k == 0
+    tiers_t1 = resolve_layer_tiers(
+        52, layer_types, tokens=32768, available_bytes=avail_b200_32k, max_tier0=cap_32k, **base_kw
+    )
+    used_32k = used_tier_bytes(tiers_t1, layer_types, tokens=32768, **base_kw)
+    assigned_32k = resolve_partial_resident_tiles(
+        tiers_t1,
+        tokens=32768,
+        tile_rows=8192,
+        tile_bytes=b32_tile,
+        spare_bytes=avail_b200_32k - used_32k - raw_tile,
+        offload_session=None,
+    )
+    assert sum(len(ts) for ts in assigned_32k) == 208
+
+    # 2) Tight B200 32768x1 (120.0 GiB): smoothly offloads only 3 layers while keeping 49 layers in HBM.
+    avail_tight = int(120.0 * 1024**3)
+    tiers_tight = resolve_layer_tiers(52, layer_types, tokens=32768, available_bytes=avail_tight, **base_kw)
+    cap_tight, off_tight = resolve_mixed_int8_tier0_cap(
+        tiers_tight,
+        layer_types,
+        tokens=32768,
+        tile_rows=8192,
+        available_bytes=avail_tight,
+        raw_tile_bytes=raw_tile,
+        int8_tile_bytes=b32_tile,
+        stage_deduct_bytes=2 * b32_tile,
+        **base_kw,
+    )
+    assert cap_tight == 0 and off_tight == 3
+
+    # 3) H200 16384x1 (82.7 GiB): 24 exact BF16 Tier-0 + 28 HBM-resident B32 INT4 layers, 0 PCIe offload.
+    avail_h200_16k = int(82.7 * 1024**3)
+    tiers_16k = resolve_layer_tiers(52, layer_types, tokens=16384, available_bytes=avail_h200_16k, **base_kw)
+    cap_16k, off_16k = resolve_mixed_int8_tier0_cap(
+        tiers_16k,
+        layer_types,
+        tokens=16384,
+        tile_rows=8192,
+        available_bytes=avail_h200_16k,
+        raw_tile_bytes=raw_tile,
+        int8_tile_bytes=b32_tile,
+        stage_deduct_bytes=2 * b32_tile,
+        **base_kw,
+    )
+    assert cap_16k == 24 and off_16k == 0
 
 
 if __name__ == "__main__":

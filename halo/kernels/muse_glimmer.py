@@ -22,6 +22,7 @@ from halo.kernels.lowp.frozen_fp8 import (
     _ue8m0_exp_and_inv,
     fused_attn_sigmoid_gate_fp8_fwd,
     fused_post_norm_res_pre_norm_fp8_fwd,
+    fused_swiglu_fwd_b32_int4_fp8_drop,
     fused_swiglu_fwd_b128_fp8_drop,
     fused_swiglu_fwd_fp8_drop,
 )
@@ -3280,6 +3281,8 @@ def warm_muse_glimmer_kernels(
             if inter >= 128 and inter % 128 == 0:
                 fused_swiglu_fwd_b128_fp8_drop(gu, drop_p=0.05, drop_seed=1)
                 fused_swiglu_fwd_b128_fp8_drop(gu, drop_p=0.0, drop_seed=0)
+                fused_swiglu_fwd_b32_int4_fp8_drop(gu, drop_p=0.05, drop_seed=1)
+                fused_swiglu_fwd_b32_int4_fp8_drop(gu, drop_p=0.0, drop_seed=0)
                 if precision_plan.use_1k_deepgemm_sub:
                     for sd in (1, seed_dev):
                         fused_swiglu_fwd_fp8_drop(gu, drop_p=0.05, drop_seed=sd, backend="deepgemm")
