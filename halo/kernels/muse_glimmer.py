@@ -32,7 +32,7 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     nvfp4_emit_1d_block_vec4,
     quantize_nvfp4_prefix,
 )
-from halo.kernels.lowp.precision_plan import resolve_precision_plan
+from halo.kernels.lowp.precision_plan import ResolvedPrecisionPlan, resolve_precision_plan
 from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.masked_lora import (
     drop_threshold_u16,
@@ -3067,6 +3067,7 @@ def warm_muse_glimmer_kernels(
     inter: int,
     *,
     lora_rank: int = 64,
+    precision_plan: ResolvedPrecisionPlan | None = None,
 ) -> None:
     """Compile every Triton kernel in this module once on a 16-aligned dummy batch at model load."""
     if device.type != "cuda":
@@ -3184,7 +3185,8 @@ def warm_muse_glimmer_kernels(
         fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, row_amax_out=amax16)
     replay_dropped_swiglu_(gu, dy, 0.05, 1, 1)
     expand_swiglu_derivative_(gu, gu.clone(), 1)
-    precision_plan = resolve_precision_plan(device, tokens=1024)
+    if precision_plan is None:
+        precision_plan = resolve_precision_plan(device, tokens=1024, auto_min_m=1024)
     if precision_plan.nvfp4_enabled and hidden_size % 16 == 0:
         rstd16 = torch.ones((16,), device=device, dtype=torch.float32)
         k_sf_pad = ((hidden_size // 16 + 3) // 4) * 4

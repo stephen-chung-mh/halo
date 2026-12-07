@@ -37,7 +37,7 @@ from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV, MTP_SCORED_POSITIONS, MTP_TOP1
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -488,6 +488,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 if labels.ndim == 2 and labels.shape[1] > 1
                 else None
             )
+        single_gpu = get_global_world_size() == 1
+        ce_pref = fused_ce_lowp_mode()
         if torch.is_grad_enabled():
             head_w = getattr(projected.head.linear, "weight", None)
             if (
@@ -498,14 +500,16 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             ):
                 v_cut = projected.head.transform.vocab_size
                 last_plan = getattr(projected.backbone, "_halo_last_precision_plan", None)
-                warm_plan = (
-                    resolve_precision_plan(
-                        head_w.device,
-                        ce_pref=fused_ce_lowp_mode(),
-                        model_qualified=last_plan.model_qualified,
-                    )
-                    if last_plan is not None
-                    else None
+                backbone_qualified = bool(getattr(projected.backbone, "_halo_lowp_qualified", False))
+                warm_qualified = last_plan.model_qualified if last_plan is not None else backbone_qualified
+                step_tokens = int(labels.numel()) if isinstance(labels, torch.Tensor) else None
+                warm_plan = resolve_precision_plan(
+                    head_w.device,
+                    tokens=step_tokens,
+                    auto_min_m=1024 if single_gpu else 2048,
+                    ce_pref=ce_pref,
+                    model_qualified=warm_qualified,
+                    single_gpu=single_gpu,
                 )
                 warm_lowp_head_weights(
                     head_w if v_cut is None else head_w[:v_cut],
@@ -514,6 +518,14 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         with no_position_restart_context(enabled=no_pos_restart):
             hidden = projected.backbone(**{**backbone_inputs, "use_cache": False}).last_hidden_state
         head_proj = projected.head.projector()
+        ce_plan = getattr(projected.backbone, "_halo_last_precision_plan", None)
+        if ce_plan is None:
+            ce_plan = resolve_precision_plan(
+                hidden.device,
+                ce_pref=ce_pref,
+                model_qualified=False,
+                single_gpu=single_gpu,
+            )
         loss, token_acc = fused_linear_cross_entropy(
             hidden,
             head_proj.weight,
@@ -527,7 +539,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             return_token_accuracy=True,
             active_indices=active_indices,
             active_indices_strictly_increasing=True,
-            precision_plan=getattr(projected.backbone, "_halo_last_precision_plan", None),
+            precision_plan=ce_plan,
         )
         if self.model_accepts_loss_kwargs and num_items_in_batch is not None and self.args.average_tokens_across_devices:
             if self.args.n_gpu > 1:

@@ -231,12 +231,15 @@ def resolve_precision_plan(
     tile_rows: int = 8192,
     ce_pref: str = "auto",
     model_qualified: bool = True,
+    single_gpu: bool = True,
     fp8_backend_override: str | None = None,
 ) -> ResolvedPrecisionPlan:
     """Project raw low-precision flags onto ``device`` capabilities once per forward lifecycle boundary.
 
     Guarantees capability-projection idempotence: unsupported backends (for example, Hopper SM90 or GeForce SM120
     under ``HALO_NVFP4_FROZEN_BWD=all``) collapse to ``'off'`` everywhere rather than splitting raw vs effective checks.
+    When any flag is ``'auto'``, activation is restricted to qualified single-GPU runs with ``tokens >= fp8_min_m`` so
+    non-Muse models, multi-GPU runs, and small-token parity/VLM paths remain exact BF16.
     """
     sm_cap = frozen_fp8.device_sm_capability(device)
     req_fp8 = frozen_fp8.frozen_fp8_mode()
@@ -268,17 +271,23 @@ def resolve_precision_plan(
             int4_gu=False,
         )
 
+    auto_eligible = single_gpu and (tokens is None or tokens >= min_m)
+    proj_fp8 = ("all" if auto_eligible else "off") if req_fp8 == "auto" else req_fp8
     if fp8_backend_override is not None:
-        fp8_be = fp8_backend_override if req_fp8 != "off" else None
+        fp8_be = fp8_backend_override if proj_fp8 != "off" else None
     else:
-        fp8_be = frozen_fp8.frozen_fp8_backend(device) if req_fp8 != "off" else None
-    eff_fp8 = req_fp8 if fp8_be is not None else "off"
+        fp8_be = frozen_fp8.frozen_fp8_backend(device) if proj_fp8 != "off" else None
+    eff_fp8 = proj_fp8 if fp8_be is not None else "off"
+
     nvfp4_supported = nvfp4_adjoint.supports_nvfp4_adjoint(device)
-    has_nvfp4 = req_nvfp4 != "off" and nvfp4_supported
-    eff_nvfp4 = req_nvfp4 if has_nvfp4 else "off"
+    proj_nvfp4 = ("all" if auto_eligible else "off") if req_nvfp4 == "auto" else req_nvfp4
+    has_nvfp4 = proj_nvfp4 != "off" and nvfp4_supported
+    eff_nvfp4 = proj_nvfp4 if has_nvfp4 else "off"
     nvfp4_roles = nvfp4_adjoint.nvfp4_roles_for_mode(eff_nvfp4) if has_nvfp4 else frozenset()
+
+    proj_nvfp4_fwd = ("mlp_prefix" if auto_eligible else "off") if req_nvfp4_fwd == "auto" else req_nvfp4_fwd
     eff_nvfp4_fwd = resolve_effective_nvfp4_fwd_mode(
-        requested_mode=req_nvfp4_fwd,
+        requested_mode=proj_nvfp4_fwd,
         fp8_mode=eff_fp8,
         nvfp4_supported=nvfp4_supported,
         tokens=tokens,

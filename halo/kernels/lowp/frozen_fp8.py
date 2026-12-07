@@ -62,7 +62,7 @@ __all__ = [
     "rowwise_fp8_from_amax_and_drop",
 ]
 
-_VALID_MODES = frozenset({"off", "bwd", "all"})
+_VALID_MODES = frozenset({"off", "bwd", "all", "auto"})
 _VALID_BACKENDS = frozenset({"auto", "deepgemm", "mxfp8", "scaled_mm"})
 _VALID_RECONSTRUCT_MODES = frozenset({"auto", "on", "off"})
 _sm_cap_cache: dict[int, tuple[int, int]] = {}
@@ -91,7 +91,7 @@ def frozen_fp8_reconstruct_bwd_mode() -> str:
 
 
 def frozen_fp8_mode() -> str:
-    """Return validated frozen-base FP8 mode (``'off'``, ``'bwd'``, or ``'all'``)."""
+    """Return validated frozen-base FP8 mode (``'off'``, ``'bwd'``, ``'all'``, or ``'auto'``)."""
     raw = env_str("HALO_MUSE_GLIMMER_FROZEN_FP8", "off").strip().lower()
     if raw in ("0", "false", "no", "none", ""):
         return "off"

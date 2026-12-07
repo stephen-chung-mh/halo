@@ -80,12 +80,16 @@ def fused_ce_lowp_mode() -> str:
 
 
 def _resolve_effective_mode(device: torch.device) -> str:
-    """Resolve ``auto`` against active frozen-base low-precision flags while keeping pure BF16 untouched by default."""
+    """Resolve ``auto`` against explicit frozen-base low-precision flags when no model plan was supplied."""
     mode = fused_ce_lowp_mode()
     if mode != "auto":
         return mode
     fp8 = frozen_fp8_mode()
     nv4 = nvfp4_bwd_mode()
+    if fp8 == "auto":
+        fp8 = "off"
+    if nv4 == "auto":
+        nv4 = "off"
     if fp8 == "off" and nv4 == "off":
         return "off"
     fp8_be = frozen_fp8_backend(device)
