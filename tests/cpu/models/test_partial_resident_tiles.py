@@ -874,8 +874,11 @@ def test_b32_int4_layer_resident_and_host_offload_autograd():
         TIER_ATTN_KEPT_DOWN_EXEMPT, 8, seeds, session, 3, False, False, None, False, (2, 3), True, True, None, True,
     )
     session.start_backward_prefetch()
+    retained = torch.autograd.grad(out_q, (x_q, *params), cotangent, retain_graph=True)
+    assert session.has_layer(3)
     g_q = torch.autograd.grad(out_q, (x_q, *params), cotangent, retain_graph=False)
-    session.release_all()
+    for first, last in zip(retained, g_q, strict=True):
+        torch.testing.assert_close(first, last, atol=0, rtol=0)
     assert not pool._stage_in_use
     torch.testing.assert_close(out_q, out_ref, atol=1e-5, rtol=1e-5)
     for a, b in zip(g_q, g_ref, strict=True):
