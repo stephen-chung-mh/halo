@@ -1193,7 +1193,7 @@ def fused_add_dropout_mm_(
         return dst
     if (
         dst.is_cuda
-        and not is_bw
+        and (not is_bw or rows < 2048)
         and dst.dtype in (torch.bfloat16, torch.float16)
         and dst.dtype == dh.dtype == a_mat.dtype
         and dst.stride(1) == 1
@@ -1203,7 +1203,7 @@ def fused_add_dropout_mm_(
         and k_dim >= 16
     ):
         block_k = min(64, triton.next_power_of_2(k_dim))
-        bm = 64 if is_hopper else 32
+        bm = 64 if (is_hopper or is_bw) else 32
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(seed, dst.device)
         grid = (triton.cdiv(rows, bm), triton.cdiv(n_dim, 128))
         _fused_add_dropout_mm_kernel[grid](
@@ -1227,7 +1227,7 @@ def fused_add_dropout_mm_(
             BLOCK_N=128,
             BLOCK_K=block_k,
             num_warps=4,
-            num_stages=(3 if is_hopper else 2),
+            num_stages=(3 if (is_hopper or is_bw) else 2),
         )
         return dst
     if not dst.is_cuda and dh.dtype == torch.bfloat16:

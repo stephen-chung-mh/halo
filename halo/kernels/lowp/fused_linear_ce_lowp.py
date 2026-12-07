@@ -129,16 +129,31 @@ def clear_lowp_head_cache() -> None:
 
 
 def _estimate_head_cache_bytes(
-    vocab_size: int, hidden_dim: int, *, fp8_backend: str | None, need_fp8_fwd: bool, need_fp8_bwd: bool, need_nv4: bool
+    vocab_size: int,
+    hidden_dim: int,
+    *,
+    fwd_fp8_backend: str | None,
+    bwd_fp8_backend: str | None,
+    need_fp8_fwd: bool,
+    need_fp8_bwd: bool,
+    need_nv4: bool,
 ) -> int:
     total = 0
-    if fp8_backend == "deepgemm" and (need_fp8_fwd or need_fp8_bwd):
+    if need_fp8_fwd and need_fp8_bwd and fwd_fp8_backend == bwd_fp8_backend == "deepgemm":
         total += _round_up(vocab_size, 128) * hidden_dim
-    elif fp8_backend == "scaled_mm":
+    else:
         if need_fp8_fwd:
-            total += vocab_size * hidden_dim
+            if fwd_fp8_backend == "deepgemm":
+                total += _round_up(vocab_size, 128) * hidden_dim
+            elif fwd_fp8_backend == "mxfp8":
+                total += vocab_size * hidden_dim + _round_up(vocab_size, 128) * _round_up(hidden_dim // 32, 4)
+            elif fwd_fp8_backend == "scaled_mm":
+                total += vocab_size * hidden_dim
         if need_fp8_bwd:
-            total += vocab_size * hidden_dim
+            if bwd_fp8_backend == "deepgemm":
+                total += _round_up(vocab_size, 128) * hidden_dim
+            elif bwd_fp8_backend == "scaled_mm":
+                total += vocab_size * hidden_dim
     if need_nv4:
         total += hidden_dim * (vocab_size // 2) + _round_up(hidden_dim, 128) * _round_up(vocab_size // 16, 4)
     return total
@@ -147,16 +162,20 @@ def _estimate_head_cache_bytes(
 def _get_or_pack_head_weights(
     w_eff: torch.Tensor,
     *,
-    fp8_backend: str | None,
+    fwd_fp8_backend: str | None,
+    bwd_fp8_backend: str | None,
     need_fp8_fwd: bool,
     need_fp8_bwd: bool,
     need_nvfp4_bwd: bool,
 ) -> _CachedHeadWeights | None:
     vocab_size, hidden_dim = int(w_eff.shape[0]), int(w_eff.shape[1])
-    vocab_pad128 = _round_up(vocab_size, 128) if fp8_backend == "deepgemm" else vocab_size
+    vocab_pad128 = (
+        _round_up(vocab_size, 128) if ("deepgemm" in (fwd_fp8_backend, bwd_fp8_backend)) else vocab_size
+    )
     key = (
         frozen_weight_version_key(w_eff),
-        fp8_backend,
+        fwd_fp8_backend,
+        bwd_fp8_backend,
         need_fp8_fwd,
         need_fp8_bwd,
         need_nvfp4_bwd,
@@ -169,7 +188,8 @@ def _get_or_pack_head_weights(
     need_bytes = _estimate_head_cache_bytes(
         vocab_size,
         hidden_dim,
-        fp8_backend=fp8_backend,
+        fwd_fp8_backend=fwd_fp8_backend,
+        bwd_fp8_backend=bwd_fp8_backend,
         need_fp8_fwd=need_fp8_fwd,
         need_fp8_bwd=need_fp8_bwd,
         need_nv4=need_nvfp4_bwd,
@@ -179,17 +199,41 @@ def _get_or_pack_head_weights(
     if free_bytes + cached_free < need_bytes + _FREE_MEM_SAFETY_BYTES:
         return None
 
-    fp8_pack: FrozenFP8Weight | None = None
-    if fp8_backend is not None and (need_fp8_fwd or need_fp8_bwd):
-        if fp8_backend == "deepgemm" and vocab_pad128 != vocab_size:
+    fp8_fwd: FrozenFP8Weight | None = None
+    fp8_bwd: FrozenFP8Weight | None = None
+    if need_fp8_fwd and need_fp8_bwd and fwd_fp8_backend == bwd_fp8_backend and fwd_fp8_backend is not None:
+        if fwd_fp8_backend == "deepgemm" and vocab_pad128 != vocab_size:
             w_pad = torch.zeros((vocab_pad128, hidden_dim), device=w_eff.device, dtype=w_eff.dtype)
             w_pad[:vocab_size].copy_(w_eff)
-            fp8_pack = pack_frozen_weight_fp8(w_pad, need_fwd=need_fp8_fwd, need_bwd=need_fp8_bwd)
+            fp8_pack = pack_frozen_weight_fp8(w_pad, need_fwd=True, need_bwd=True, backend="deepgemm")
             del w_pad
         else:
-            fp8_pack = pack_frozen_weight_fp8(w_eff, need_fwd=need_fp8_fwd, need_bwd=need_fp8_bwd)
+            fp8_pack = pack_frozen_weight_fp8(w_eff, need_fwd=True, need_bwd=True, backend=fwd_fp8_backend)
         if fp8_pack is None:
             return None
+        fp8_fwd = fp8_pack
+        fp8_bwd = fp8_pack
+    else:
+        if need_fp8_fwd and fwd_fp8_backend is not None:
+            if fwd_fp8_backend == "deepgemm" and vocab_pad128 != vocab_size:
+                w_pad = torch.zeros((vocab_pad128, hidden_dim), device=w_eff.device, dtype=w_eff.dtype)
+                w_pad[:vocab_size].copy_(w_eff)
+                fp8_fwd = pack_frozen_weight_fp8(w_pad, need_fwd=True, need_bwd=False, backend="deepgemm")
+                del w_pad
+            else:
+                fp8_fwd = pack_frozen_weight_fp8(w_eff, need_fwd=True, need_bwd=False, backend=fwd_fp8_backend)
+            if fp8_fwd is None:
+                return None
+        if need_fp8_bwd and bwd_fp8_backend is not None:
+            if bwd_fp8_backend == "deepgemm" and vocab_pad128 != vocab_size:
+                w_pad = torch.zeros((vocab_pad128, hidden_dim), device=w_eff.device, dtype=w_eff.dtype)
+                w_pad[:vocab_size].copy_(w_eff)
+                fp8_bwd = pack_frozen_weight_fp8(w_pad, need_fwd=False, need_bwd=True, backend="deepgemm")
+                del w_pad
+            else:
+                fp8_bwd = pack_frozen_weight_fp8(w_eff, need_fwd=False, need_bwd=True, backend=bwd_fp8_backend)
+            if fp8_bwd is None:
+                return None
 
     nv4_pack: PackedNvfp4Weight | None = None
     if need_nvfp4_bwd:
@@ -198,8 +242,8 @@ def _get_or_pack_head_weights(
             return None
 
     entry = _CachedHeadWeights(
-        fp8_fwd=fp8_pack if need_fp8_fwd else None,
-        fp8_bwd=fp8_pack if need_fp8_bwd else None,
+        fp8_fwd=fp8_fwd,
+        fp8_bwd=fp8_bwd,
         nvfp4_bwd=nv4_pack,
         vocab_pad128=vocab_pad128,
     )
@@ -229,7 +273,10 @@ def resolve_lowp_head_plan(
         or w_eff.dtype != torch.bfloat16
         or w_eff.stride(1) != 1
         or type(w_eff.data) is not torch.Tensor
-        or (torch.is_autocast_enabled(hidden_states.device.type) and torch.get_autocast_dtype(hidden_states.device.type) != torch.bfloat16)
+        or (
+            torch.is_autocast_enabled(hidden_states.device.type)
+            and torch.get_autocast_dtype(hidden_states.device.type) != torch.bfloat16
+        )
     ):
         return None
     device = hidden_states.device
@@ -252,27 +299,56 @@ def resolve_lowp_head_plan(
         else:
             return None
 
-    fp8_align = 128 if fp8_backend == "deepgemm" else 16
-    can_fp8_shape = fp8_backend is not None and hidden_dim >= fp8_align and hidden_dim % fp8_align == 0 and (
-        fp8_backend == "deepgemm" or (vocab_size >= 16 and vocab_size % 16 == 0)
-    )
-    need_fp8_fwd = want_fwd_fp8 and can_fp8_shape
-    need_fp8_bwd = (not want_bwd_nv4) and can_fp8_shape
+    # Use unpadded MXFP8 forward on SM100 when active, keeping shared DeepGEMM backward (2-spike 1x128).
+    fwd_fp8_backend = fp8_backend
+    bwd_fp8_backend = "deepgemm" if (fp8_backend == "mxfp8" and _deep_gemm_dense() is not None) else fp8_backend
+    if bwd_fp8_backend == "mxfp8":
+        # 2-spike CE backward kernel emits 1x128 (deepgemm) or rowwise (scaled_mm).
+        bwd_fp8_backend = "scaled_mm" if hasattr(torch, "_scaled_mm") else None
+
+    def _can_shape(be: str | None) -> bool:
+        if be is None:
+            return False
+        align = 128 if be == "deepgemm" else (32 if be == "mxfp8" else 16)
+        return hidden_dim >= align and hidden_dim % align == 0 and (
+            be == "deepgemm" or (vocab_size >= align and vocab_size % align == 0)
+        )
+
+    need_fp8_fwd = want_fwd_fp8 and _can_shape(fwd_fp8_backend)
+    need_fp8_bwd = (not want_bwd_nv4) and _can_shape(bwd_fp8_backend)
     if not want_bwd_nv4 and not need_fp8_bwd:
         return None
 
     weights = _get_or_pack_head_weights(
         w_eff,
-        fp8_backend=fp8_backend if (need_fp8_fwd or need_fp8_bwd) else None,
+        fwd_fp8_backend=(fwd_fp8_backend if need_fp8_fwd else None),
+        bwd_fp8_backend=(bwd_fp8_backend if need_fp8_bwd else None),
         need_fp8_fwd=need_fp8_fwd,
         need_fp8_bwd=need_fp8_bwd,
         need_nvfp4_bwd=want_bwd_nv4,
     )
+    if (
+        weights is None
+        and need_fp8_fwd
+        and need_fp8_bwd
+        and fwd_fp8_backend == "mxfp8"
+        and bwd_fp8_backend == "deepgemm"
+    ):
+        # Tight VRAM fallback: share one DeepGEMM weight payload across forward & backward.
+        fwd_fp8_backend = "deepgemm"
+        weights = _get_or_pack_head_weights(
+            w_eff,
+            fwd_fp8_backend="deepgemm",
+            bwd_fp8_backend="deepgemm",
+            need_fp8_fwd=True,
+            need_fp8_bwd=True,
+            need_nvfp4_bwd=False,
+        )
     if weights is None:
         return None
 
-    fwd_backend = fp8_backend if need_fp8_fwd else None
-    bwd_backend = "nvfp4" if want_bwd_nv4 else str(fp8_backend)
+    fwd_backend = fwd_fp8_backend if need_fp8_fwd else None
+    bwd_backend = "nvfp4" if want_bwd_nv4 else str(bwd_fp8_backend)
     logits_width = weights.vocab_pad128 if fwd_backend == "deepgemm" else vocab_size
     return LowpHeadPlan(
         fwd_backend=fwd_backend,
@@ -873,6 +949,9 @@ def lowp_head_forward_chunk(
         if logits_buf is not None and logits_buf.shape[1] == plan.vocab_size:
             return torch.matmul(x_c, w_eff.t(), out=logits_buf[:m])
         return torch.matmul(x_c, w_eff.t())
+    if plan.fwd_backend == "mxfp8":
+        dst = logits_buf[:m] if (logits_buf is not None and logits_buf.shape[1] == plan.vocab_size) else None
+        return frozen_fp8_mm_nt(x_c, plan.fp8_fwd, out=dst, min_m=_MIN_LOWP_CHUNK_ROWS)
     if plan.fwd_backend == "deepgemm":
         m_pad = deepgemm_head_bucket(m)
         dst_pad = (

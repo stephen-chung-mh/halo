@@ -7,10 +7,12 @@ import torch
 from peft import LoraConfig, get_peft_model
 from torch import nn
 
+from halo.kernels.lora_epilogues import fused_add_dropout_mm_
 from halo.kernels.lowp.frozen_fp8 import (
     FrozenFP8Weight,
     apply_frozen_fp8_to_peft_model,
     frozen_fp8_backend,
+    frozen_fp8_backend_pref,
     frozen_fp8_min_m,
     frozen_fp8_mm_nn,
     frozen_fp8_mm_nt,
@@ -18,6 +20,7 @@ from halo.kernels.lowp.frozen_fp8 import (
     frozen_weight_version_key,
     pack_frozen_weight_fp8,
 )
+from halo.kernels.muse_glimmer import fused_attn_sigmoid_gate_bwd, fused_o_dx_sigmoid_gate_dao
 
 
 class _TinyDenseMLP(nn.Module):
@@ -164,6 +167,76 @@ def test_non_multiple_of_16_fallback_for_hidden_shapes() -> None:
         dy = torch.randn(m, 32, dtype=torch.bfloat16)
         assert torch.equal(frozen_fp8_mm_nt(x, None, w, min_m=1), torch.mm(x, w.t()))
         assert torch.equal(frozen_fp8_mm_nn(dy, None, w, min_m=1), torch.mm(dy, w))
+
+
+def test_frozen_fp8_backend_pref_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_FROZEN_FP8_BACKEND", raising=False)
+    assert frozen_fp8_backend_pref() == "auto"
+    for val, expected in (
+        ("auto", "auto"),
+        ("DEEPGEMM", "deepgemm"),
+        ("mxfp8", "mxfp8"),
+        ("scaled_mm", "scaled_mm"),
+    ):
+        monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_BACKEND", val)
+        assert frozen_fp8_backend_pref() == expected
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_BACKEND", "bogus_backend")
+    with pytest.raises(ValueError, match="HALO_MUSE_GLIMMER_FROZEN_FP8_BACKEND"):
+        frozen_fp8_backend_pref()
+
+
+def test_fused_o_dx_sigmoid_gate_dao_cpu_fallback_parity() -> None:
+    """Verify fused o_proj LoRA-A dX + sigmoid-gate bwd + dA_o CPU fallback across drop/accum/rows==0."""
+    torch.manual_seed(7)
+    rows, q_dim, rank = 19, 64, 8
+    d_gated = torch.randn((rows, q_dim), dtype=torch.bfloat16)
+    d_h_o = torch.randn((rows, rank), dtype=torch.bfloat16)
+    a_o = torch.randn((rank, q_dim), dtype=torch.bfloat16)
+    attn_out = torch.randn((rows, q_dim), dtype=torch.bfloat16)
+    gate_pre = torch.randn((rows, q_dim), dtype=torch.bfloat16)
+    for drop_p, accum in ((0.0, False), (0.05, True), (0.05, False)):
+        dg_ref = d_gated.clone()
+        fused_add_dropout_mm_(dg_ref, d_h_o, a_o, drop_p, 12345)
+        d_gate_ref = torch.empty_like(d_gated)
+        d_attn_ref = fused_attn_sigmoid_gate_bwd(
+            dg_ref, attn_out, gate_pre, d_gate_ref, recompute_gated_inplace=True, drop_p=drop_p, drop_seed=12345
+        )
+        init_dao = torch.randn((rank, q_dim), dtype=torch.bfloat16)
+        dao_ref = (init_dao + torch.mm(d_h_o.float().t(), dg_ref.float()).to(torch.bfloat16)) if accum else torch.mm(
+            d_h_o.float().t(), dg_ref.float()
+        ).to(torch.bfloat16)
+
+        d_gate_got = torch.empty_like(d_gated)
+        dao_got = init_dao.clone()
+        d_attn_got = fused_o_dx_sigmoid_gate_dao(
+            d_gated,
+            d_h_o,
+            a_o,
+            attn_out,
+            gate_pre,
+            d_gate_got,
+            dao_got,
+            accum_dao=accum,
+            drop_p=drop_p,
+            drop_seed=12345,
+        )
+        assert torch.equal(d_attn_got, d_attn_ref)
+        assert torch.equal(d_gate_got, d_gate_ref)
+        assert torch.equal(dao_got, dao_ref)
+
+    # rows == 0 edge case must zero dao_out when accum_dao=False and preserve it when accum_dao=True.
+    empty_q = torch.empty((0, q_dim), dtype=torch.bfloat16)
+    empty_r = torch.empty((0, rank), dtype=torch.bfloat16)
+    dao_keep = torch.ones((rank, q_dim), dtype=torch.bfloat16)
+    d_attn_0 = fused_o_dx_sigmoid_gate_dao(
+        empty_q, empty_r, a_o, empty_q, empty_q, torch.empty_like(empty_q), dao_keep, accum_dao=True
+    )
+    assert tuple(d_attn_0.shape) == (0, q_dim)
+    assert torch.all(dao_keep == 1.0)
+    fused_o_dx_sigmoid_gate_dao(
+        empty_q, empty_r, a_o, empty_q, empty_q, torch.empty_like(empty_q), dao_keep, accum_dao=False
+    )
+    assert torch.all(dao_keep == 0.0)
 
 
 if __name__ == "__main__":

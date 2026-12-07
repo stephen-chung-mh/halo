@@ -662,13 +662,13 @@ def _get_or_init_slot(key: _CacheKey, weight_kn: torch.Tensor, owner: torch.Tens
     s_glob_w = (w_absmax * (1.0 / (6.0 * 448.0))).reshape(())
     slot = _WeightSlotState(
         owner_ref=weakref.ref(owner),
-        owner_version=-1 if owner_ver is None else owner_ver,
-        src_version=-1 if src_ver is None else src_ver,
+        owner_storage=owner_sref,
+        src_storage=src_sref,
+        owner_version=(-1 if owner_ver is None else owner_ver),
+        src_version=(-1 if src_ver is None else src_ver),
         weight_global_scale=s_glob_w,
         amax_ring=torch.zeros((4,), dtype=torch.int32, device=weight_kn.device),
         s_glob_a_buf=torch.empty((), dtype=torch.float32, device=weight_kn.device),
-        owner_storage=owner_sref,
-        src_storage=src_sref,
     )
     if owner_ver is not None and src_ver is not None:
         _slot_state_cache[key] = slot
@@ -714,13 +714,13 @@ def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight:
         owner_ref=weakref.ref(owner),
         owner_storage=StorageWeakRef(owner.untyped_storage()),
         src_storage=StorageWeakRef(weight_kn.untyped_storage()),
-        owner_version=-1 if owner_ver is None else owner_ver,
-        src_version=-1 if src_ver is None else src_ver,
+        owner_version=(-1 if owner_ver is None else owner_ver),
+        src_version=(-1 if src_ver is None else src_ver),
         q_data=q_data,
         q_data_t=q_data.t(),
-        q_version=-1 if q_ver is None else q_ver,
+        q_version=(-1 if q_ver is None else q_ver),
         scales=scales,
-        scales_version=-1 if sc_ver is None else sc_ver,
+        scales_version=(-1 if sc_ver is None else sc_ver),
         global_scale=s_glob,
         slot=slot,
         k_dim=int(weight_kn.shape[0]),
@@ -1146,10 +1146,11 @@ def prepare_nvfp4_delayed_prequant(
     if m_pad != m_dim or k_sf_pad != (entry.k_dim // 16):
         out_sf.zero_()
     capturing = torch.cuda.is_current_stream_capturing()
-    if capturing and _active_graph_captures:
-        step_ptr = _active_graph_captures[-1].record_occurrence(slot)
-    elif capturing:
-        step_ptr = _graph_step_ptr(norm_dev)
+    if capturing:
+        if _active_graph_captures and _active_graph_captures[-1].device == norm_dev:
+            step_ptr = _active_graph_captures[-1].record_occurrence(slot)
+        else:
+            step_ptr = _graph_step_ptr(norm_dev)
     else:
         step_ptr = _const_step_ptr(norm_dev, slot.ring_step % 3)
     return Nvfp4DelayedPrequantPlan(
