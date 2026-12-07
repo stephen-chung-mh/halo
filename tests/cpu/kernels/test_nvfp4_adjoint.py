@@ -8,6 +8,7 @@ import torch
 from halo.env import env_pinned
 from halo.kernels.lowp.nvfp4_adjoint import (
     _encode_e2m1_ties_to_even,
+    _nvfp4_scaled_mm,
     clear_nvfp4_bwd_cache,
     estimate_nvfp4_weight_bytes,
     get_or_pack_nvfp4_weight,
@@ -322,6 +323,63 @@ def test_nvfp4_fwd_mode_prefix_and_guards():
             assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=1000, device=torch.device("cpu")) == "off"
     finally:
         mg.nvfp4_fwd_enabled = orig_en
+
+
+def test_nvfp4_scaled_mm_direct_out_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Zero-alloc ``aten._scaled_mm_v2.out`` runs for matching contiguous ``out`` and falls back cleanly otherwise."""
+    import torch.nn.functional as F  # noqa: PLC0415
+
+    w = torch.randn(64, 32, dtype=torch.bfloat16)
+    entry = get_or_pack_nvfp4_weight(w)
+    q_a = torch.zeros((16, 32), dtype=torch.uint8)
+    sf_a = torch.zeros((128, 4), dtype=torch.float8_e4m3fn)
+    s_glob_a = torch.tensor(1.0, dtype=torch.float32)
+
+    out_calls: list[dict] = []
+    f_calls: list[dict] = []
+
+    class _FakeScaledMMv2:
+        @staticmethod
+        def overloads() -> list[str]:
+            return ["default", "out"]
+
+        @staticmethod
+        def out(*args, out: torch.Tensor):
+            out_calls.append({"args": args, "out": out})
+            out.fill_(3.0)
+            return out
+
+    def _fake_f_scaled_mm(*args, **kwargs):
+        f_calls.append({"args": args, "kwargs": kwargs})
+        return torch.full((16, 32), 5.0, dtype=kwargs["output_dtype"])
+
+    monkeypatch.setattr(torch.ops.aten, "_scaled_mm_v2", _FakeScaledMMv2, raising=False)
+    monkeypatch.setattr(F, "scaled_mm", _fake_f_scaled_mm)
+
+    # 1) Contiguous matching out -> zero-alloc aten._scaled_mm_v2.out with exact 2-element NVFP4 recipes/swizzles.
+    out_contig = torch.empty((16, 32), dtype=torch.bfloat16)
+    ret = _nvfp4_scaled_mm(q_a, sf_a, s_glob_a, entry, dtype=torch.bfloat16, out=out_contig)
+    assert ret is out_contig
+    assert len(out_calls) == 1 and len(f_calls) == 0
+    assert torch.all(out_contig == 3.0)
+    args = out_calls[0]["args"]
+    expected_recipes = [int(F.ScalingType.BlockWise1x16.value), int(F.ScalingType.TensorWise.value)]
+    expected_swizzles = [int(F.SwizzleType.SWIZZLE_32_4_4.value), int(F.SwizzleType.NO_SWIZZLE.value)]
+    assert args[3] == expected_recipes and args[6] == expected_recipes
+    assert args[4] == expected_swizzles and args[7] == expected_swizzles
+
+    # 2) out=None -> F.scaled_mm fallback.
+    ret_none = _nvfp4_scaled_mm(q_a, sf_a, s_glob_a, entry, dtype=torch.bfloat16, out=None)
+    assert len(out_calls) == 1 and len(f_calls) == 1
+    assert torch.all(ret_none == 5.0)
+
+    # 3) Non-contiguous out -> F.scaled_mm + copy_ fallback.
+    out_nc = torch.empty((32, 16), dtype=torch.bfloat16).t()
+    assert not out_nc.is_contiguous()
+    ret_nc = _nvfp4_scaled_mm(q_a, sf_a, s_glob_a, entry, dtype=torch.bfloat16, out=out_nc)
+    assert ret_nc is out_nc
+    assert len(out_calls) == 1 and len(f_calls) == 2
+    assert torch.all(out_nc == 5.0)
 
 
 if __name__ == "__main__":

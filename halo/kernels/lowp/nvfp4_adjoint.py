@@ -1220,6 +1220,60 @@ def nvfp4_frozen_bwd_mm(
     return _nvfp4_run_mm(grad_out, entry, force_dynamic=force_dynamic, headroom=_DELAYED_HEADROOM, out=out)
 
 
+def _nvfp4_scaled_mm(
+    q_a_u8: torch.Tensor,
+    sf_a: torch.Tensor,
+    s_glob_a: torch.Tensor,
+    entry: PackedNvfp4Weight,
+    *,
+    dtype: torch.dtype,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run Blackwell NVFP4 ``scaled_mm`` with zero-alloc ``aten._scaled_mm_v2.out`` when ``out`` matches directly."""
+    q_a = q_a_u8.view(torch.float4_e2m1fn_x2)
+    direct_out = (
+        out is not None
+        and out.is_contiguous()
+        and out.dtype == dtype
+        and out.device == q_a_u8.device
+        and tuple(out.shape) == (int(q_a_u8.shape[0]), entry.n_dim)
+    )
+    if direct_out and hasattr(torch.ops.aten, "_scaled_mm_v2") and "out" in torch.ops.aten._scaled_mm_v2.overloads():
+        recipes = [int(F.ScalingType.BlockWise1x16.value), int(F.ScalingType.TensorWise.value)]
+        swizzles = [int(F.SwizzleType.SWIZZLE_32_4_4.value), int(F.SwizzleType.NO_SWIZZLE.value)]
+        torch.ops.aten._scaled_mm_v2.out(
+            q_a,
+            entry.q_data_t,
+            [sf_a, s_glob_a],
+            recipes,
+            swizzles,
+            [entry.scales, entry.global_scale],
+            recipes,
+            swizzles,
+            None,
+            dtype,
+            [],
+            False,
+            out=out,
+        )
+        return out
+    res = F.scaled_mm(
+        q_a,
+        entry.q_data_t,
+        scale_a=[sf_a, s_glob_a],
+        scale_recipe_a=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
+        scale_b=[entry.scales, entry.global_scale],
+        scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
+        swizzle_a=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
+        swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
+        output_dtype=dtype,
+    )
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
 def _nvfp4_run_mm(
     x_in: torch.Tensor,
     entry: PackedNvfp4Weight,
@@ -1320,19 +1374,9 @@ def _nvfp4_run_mm(
             slot.ring_step = step + 1
         s_glob_a = slot.s_glob_a_buf
 
-    res = F.scaled_mm(
-        out_q.view(torch.float4_e2m1fn_x2),
-        entry.q_data_t,
-        scale_a=[out_sf, s_glob_a],
-        scale_recipe_a=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
-        scale_b=[entry.scales, entry.global_scale],
-        scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
-        swizzle_a=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
-        swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
-        output_dtype=x_in.dtype,
-    )
-    if orig_m != m_dim:
-        res = res[:orig_m]
+    if orig_m == m_dim:
+        return _nvfp4_scaled_mm(out_q, out_sf, s_glob_a, entry, dtype=x_in.dtype, out=out)
+    res = _nvfp4_scaled_mm(out_q, out_sf, s_glob_a, entry, dtype=x_in.dtype, out=None)[:orig_m]
     if out is not None:
         out.copy_(res)
         return out
@@ -1360,21 +1404,7 @@ def nvfp4_frozen_prequant_mm_slice(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run Blackwell NVFP4 matmul on a 128-row-aligned pre-quantized ``(q_slice, sf_slice, s_glob)`` slice."""
-    res = F.scaled_mm(
-        q_slice.view(torch.float4_e2m1fn_x2),
-        entry.q_data_t,
-        scale_a=[sf_slice, s_glob],
-        scale_recipe_a=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
-        scale_b=[entry.scales, entry.global_scale],
-        scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
-        swizzle_a=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
-        swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
-        output_dtype=dtype,
-    )
-    if out is not None:
-        out.copy_(res)
-        return out
-    return res
+    return _nvfp4_scaled_mm(q_slice, sf_slice, s_glob, entry, dtype=dtype, out=out)
 
 
 @dataclass(frozen=True)
@@ -1458,21 +1488,7 @@ def nvfp4_frozen_bwd_mm_prequant(
     """Run Blackwell NVFP4 ``grad_out @ W`` directly from producer-emitted ``plan`` buffers."""
     if plan.advance_step:
         entry.slot.ring_step += 1
-    res = F.scaled_mm(
-        plan.out_q.view(torch.float4_e2m1fn_x2),
-        entry.q_data_t,
-        scale_a=[plan.out_sf, plan.s_glob_buf],
-        scale_recipe_a=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
-        scale_b=[entry.scales, entry.global_scale],
-        scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
-        swizzle_a=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
-        swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
-        output_dtype=dtype,
-    )
-    if out is not None:
-        out.copy_(res)
-        return out
-    return res
+    return _nvfp4_scaled_mm(plan.out_q, plan.out_sf, plan.s_glob_buf, entry, dtype=dtype, out=out)
 
 
 def quantize_nvfp4_prefix(
