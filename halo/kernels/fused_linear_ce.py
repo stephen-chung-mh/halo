@@ -22,6 +22,7 @@ from halo.kernels.lowp.fused_linear_ce_lowp import (
 from halo.kernels.lowp.fused_linear_ce_lowp import (
     warm_lowp_head_weights as warm_lowp_head_weights,
 )
+from halo.kernels.lowp.precision_plan import ResolvedPrecisionPlan
 
 # Regime-adaptive wave-aligned chunk logit budgets at V=202k:
 # - Capacity regime (T > 16k on <150 GiB, or T > 8k on <150 GiB): 1152 rows (~444 MiB).
@@ -286,6 +287,7 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         return_acc: bool,
         active_indices: torch.Tensor | None,
         active_indices_strictly_increasing: bool,
+        precision_plan: ResolvedPrecisionPlan | None,
     ):
         batch, seq_len, hidden_dim = hidden_states.shape
         device = hidden_states.device
@@ -351,6 +353,7 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
                 need_w_grad=need_w_grad,
                 need_b_grad=need_b_grad,
                 n_active=n_active,
+                precision_plan=precision_plan,
             )
             if use_triton
             else None
@@ -592,12 +595,13 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         if not ctx.has_grad:
             need_x, need_w, need_b = getattr(ctx, "needs", (False, False, False))
             if not (need_x or need_w or need_b):
-                return (None,) * 13
+                return (None,) * 14
             shapes, dtypes, dev = ctx.input_shapes, ctx.input_dtypes, ctx.input_device
             return (
                 torch.zeros(shapes[0], device=dev, dtype=dtypes[0]) if need_x else None,
                 torch.zeros(shapes[1], device=dev, dtype=dtypes[1]) if need_w else None,
                 torch.zeros(shapes[2], device=dev, dtype=dtypes[2]) if need_b else None,
+                None,
                 None,
                 None,
                 None,
@@ -617,7 +621,7 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         gx = scale(grad_hidden, grad_loss.to(grad_hidden.dtype)) if need_x else None
         gw = scale(grad_weight, grad_loss.to(grad_weight.dtype)) if need_w else None
         gb = scale(grad_bias, grad_loss.to(grad_bias.dtype)) if need_b else None
-        return gx, gw, gb, None, None, None, None, None, None, None, None, None, None
+        return gx, gw, gb, None, None, None, None, None, None, None, None, None, None, None
 
 
 def fused_linear_cross_entropy(
@@ -635,6 +639,7 @@ def fused_linear_cross_entropy(
     return_token_accuracy: bool = True,
     active_indices: torch.Tensor | None = None,
     active_indices_strictly_increasing: bool = False,
+    precision_plan: ResolvedPrecisionPlan | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Causal next-token cross-entropy over active positions without materializing ``[B, S, V]`` logits.
 
@@ -657,6 +662,7 @@ def fused_linear_cross_entropy(
         return_token_accuracy,
         active_indices,
         active_indices_strictly_increasing,
+        precision_plan,
     )
 
 

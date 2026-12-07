@@ -20,10 +20,6 @@ from halo.kernels.lora_epilogues import (
 )
 from halo.kernels.lowp.frozen_fp8 import (
     _ue8m0_exp_and_inv,
-    frozen_fp8_backend,
-    frozen_fp8_backend_pref,
-    frozen_fp8_deepgemm_available,
-    frozen_fp8_mode,
     fused_attn_sigmoid_gate_fp8_fwd,
     fused_post_norm_res_pre_norm_fp8_fwd,
     fused_swiglu_fwd_b32_int4_fp8_drop,
@@ -32,12 +28,11 @@ from halo.kernels.lowp.frozen_fp8 import (
 )
 from halo.kernels.lowp.nvfp4_adjoint import (
     Nvfp4DelayedPrequantPlan,
-    nvfp4_bwd_enabled,
     nvfp4_emit_1d_block,
     nvfp4_emit_1d_block_vec4,
     quantize_nvfp4_prefix,
-    supports_nvfp4_adjoint,
 )
+from halo.kernels.lowp.precision_plan import resolve_precision_plan
 from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.masked_lora import (
     drop_threshold_u16,
@@ -3189,7 +3184,8 @@ def warm_muse_glimmer_kernels(
         fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, row_amax_out=amax16)
     replay_dropped_swiglu_(gu, dy, 0.05, 1, 1)
     expand_swiglu_derivative_(gu, gu.clone(), 1)
-    if nvfp4_bwd_enabled(device) and supports_nvfp4_adjoint(device) and hidden_size % 16 == 0:
+    precision_plan = resolve_precision_plan(device, tokens=1024)
+    if precision_plan.nvfp4_enabled and hidden_size % 16 == 0:
         rstd16 = torch.ones((16,), device=device, dtype=torch.float32)
         k_sf_pad = ((hidden_size // 16 + 3) // 4) * 4
         plan16 = Nvfp4DelayedPrequantPlan(
@@ -3256,8 +3252,7 @@ def warm_muse_glimmer_kernels(
                     nvfp4_col_offset=qkvg_prefix,
                 )
             quantize_nvfp4_prefix(qkvg_16[:, :qkvg_prefix].contiguous(), plan_qkvg16)
-    fp8_active = frozen_fp8_mode() != "off"
-    fp8_be = frozen_fp8_backend(device) if fp8_active else None
+    fp8_be = precision_plan.fp8_backend
     if fp8_be in ("deepgemm", "mxfp8") and hidden_size <= _MAX_SINGLE_PASS_HIDDEN and hidden_size % 128 == 0:
         seed_dev = torch.ones((), device=device, dtype=torch.int32)
         q16 = torch.empty((16, hidden_size), device=device, dtype=torch.float8_e4m3fn)
@@ -3275,8 +3270,7 @@ def warm_muse_glimmer_kernels(
             )
             if q_cols % 128 == 0:
                 qo16 = torch.empty((16, q_cols), device=device, dtype=torch.float8_e4m3fn)
-                dg_mixed = frozen_fp8_backend_pref() == "auto" and frozen_fp8_deepgemm_available(device)
-                o_backends = ("mxfp8", "deepgemm") if dg_mixed else ("mxfp8",)
+                o_backends = ("mxfp8", "deepgemm") if precision_plan.use_1k_deepgemm_sub else ("mxfp8",)
                 for o_be in o_backends:
                     for save_g in (True, False):
                         for sd in (1, seed_dev):
@@ -3289,7 +3283,7 @@ def warm_muse_glimmer_kernels(
                 fused_swiglu_fwd_b128_fp8_drop(gu, drop_p=0.0, drop_seed=0)
                 fused_swiglu_fwd_b32_int4_fp8_drop(gu, drop_p=0.05, drop_seed=1)
                 fused_swiglu_fwd_b32_int4_fp8_drop(gu, drop_p=0.0, drop_seed=0)
-                if frozen_fp8_backend_pref() == "auto" and frozen_fp8_deepgemm_available(device):
+                if precision_plan.use_1k_deepgemm_sub:
                     for sd in (1, seed_dev):
                         fused_swiglu_fwd_fp8_drop(gu, drop_p=0.05, drop_seed=sd, backend="deepgemm")
         else:

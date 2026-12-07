@@ -34,6 +34,7 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     pack_nvfp4_adjoint_weight,
     supports_nvfp4_adjoint,
 )
+from halo.kernels.lowp.precision_plan import ResolvedPrecisionPlan, resolve_ce_mode
 
 __all__ = [
     "LowpHeadPlan",
@@ -79,12 +80,7 @@ def fused_ce_lowp_mode() -> str:
 
 
 def _resolve_effective_mode(device: torch.device) -> str:
-    """Resolve ``auto`` against active frozen-base low-precision flags while keeping pure BF16 untouched by default.
-
-    Prefer 2-spike FP8 over E2M1 NVFP4 in ``auto`` because strictly non-negative probability residuals suffer
-    one-sided E2M1 zero-dead-zone tail bias (``+3.9%--10.7%`` L1 loss) whereas E4M3 FP8 cuts tail bias by
-    ``65x--84x`` while sharing one weight tensor across forward and backward on Blackwell DeepGEMM.
-    """
+    """Resolve ``auto`` against active frozen-base low-precision flags while keeping pure BF16 untouched by default."""
     mode = fused_ce_lowp_mode()
     if mode != "auto":
         return mode
@@ -92,14 +88,9 @@ def _resolve_effective_mode(device: torch.device) -> str:
     nv4 = nvfp4_bwd_mode()
     if fp8 == "off" and nv4 == "off":
         return "off"
-    has_fp8 = frozen_fp8_backend(device) is not None
-    if fp8 == "all" and has_fp8:
-        return "fp8"
-    if fp8 == "bwd" and has_fp8:
-        return "fp8_bwd"
-    if nv4 != "off" and nvfp4_bwd_enabled(device):
-        return "fp8_bwd" if has_fp8 else "nvfp4_bwd"
-    return "off"
+    fp8_be = frozen_fp8_backend(device)
+    nv4_on = nv4 != "off" and nvfp4_bwd_enabled(device)
+    return resolve_ce_mode(mode, fp8_mode=fp8, fp8_backend=fp8_be, nvfp4_enabled=nv4_on, model_qualified=True)
 
 
 @dataclass(frozen=True)
@@ -262,6 +253,7 @@ def resolve_lowp_head_plan(
     need_w_grad: bool,
     need_b_grad: bool,
     n_active: int,
+    precision_plan: ResolvedPrecisionPlan | None = None,
 ) -> LowpHeadPlan | None:
     """Return a validated low-precision plan for frozen-head fused linear CE, or ``None`` for exact BF16."""
     if (
@@ -281,13 +273,24 @@ def resolve_lowp_head_plan(
     ):
         return None
     device = hidden_states.device
-    eff_mode = _resolve_effective_mode(device)
-    if eff_mode == "off":
-        return None
+    if precision_plan is not None:
+        if not precision_plan.model_qualified:
+            return None
+        eff_mode = precision_plan.ce_mode
+        if eff_mode == "off":
+            return None
+        fp8_backend = (
+            precision_plan.fp8_backend if precision_plan.fp8_backend is not None else frozen_fp8_backend(device)
+        )
+        has_nv4 = precision_plan.nvfp4_enabled or supports_nvfp4_adjoint(device)
+    else:
+        eff_mode = _resolve_effective_mode(device)
+        if eff_mode == "off":
+            return None
+        fp8_backend = frozen_fp8_backend(device)
+        has_nv4 = supports_nvfp4_adjoint(device)
 
     vocab_size, hidden_dim = int(w_eff.shape[0]), int(w_eff.shape[1])
-    fp8_backend = frozen_fp8_backend(device)
-    has_nv4 = supports_nvfp4_adjoint(device)
 
     want_fwd_fp8 = eff_mode in ("fp8", "nvfp4")
     want_bwd_nv4 = eff_mode in ("nvfp4", "nvfp4_bwd")
@@ -367,7 +370,9 @@ def resolve_lowp_head_plan(
     )
 
 
-def warm_lowp_head_weights(w_eff: torch.Tensor) -> None:
+def warm_lowp_head_weights(
+    w_eff: torch.Tensor, *, precision_plan: ResolvedPrecisionPlan | None = None
+) -> None:
     """Pre-pack and cache frozen ``lm_head`` low-precision weights before backbone activation budgeting."""
     if (
         not w_eff.is_cuda
@@ -385,6 +390,7 @@ def warm_lowp_head_weights(w_eff: torch.Tensor) -> None:
         need_w_grad=False,
         need_b_grad=False,
         n_active=_MIN_LOWP_CHUNK_ROWS,
+        precision_plan=precision_plan,
     )
 
 

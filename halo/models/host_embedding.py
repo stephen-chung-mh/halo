@@ -36,14 +36,59 @@ def _has_hooks(module: nn.Module) -> bool:
     )
 
 
+def _weight_state_key(w: torch.Tensor) -> tuple[int, int | None, torch.dtype, tuple[int, ...]]:
+    try:
+        ver: int | None = int(w._version)
+    except RuntimeError:
+        ver = None
+    return (int(w.data_ptr()), ver, w.dtype, tuple(int(s) for s in w.shape))
+
+
+def _sync_hot_cache_if_needed(module: nn.Module, state: dict, *, force: bool = False) -> bool:
+    """Refresh the GPU hot-token cache when ``module.weight`` changes via ``load_state_dict`` or in-place edits."""
+    w = module.weight
+    if (
+        w.requires_grad
+        or w.is_cuda
+        or type(w) is not nn.Parameter
+        or type(w.data) is not torch.Tensor
+        or w.ndim != 2
+        or w.shape[0] < _MIN_VOCAB_FOR_OFFLOAD
+    ):
+        return False
+    cur_key = _weight_state_key(w)
+    if not force and not state["dirty"] and cur_key == state["weight_key"]:
+        return True
+    hot_k = min(int(state["requested_hot_rows"]), int(w.shape[0]))
+    hidden_dim = int(w.shape[1])
+    dtype = w.dtype
+    device: torch.device = state["device"]
+    hot_gpu: torch.Tensor = state["hot_gpu"]
+    if hot_gpu.shape == (hot_k, hidden_dim) and hot_gpu.dtype == dtype and hot_gpu.device == device:
+        hot_gpu.copy_(w.data[:hot_k].detach(), non_blocking=False)
+    else:
+        state["hot_gpu"] = w.data[:hot_k].detach().to(device=device, non_blocking=False).clone()
+        state["pin_buf"] = None
+    state["hot_k"] = hot_k
+    state["hidden_dim"] = hidden_dim
+    state["dtype"] = dtype
+    state["weight_key"] = cur_key
+    state["dirty"] = False
+    return True
+
+
 def restore_frozen_embedding(module: nn.Module) -> bool:
     """Restore an offloaded embedding table back to its original CUDA device."""
     state = getattr(module, _HOST_EMBED_STATE_ATTR, None)
     if state is None:
         return False
     device: torch.device = state["device"]
+    hook_handle = state.get("load_pre_hook")
+    if hook_handle is not None:
+        hook_handle.remove()
     orig_fwd = getattr(module, _HOST_EMBED_ORIG_ATTR, None)
-    module.weight.data = module.weight.data.to(device)
+    if type(module.weight.data) is torch.Tensor and not module.weight.is_cuda:
+        module.weight.data = module.weight.data.to(device)
     if orig_fwd is not None:
         module.forward = orig_fwd
     delattr(module, _HOST_EMBED_STATE_ATTR)
@@ -121,35 +166,50 @@ def maybe_offload_frozen_embedding(
         "device": device,
         "hot_gpu": hot_gpu,
         "hot_k": hot_k,
+        "requested_hot_rows": hot_rows,
         "pin_buf": None,
         "hidden_dim": hidden_dim,
         "dtype": dtype,
         "post_norm": post_norm,
+        "weight_key": _weight_state_key(weight),
+        "dirty": False,
+        "load_pre_hook": None,
     }
+
+    def _on_load_state_dict_pre(mod: nn.Module, *_args) -> None:
+        st = getattr(mod, _HOST_EMBED_STATE_ATTR, None)
+        if st is not None:
+            st["dirty"] = True
+
+    state["load_pre_hook"] = module.register_load_state_dict_pre_hook(_on_load_state_dict_pre)
     setattr(module, _HOST_EMBED_STATE_ATTR, state)
     setattr(module, _HOST_EMBED_ORIG_ATTR, orig_forward)
 
     def _hybrid_forward(input_ids: torch.Tensor) -> torch.Tensor:
-        w = module.weight
-        if w.requires_grad or w.is_cuda:
+        if not _sync_hot_cache_if_needed(module, state):
             restore_frozen_embedding(module)
             return orig_forward(input_ids)
         if not input_ids.is_cuda:
             return orig_forward(input_ids)
+        w = module.weight
+        cur_hot_gpu: torch.Tensor = state["hot_gpu"]
+        cur_hot_k: int = state["hot_k"]
+        cur_hidden: int = state["hidden_dim"]
+        cur_dtype: torch.dtype = state["dtype"]
         orig_shape = input_ids.shape
         flat_gpu = input_ids.reshape(-1)
         n_tok = int(flat_gpu.numel())
-        out_2d = torch.empty((n_tok, hidden_dim), device=device, dtype=dtype)
+        out_2d = torch.empty((n_tok, cur_hidden), device=device, dtype=cur_dtype)
         # Blocking D2H on tiny int64 ids also synchronizes the default stream before reusing pin_buf.
         ids_cpu = flat_gpu.detach().to("cpu", non_blocking=False)
-        cold_pos_cpu = (ids_cpu >= hot_k).nonzero(as_tuple=False).squeeze(-1)
-        torch.index_select(hot_gpu, 0, flat_gpu.clamp(0, hot_k - 1), out=out_2d)
+        cold_pos_cpu = (ids_cpu >= cur_hot_k).nonzero(as_tuple=False).squeeze(-1)
+        torch.index_select(cur_hot_gpu, 0, flat_gpu.clamp(0, cur_hot_k - 1), out=out_2d)
         n_cold = int(cold_pos_cpu.numel())
         if n_cold > 0:
             pin_buf: torch.Tensor | None = state["pin_buf"]
-            if pin_buf is None or pin_buf.shape[0] < n_cold:
+            if pin_buf is None or pin_buf.shape[0] < n_cold or pin_buf.shape[1] != cur_hidden or pin_buf.dtype != cur_dtype:
                 alloc_rows = max(n_cold, 4096)
-                pin_buf = torch.empty((alloc_rows, hidden_dim), dtype=dtype, pin_memory=True)
+                pin_buf = torch.empty((alloc_rows, cur_hidden), dtype=cur_dtype, pin_memory=True)
                 state["pin_buf"] = pin_buf
             cold_tok_cpu = ids_cpu.index_select(0, cold_pos_cpu)
             cold_slice = pin_buf[:n_cold]
@@ -157,7 +217,7 @@ def maybe_offload_frozen_embedding(
             cold_pos_gpu = cold_pos_cpu.to(device, non_blocking=True)
             cold_emb_gpu = cold_slice.to(device, non_blocking=True)
             out_2d.index_copy_(0, cold_pos_gpu, cold_emb_gpu)
-        out = out_2d.view(*orig_shape, hidden_dim)
+        out = out_2d.view(*orig_shape, cur_hidden)
         if post_norm is not None:
             out = post_norm(out)
         return out

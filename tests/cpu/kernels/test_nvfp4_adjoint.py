@@ -252,5 +252,77 @@ def test_quantize_nvfp4_prefix_and_gate_bwd_guards():
     assert p0.data_ptr() == tbl._slabs[0].data_ptr()
 
 
+def test_nvfp4_fwd_mode_prefix_and_guards():
+    """Forward NVFP4 env parsing, early-depth prefix scaling, and CPU non-Blackwell fallback guards."""
+    from halo.kernels.lowp.nvfp4_adjoint import (  # noqa: PLC0415
+        nvfp4_fwd_enabled,
+        nvfp4_fwd_mode,
+        nvfp4_fwd_prefix_layers,
+        nvfp4_fwd_uses,
+        pack_nvfp4_fwd_weight,
+    )
+
+    with env_pinned("HALO_NVFP4_FROZEN_FWD", ""):
+        assert nvfp4_fwd_mode() == "off"
+    for raw, expected in (
+        ("off", "off"),
+        ("0", "off"),
+        ("gu_prefix", "gu_prefix"),
+        ("mlp_prefix", "mlp_prefix"),
+        ("all", "mlp_prefix"),
+        ("1", "mlp_prefix"),
+        ("bogus", "off"),
+    ):
+        with env_pinned("HALO_NVFP4_FROZEN_FWD", raw):
+            assert nvfp4_fwd_mode() == expected
+    assert nvfp4_fwd_prefix_layers(0) == 0
+    assert nvfp4_fwd_prefix_layers(4) == 1
+    assert nvfp4_fwd_prefix_layers(52) == 16
+    with env_pinned("HALO_NVFP4_FROZEN_FWD", "mlp_prefix"):
+        assert not nvfp4_fwd_enabled(torch.device("cpu"))
+        assert not nvfp4_fwd_uses("gu", 0, 52, torch.device("cpu"))
+    assert pack_nvfp4_fwd_weight(torch.randn(32, 64, dtype=torch.bfloat16)) is None
+
+    # Offloading changes the data address. A live layer must still find its own slot afterwards.
+    from halo.kernels.lowp.nvfp4_adjoint import _cache_key  # noqa: PLC0415
+
+    w1 = torch.empty((32, 64), dtype=torch.bfloat16)
+    w2 = torch.empty((32, 64), dtype=torch.bfloat16)
+    original_key = _cache_key(w1)
+    w1.untyped_storage().resize_(0)
+    w2.untyped_storage().resize_(0)
+    assert w1.untyped_storage().data_ptr() == 0 and w2.untyped_storage().data_ptr() == 0
+    assert _cache_key(w1) == original_key
+    assert _cache_key(w1) != _cache_key(w2)
+
+    # Data-free spherical energy conservation ratio restores MMSE weight clipping norm shrinkage (g_glob > 1.0).
+    from halo.kernels.lowp.nvfp4_adjoint import _nvfp4_frobenius_energy_ratio, pack_nvfp4_weight_mse  # noqa: PLC0415
+
+    torch.manual_seed(11)
+    w_kn = torch.randn((64, 128), dtype=torch.bfloat16)
+    q_u8, scales, s_glob = pack_nvfp4_weight_mse(w_kn)
+    g_glob = _nvfp4_frobenius_energy_ratio(w_kn, q_u8, scales, s_glob)
+    assert g_glob.ndim == 0 and 1.001 <= float(g_glob.item()) <= 1.05
+
+    # Small-token sticky guard + 16-alignment guard in _resolve_effective_nvfp4_fwd_mode.
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import halo.models.families.muse_glimmer as mg  # noqa: PLC0415
+
+    dummy_layers = [SimpleNamespace()]
+    orig_en = mg.nvfp4_fwd_enabled
+    try:
+        mg.nvfp4_fwd_enabled = lambda _dev: True
+        with env_pinned("HALO_NVFP4_FROZEN_FWD", "mlp_prefix"):
+            assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=1024, device=torch.device("cpu")) == "off"
+            assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=1000, device=torch.device("cpu")) == "off"
+            assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=4096, device=torch.device("cpu")) == "mlp_prefix"
+            setattr(dummy_layers[0], mg._FP8_PACK_ATTR, (None, SimpleNamespace(nvfp4_fwd_mode="mlp_prefix")))
+            assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=1024, device=torch.device("cpu")) == "mlp_prefix"
+            assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=1000, device=torch.device("cpu")) == "off"
+    finally:
+        mg.nvfp4_fwd_enabled = orig_en
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
