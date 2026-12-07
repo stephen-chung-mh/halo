@@ -26,7 +26,8 @@ from halo.kernels.fused_linear_ce import (
     warm_fused_linear_ce_kernel,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.lowp.fused_linear_ce_lowp import warm_lowp_head_weights
+from halo.kernels.lowp.fused_linear_ce_lowp import fused_ce_lowp_mode, warm_lowp_head_weights
+from halo.kernels.lowp.precision_plan import resolve_precision_plan
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.packed_position_ids import no_position_restart_context
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
@@ -496,9 +497,19 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 and type(head_w.data) is torch.Tensor
             ):
                 v_cut = projected.head.transform.vocab_size
+                last_plan = getattr(projected.backbone, "_halo_last_precision_plan", None)
+                warm_plan = (
+                    resolve_precision_plan(
+                        head_w.device,
+                        ce_pref=fused_ce_lowp_mode(),
+                        model_qualified=last_plan.model_qualified,
+                    )
+                    if last_plan is not None
+                    else None
+                )
                 warm_lowp_head_weights(
                     head_w if v_cut is None else head_w[:v_cut],
-                    precision_plan=getattr(projected.backbone, "_halo_last_precision_plan", None),
+                    precision_plan=warm_plan,
                 )
         with no_position_restart_context(enabled=no_pos_restart):
             hidden = projected.backbone(**{**backbone_inputs, "use_cache": False}).last_hidden_state

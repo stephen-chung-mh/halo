@@ -1991,7 +1991,12 @@ class _FrozenFP8BaseLinear(nn.Linear):
     _halo_fp8_min_m: int
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:  # noqa: A002
-        if self.weight.requires_grad or not input.is_cuda or input.dtype != torch.bfloat16:
+        if (
+            self.weight.requires_grad
+            or not input.is_cuda
+            or input.dtype != torch.bfloat16
+            or type(self.weight.data) is not torch.Tensor
+        ):
             return super().forward(input)
         return _FrozenBaseFP8LinearFn.apply(
             input, self.weight, self._halo_fp8_cache, self._halo_fp8_mode, self._halo_fp8_min_m
@@ -2019,6 +2024,7 @@ def apply_frozen_fp8_to_peft_model(model: nn.Module, *, mode: str = "all", min_m
             type(base) is not nn.Linear
             or base.bias is not None
             or type(base.weight) is not nn.Parameter
+            or type(base.weight.data) is not torch.Tensor
             or base.weight.requires_grad
         ):
             continue

@@ -275,6 +275,34 @@ def test_extract_lora_slot_rejects_tensor_subclass_weights() -> None:
     assert isinstance(wrapped, nn.Parameter) and type(wrapped.data) is _FakeShardedTensor
     lora_mod.base_layer.weight = wrapped
     assert _extract_lora_slot(lora_mod) is None
+    assert frozen_fp8.apply_frozen_fp8_to_peft_model(model, mode="all") == 0
+
+
+def test_pre_backbone_warm_plan_tracks_mid_run_env_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Freshly resolving warm_plan from last_plan.model_qualified prevents 1-step-lagged head warming after all->off."""
+    dev = _fake_cuda_device(0)
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "all")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "off")
+    monkeypatch.setenv("HALO_FUSED_CE_LOWP", "auto")
+    monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
+    monkeypatch.setattr(frozen_fp8, "_mxfp8_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
+
+    step1_plan = resolve_precision_plan(dev, tokens=4096, ce_pref="auto", model_qualified=True)
+    assert step1_plan.ce_mode == "fp8"
+
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "off")
+    step2_warm_plan = resolve_precision_plan(
+        dev, ce_pref=fused_linear_ce_lowp.fused_ce_lowp_mode(), model_qualified=step1_plan.model_qualified
+    )
+    assert step2_warm_plan.ce_mode == "off"
+
+    # Unqualified fallback plan stays exact BF16 even when env is flipped back to all.
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "all")
+    unqual_warm = resolve_precision_plan(
+        dev, ce_pref=fused_linear_ce_lowp.fused_ce_lowp_mode(), model_qualified=False
+    )
+    assert unqual_warm.ce_mode == "off"
 
 
 if __name__ == "__main__":

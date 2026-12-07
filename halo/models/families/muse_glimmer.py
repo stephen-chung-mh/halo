@@ -4655,7 +4655,18 @@ def _build_text_model_forward(original):
             gc_cached: StaticDecoderGraphCache | None = getattr(self, "_halo_static_graph_cache", None)
             if gc_cached is not None and gc_cached._graph is not None:
                 gc_cached.clear()
-            self._halo_last_precision_plan = None
+            fallback_dev = (
+                embeds.device
+                if isinstance(embeds, torch.Tensor)
+                else (
+                    inputs_embeds.device
+                    if isinstance(inputs_embeds, torch.Tensor)
+                    else (input_ids.device if isinstance(input_ids, torch.Tensor) else torch.device("cpu"))
+                )
+            )
+            self._halo_last_precision_plan = resolve_precision_plan(
+                fallback_dev, ce_pref=fused_ce_lowp_mode(), model_qualified=False
+            )
             _restore_all_bf16_shadows(self.layers[: self.config.num_hidden_layers])
             if reason is not None:
                 _log_fused_skip_once(self, reason)
