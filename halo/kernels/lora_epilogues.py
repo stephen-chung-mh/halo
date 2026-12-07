@@ -13,6 +13,7 @@ from triton.language.extra import libdevice
 
 from halo.kernels.fused_glu import GluCombine, _glu_forward
 from halo.kernels.lowp.frozen_fp8 import rowwise_fp8_from_amax_and_drop
+from halo.kernels.lowp.nvfp4_adjoint import Nvfp4DelayedPrequantPlan, nvfp4_emit_1d_block_vec4
 from halo.kernels.masked_lora import (
     cpu_philox_mask,
     drop_threshold_u16,
@@ -1266,6 +1267,7 @@ def _glu_fwd_and_quant_b128_kernel(
     sw_out_ptr,
     q_out_ptr,
     s_out_ptr,
+    row_amax_ptr,
     stride_gu,
     stride_sw,
     stride_q,
@@ -1273,6 +1275,7 @@ def _glu_fwd_and_quant_b128_kernel(
     inter_dim,
     n_groups,
     GROUPS_PER_CTA: tl.constexpr,
+    EMIT_ROW_AMAX: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     gblk = tl.program_id(1).to(tl.int64)
@@ -1287,6 +1290,11 @@ def _glu_fwd_and_quant_b128_kernel(
 
     sw = (g * tl.sigmoid(g) * u).to(sw_out_ptr.dtype.element_ty)
     tl.store(sw_out_ptr + row * stride_sw + cols, sw, mask=mask)
+    if EMIT_ROW_AMAX:
+        bmax = tl.max(tl.where(mask, tl.abs(sw.to(tl.float32)), 0.0))
+        bmax_i32 = bmax.to(tl.int32, bitcast=True)
+        if bmax_i32 > tl.load(row_amax_ptr + row, cache_modifier=".cg"):
+            tl.atomic_max(row_amax_ptr + row, bmax_i32)
 
     sg = tl.maximum(tl.max(tl.abs(g), axis=1) * (1.0 / 127.0), 1e-12)
     su = tl.maximum(tl.max(tl.abs(u), axis=1) * (1.0 / 127.0), 1e-12)
@@ -1305,6 +1313,7 @@ def _b128_swiglu_bwd_with_out_kernel(
     s_ptr,
     dy_ptr,
     dgate_up_ptr,
+    row_amax_ptr,
     stride_q,
     stride_s,
     stride_dy,
@@ -1318,6 +1327,7 @@ def _b128_swiglu_bwd_with_out_kernel(
     WRITE_SWIGLU_INPLACE: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
     GROUPS_PER_CTA: tl.constexpr,
+    EMIT_ROW_AMAX: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     gblk = tl.program_id(1).to(tl.int64)
@@ -1335,10 +1345,18 @@ def _b128_swiglu_bwd_with_out_kernel(
 
     sig = tl.sigmoid(g)
     silu_g = g * sig
-    du = dy * silu_g
-    dg = dy * u * sig * (1.0 + g * (1.0 - sig))
-    tl.store(dgate_up_ptr + row * stride_dgu + cols, dg.to(dgate_up_ptr.dtype.element_ty), mask=mask)
-    tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du.to(dgate_up_ptr.dtype.element_ty), mask=mask)
+    du_dt = (dy * silu_g).to(dgate_up_ptr.dtype.element_ty)
+    dg_dt = (dy * u * sig * (1.0 + g * (1.0 - sig))).to(dgate_up_ptr.dtype.element_ty)
+    tl.store(dgate_up_ptr + row * stride_dgu + cols, dg_dt, mask=mask)
+    tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du_dt, mask=mask)
+    if EMIT_ROW_AMAX:
+        bmax = tl.maximum(
+            tl.max(tl.where(mask, tl.abs(dg_dt.to(tl.float32)), 0.0)),
+            tl.max(tl.where(mask, tl.abs(du_dt.to(tl.float32)), 0.0)),
+        )
+        bmax_i32 = bmax.to(tl.int32, bitcast=True)
+        if bmax_i32 > tl.load(row_amax_ptr + row, cache_modifier=".cg"):
+            tl.atomic_max(row_amax_ptr + row, bmax_i32)
 
     if WRITE_SWIGLU_INPLACE:
         sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
@@ -1351,6 +1369,121 @@ def _b128_swiglu_bwd_with_out_kernel(
             keep = tl.interleave((h & 0xFFFF) >= t16, (h >> 16) >= t16)
             sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
         tl.store(dy_ptr + row * stride_dy + cols, sw, mask=mask)
+
+
+@triton.jit(do_not_specialize=["rows", "base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _b128_swiglu_bwd_nvfp4_kernel(
+    q_ptr,
+    s_ptr,
+    dy_ptr,
+    dgate_up_ptr,
+    out_q_ptr,
+    out_sf_ptr,
+    ring_ptr,
+    out_s_glob_ptr,
+    step_ptr,
+    rows,
+    stride_q,
+    stride_s,
+    stride_dy,
+    stride_dgu,
+    inter_dim,
+    n_groups,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    WRITE_SWIGLU_INPLACE: tl.constexpr,
+    HAS_DROPOUT: tl.constexpr,
+    GROUPS_PER_CTA: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    HEADROOM: tl.constexpr,
+    K_SF_PAD: tl.constexpr,
+):
+    """Dequantize Block-128 INT8 ``gate_up`` tiles, compute SwiGLU backward, and emit Blackwell ``SWIZZLE_32_4_4``
+    NVFP4 ``d_gate_up`` from registers in one pass (capped at ``maxnreg=64`` for 50% SM100 occupancy)."""
+    gblk = tl.program_id(0).to(tl.int64)
+    row_blk = tl.program_id(1).to(tl.int64)
+    grp_offs = gblk * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
+    g_mask = grp_offs < n_groups
+    c_in = tl.arange(0, 128)
+    cols = grp_offs[:, None] * 128 + c_in[None, :]
+    mask = g_mask[:, None] & (cols < inter_dim)
+    col0 = gblk * (GROUPS_PER_CTA * 128)
+    BLOCK_N: tl.constexpr = GROUPS_PER_CTA * 128
+    total_k = 2 * inter_dim
+
+    step = tl.load(step_ptr) & 0x7FFFFFFF
+    read_idx = step % 3
+    write_idx = (step + 1) % 3
+    clear_idx = (step + 2) % 3
+    prev_i32 = tl.load(ring_ptr + read_idx)
+    prev_amax = prev_i32.to(tl.float32, bitcast=True)
+    is_valid = (prev_amax > 1e-9) & (prev_amax < 1e30)
+    fb_i32 = tl.load(ring_ptr + 3, mask=~is_valid, other=0)
+    fb_amax = fb_i32.to(tl.float32, bitcast=True)
+    safe_amax = tl.where(is_valid, prev_amax, tl.where((fb_amax > 1e-9) & (fb_amax < 1e30), fb_amax, 1.0))
+    s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
+    inv_s_glob = 1.0 / s_glob
+    if gblk == 0 and row_blk == 0:
+        tl.store(out_s_glob_ptr, s_glob)
+        tl.store(ring_ptr + clear_idx, prev_i32 & 0)
+        tl.store(ring_ptr + 3, prev_i32, mask=is_valid)
+
+    cta_max = tl.full((), 0.0, dtype=tl.float32)
+    out_dt = dgate_up_ptr.dtype.element_ty
+    for r_i in tl.static_range(0, BLOCK_M):
+        row = row_blk * BLOCK_M + r_i
+        if row < rows:
+            sg = tl.load(s_ptr + row * stride_s + grp_offs, mask=g_mask, other=0.0)
+            su = tl.load(s_ptr + row * stride_s + n_groups + grp_offs, mask=g_mask, other=0.0)
+            g = tl.load(q_ptr + row * stride_q + cols, mask=mask, other=0).to(tl.float32) * sg[:, None]
+            u = tl.load(q_ptr + row * stride_q + inter_dim + cols, mask=mask, other=0).to(tl.float32) * su[:, None]
+            dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
+
+            sig = tl.sigmoid(g)
+            silu_g = g * sig
+            du_dt = (dy * silu_g).to(out_dt)
+            dg_dt = (dy * u * sig * (1.0 + g * (1.0 - sig))).to(out_dt)
+            tl.store(dgate_up_ptr + row * stride_dgu + cols, dg_dt, mask=mask)
+            tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du_dt, mask=mask)
+
+            dg_1d = tl.reshape(tl.where(mask, dg_dt.to(tl.float32), 0.0), (BLOCK_N,))
+            du_1d = tl.reshape(tl.where(mask, du_dt.to(tl.float32), 0.0), (BLOCK_N,))
+            mg = nvfp4_emit_1d_block_vec4(
+                dg_1d, row, col0, inter_dim, total_k, out_q_ptr, out_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, BLOCK_N
+            )
+            mu = nvfp4_emit_1d_block_vec4(
+                du_1d,
+                row,
+                inter_dim + col0,
+                total_k,
+                total_k,
+                out_q_ptr,
+                out_sf_ptr,
+                s_glob,
+                inv_s_glob,
+                K_SF_PAD,
+                BLOCK_N,
+            )
+            cta_max = tl.maximum(cta_max, tl.maximum(mg, mu))
+
+            if WRITE_SWIGLU_INPLACE:
+                sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
+                if HAS_DROPOUT:
+                    pidx = ((base_row + row) * (inter_dim // 2) + grp_offs[:, None] * 64 + tl.arange(0, 64)[None, :]).to(
+                        tl.uint32
+                    )
+                    h = fmix32(pidx ^ drop_seed.to(tl.uint32))
+                    t16 = thresh_u16.to(tl.uint32)
+                    keep = tl.interleave((h & 0xFFFF) >= t16, (h >> 16) >= t16)
+                    sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
+                tl.store(dy_ptr + row * stride_dy + cols, sw, mask=mask)
+
+    cta_max_safe = tl.where((cta_max == cta_max) & (cta_max < 1e30), cta_max, 0.0)
+    cta_max_i32 = cta_max_safe.to(tl.int32, bitcast=True)
+    if cta_max_i32 > tl.load(ring_ptr + write_idx, cache_modifier=".cg"):
+        tl.atomic_max(ring_ptr + write_idx, cta_max_i32)
 
 
 def _b128_row_views(
@@ -1374,13 +1507,169 @@ def _b128_row_views(
     return q_view, s_view
 
 
+@triton.jit(do_not_specialize=["m_dim", "s_g", "s_u"])
+def _fused_lora_b_swiglu_quant_b128_kernel(
+    gu_ptr,
+    sw_ptr,
+    q_out_ptr,
+    s_out_ptr,
+    hg_ptr,
+    bg_ptr,
+    hu_ptr,
+    bu_ptr,
+    m_dim,
+    inter_dim: tl.constexpr,
+    n_groups: tl.constexpr,
+    rank_dim: tl.constexpr,
+    stride_gum,
+    stride_swm,
+    stride_qm,
+    stride_sm,
+    stride_hgm,
+    stride_hum,
+    stride_bgn,
+    stride_bun,
+    s_g,
+    s_u,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Single-pass Hopper 3-in-1 ``LoRA-B_gu + SwiGLU + B128 INT8`` with zero BF16 ``gate_up`` writeback."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * 128 + tl.arange(0, 128)
+    mask_m = rm < m_dim
+    mask_n = rn < inter_dim
+    mask_mn = mask_m[:, None] & mask_n[None, :]
+    out_dt = gu_ptr.dtype.element_ty
+
+    acc_g = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+    acc_u = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+    for k0 in range(0, rank_dim, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        mk = rk < rank_dim
+        hg = tl.load(hg_ptr + rm[:, None] * stride_hgm + rk[None, :], mask=mask_m[:, None] & mk[None, :], other=0.0)
+        bg = tl.load(bg_ptr + rn[:, None] * stride_bgn + rk[None, :], mask=mask_n[:, None] & mk[None, :], other=0.0)
+        acc_g = tl.dot(hg, tl.trans(bg), acc_g)
+        hu = tl.load(hu_ptr + rm[:, None] * stride_hum + rk[None, :], mask=mask_m[:, None] & mk[None, :], other=0.0)
+        bu = tl.load(bu_ptr + rn[:, None] * stride_bun + rk[None, :], mask=mask_n[:, None] & mk[None, :], other=0.0)
+        acc_u = tl.dot(hu, tl.trans(bu), acc_u)
+
+    g_ptrs = gu_ptr + rm[:, None] * stride_gum + rn[None, :]
+    u_ptrs = g_ptrs + inter_dim
+    g_bf = (tl.load(g_ptrs, mask=mask_mn, other=0.0).to(tl.float32) + acc_g * s_g).to(out_dt)
+    u_bf = (tl.load(u_ptrs, mask=mask_mn, other=0.0).to(tl.float32) + acc_u * s_u).to(out_dt)
+    gf = tl.where(mask_mn, g_bf.to(tl.float32), 0.0)
+    uf = tl.where(mask_mn, u_bf.to(tl.float32), 0.0)
+    sw_bf = ((gf * tl.sigmoid(gf)) * uf).to(out_dt)
+    tl.store(sw_ptr + rm[:, None] * stride_swm + rn[None, :], sw_bf, mask=mask_mn)
+
+    sg = tl.maximum(tl.max(tl.abs(gf), axis=1) * (1.0 / 127.0), 1e-12)
+    su = tl.maximum(tl.max(tl.abs(uf), axis=1) * (1.0 / 127.0), 1e-12)
+    qg = libdevice.rint(tl.clamp(gf * (1.0 / sg[:, None]), -127.0, 127.0)).to(tl.int8)
+    qu = libdevice.rint(tl.clamp(uf * (1.0 / su[:, None]), -127.0, 127.0)).to(tl.int8)
+    tl.store(q_out_ptr + rm[:, None] * stride_qm + rn[None, :], qg, mask=mask_mn)
+    tl.store(q_out_ptr + rm[:, None] * stride_qm + inter_dim + rn[None, :], qu, mask=mask_mn)
+    tl.store(s_out_ptr + rm * stride_sm + pid_n, sg, mask=mask_m)
+    tl.store(s_out_ptr + rm * stride_sm + n_groups + pid_n, su, mask=mask_m)
+
+
+def fused_lora_b_swiglu_quant_b128(
+    gate_up: torch.Tensor,
+    h_g: torch.Tensor,
+    b_g: torch.Tensor,
+    s_g: float,
+    h_u: torch.Tensor,
+    b_u: torch.Tensor,
+    s_u: float,
+    *,
+    sw_out: torch.Tensor | None = None,
+    packed_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``SwiGLU(gate_up + LoRA-B)`` and row-packed Block-128 INT8 tile in one pass (no ``gate_up`` writeback).
+
+    Caps Hopper ``num_warps=8`` register usage at ``maxnreg=128`` (2 CTAs/SM) to avoid the 130-reg occupancy cliff."""
+    rows, two_i = gate_up.shape
+    inter = two_i // 2
+    r_g = h_g.shape[1]
+    r_u = h_u.shape[1]
+    row_bytes = b128_int8_packed_row_bytes(inter)
+    n_groups = inter // _B128_GROUP
+    sw = torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype) if sw_out is None else sw_out
+    packed = (
+        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8)
+        if packed_out is None
+        else packed_out
+    )
+    q_view, s_view = _b128_row_views(packed, rows, inter, device=gate_up.device)
+    if rows == 0:
+        return sw, packed
+    if (
+        gate_up.is_cuda
+        and not _is_blackwell(gate_up.device)
+        and gate_up.dtype in (torch.bfloat16, torch.float16)
+        and gate_up.stride(1) == 1
+        and h_g.stride(1) == 1
+        and h_u.stride(1) == 1
+        and b_g.stride(1) == 1
+        and b_u.stride(1) == 1
+        and r_g == r_u
+        and r_g >= 16
+        and rows >= 16
+    ):
+        block_k = min(64, triton.next_power_of_2(r_g))
+        grid = (triton.cdiv(rows, 64), n_groups)
+        _fused_lora_b_swiglu_quant_b128_kernel[grid](
+            gate_up,
+            sw,
+            q_view,
+            s_view,
+            h_g,
+            b_g,
+            h_u,
+            b_u,
+            rows,
+            inter,
+            n_groups,
+            r_g,
+            gate_up.stride(0),
+            sw.stride(0),
+            q_view.stride(0),
+            s_view.stride(0),
+            h_g.stride(0),
+            h_u.stride(0),
+            b_g.stride(0),
+            b_u.stride(0),
+            float(s_g),
+            float(s_u),
+            BLOCK_M=64,
+            BLOCK_K=block_k,
+            num_warps=8,
+            num_stages=3,
+            maxnreg=128,
+        )
+        return sw, packed
+    gu_eff = gate_up.clone()
+    if gu_eff.is_cuda:
+        gu_eff[:, :inter].addmm_(h_g, b_g.t(), alpha=s_g)
+        gu_eff[:, inter:].addmm_(h_u, b_u.t(), alpha=s_u)
+    else:
+        gu_eff[:, :inter] = (gu_eff[:, :inter].float() + (h_g.float() @ b_g.float().t()) * s_g).to(gu_eff.dtype)
+        gu_eff[:, inter:] = (gu_eff[:, inter:].float() + (h_u.float() @ b_u.float().t()) * s_u).to(gu_eff.dtype)
+    return fused_glu_fwd_and_quant_b128(gu_eff, sw_out=sw, packed_out=packed)
+
+
 def fused_glu_fwd_and_quant_b128(
     gate_up: torch.Tensor,
     *,
     sw_out: torch.Tensor | None = None,
     packed_out: torch.Tensor | None = None,
+    row_amax_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute exact SwiGLU forward ``[T, I]`` and row-packed Block-128 symmetric INT8 ``uint8`` tile in one pass."""
+    """Compute exact SwiGLU forward ``[T, I]`` and row-packed Block-128 symmetric INT8 ``uint8`` tile in one pass.
+
+    When ``row_amax_out`` (``int32[T]``) is provided, populates per-row ``absmax(sw_out)`` bit-cast to ``int32``."""
     rows, two_i = gate_up.shape
     inter = two_i // 2
     row_bytes = b128_int8_packed_row_bytes(inter)
@@ -1393,14 +1682,21 @@ def fused_glu_fwd_and_quant_b128(
     )
     q_view, s_view = _b128_row_views(packed, rows, inter, device=gate_up.device)
     if rows == 0:
+        if row_amax_out is not None:
+            row_amax_out.zero_()
         return sw, packed
     if gate_up.is_cuda:
+        emit_amax = row_amax_out is not None
+        if emit_amax:
+            row_amax_out.zero_()
+        amax_arg = row_amax_out if emit_amax else s_view
         grid = (rows, triton.cdiv(n_groups, _B128_GROUPS_PER_CTA))
         _glu_fwd_and_quant_b128_kernel[grid](
             gate_up,
             sw,
             q_view,
             s_view,
+            amax_arg,
             gate_up.stride(0),
             sw.stride(0),
             q_view.stride(0),
@@ -1408,12 +1704,15 @@ def fused_glu_fwd_and_quant_b128(
             inter,
             n_groups,
             GROUPS_PER_CTA=_B128_GROUPS_PER_CTA,
+            EMIT_ROW_AMAX=emit_amax,
             num_warps=4,
         )
         return sw, packed
     g = gate_up[:, :inter].float()
     u = gate_up[:, inter:].float()
     sw.copy_((g * torch.sigmoid(g) * u).to(gate_up.dtype))
+    if row_amax_out is not None:
+        row_amax_out.copy_(sw.abs().amax(dim=-1).float().view(torch.int32))
     g_grp = g.view(rows, n_groups, _B128_GROUP)
     u_grp = u.view(rows, n_groups, _B128_GROUP)
     sg = torch.clamp(g_grp.abs().amax(dim=-1) * (1.0 / 127.0), min=1e-12)
@@ -1435,28 +1734,86 @@ def fused_b128_swiglu_packed_bwd_with_out(
     drop_p: float = 0.0,
     drop_seed: int = 0,
     base_row: int = 0,
+    row_amax_out: torch.Tensor | None = None,
+    nvfp4_plan: Nvfp4DelayedPrequantPlan | None = None,
 ) -> torch.Tensor:
     """Compute ``d_gate_up [T, 2*I]`` directly from a read-only Block-128 INT8 packed ``uint8`` tile and optionally
-    overwrite ``d_swiglu`` in place with recomputed ``silu(gate) * up`` (optionally ``fmix32``-dropped)."""
+    overwrite ``d_swiglu`` in place with recomputed ``silu(gate) * up`` (optionally ``fmix32``-dropped).
+    When ``row_amax_out`` (``int32[T]``) is provided, populates per-row ``absmax(d_gate_up)`` bit-cast to ``int32``.
+    When ``nvfp4_plan`` is provided on Blackwell CUDA, emits ``SWIZZLE_32_4_4`` NVFP4 ``d_gate_up`` from registers."""
     rows, inter = d_swiglu.shape
     expected = b128_int8_packed_tile_bytes(rows, inter)
     if packed.dtype != torch.uint8 or packed.numel() != expected:
         raise ValueError(
             f"Expected uint8 packed tile of {expected} bytes, got {packed.dtype} with {packed.numel()} bytes"
         )
+    if nvfp4_plan is not None and row_amax_out is not None:
+        raise ValueError("nvfp4_plan and row_amax_out are mutually exclusive")
     n_groups = inter // _B128_GROUP
     q_view, s_view = _b128_row_views(packed, rows, inter, device=d_swiglu.device)
     d_gate_up = torch.empty((rows, 2 * inter), device=d_swiglu.device, dtype=d_swiglu.dtype)
     if rows == 0:
+        if row_amax_out is not None:
+            row_amax_out.zero_()
         return d_gate_up
+    if nvfp4_plan is not None and not (
+        d_swiglu.is_cuda
+        and rows >= 16
+        and rows % 16 == 0
+        and inter >= _B128_GROUP
+        and inter % _B128_GROUP == 0
+        and d_swiglu.dtype in (torch.bfloat16, torch.float16)
+    ):
+        raise ValueError(
+            "nvfp4_plan requires CUDA bf16/fp16 with 16-aligned rows >= 16 and 128-aligned inter >= 128"
+        )
     has_drop = write_swiglu_inplace and drop_p > 0.0
     if d_swiglu.is_cuda:
+        if nvfp4_plan is not None:
+            block_m = 2
+            grid = (triton.cdiv(n_groups, _B128_GROUPS_PER_CTA), triton.cdiv(rows, block_m))
+            _b128_swiglu_bwd_nvfp4_kernel[grid](
+                q_view,
+                s_view,
+                d_swiglu,
+                d_gate_up,
+                nvfp4_plan.out_q,
+                nvfp4_plan.out_sf,
+                nvfp4_plan.ring,
+                nvfp4_plan.s_glob_buf,
+                nvfp4_plan.step_ptr,
+                rows,
+                q_view.stride(0),
+                s_view.stride(0),
+                d_swiglu.stride(0),
+                d_gate_up.stride(0),
+                inter,
+                n_groups,
+                int(base_row),
+                drop_threshold_u16(drop_p),
+                float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+                int(drop_seed) & 0x7FFFFFFF,
+                WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
+                HAS_DROPOUT=has_drop,
+                GROUPS_PER_CTA=_B128_GROUPS_PER_CTA,
+                BLOCK_M=block_m,
+                HEADROOM=nvfp4_plan.headroom,
+                K_SF_PAD=nvfp4_plan.k_sf_pad,
+                num_warps=4,
+                maxnreg=64,
+            )
+            return d_gate_up
+        emit_amax = row_amax_out is not None
+        if emit_amax:
+            row_amax_out.zero_()
+        amax_arg = row_amax_out if emit_amax else s_view
         grid = (rows, triton.cdiv(n_groups, _B128_GROUPS_PER_CTA))
         _b128_swiglu_bwd_with_out_kernel[grid](
             q_view,
             s_view,
             d_swiglu,
             d_gate_up,
+            amax_arg,
             q_view.stride(0),
             s_view.stride(0),
             d_swiglu.stride(0),
@@ -1470,6 +1827,7 @@ def fused_b128_swiglu_packed_bwd_with_out(
             WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
             HAS_DROPOUT=has_drop,
             GROUPS_PER_CTA=_B128_GROUPS_PER_CTA,
+            EMIT_ROW_AMAX=emit_amax,
             num_warps=4,
         )
         return d_gate_up
@@ -1485,6 +1843,8 @@ def fused_b128_swiglu_packed_bwd_with_out(
     sw = (silu_g * u).to(d_swiglu.dtype) if write_swiglu_inplace else None
     d_gate_up[:, :inter] = (dy * u * sig * (1.0 + g * (1.0 - sig))).to(d_swiglu.dtype)
     d_gate_up[:, inter:] = (dy * silu_g).to(d_swiglu.dtype)
+    if row_amax_out is not None:
+        row_amax_out.copy_(d_gate_up.abs().amax(dim=-1).float().view(torch.int32))
     if sw is not None:
         d_swiglu.copy_(sw)
         if has_drop:
@@ -1614,6 +1974,37 @@ def warm_lora_epilogue_kernels(
         sw_1, packed_1 = fused_glu_fwd_and_quant_b128(gu[:1])
         fused_b128_swiglu_packed_bwd_with_out(packed_1, sw_1, write_swiglu_inplace=True)
         fused_b128_swiglu_packed_bwd_with_out(packed_1, sw_1, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
+        if is_blackwell and dtype in (torch.bfloat16, torch.float16):
+            sw_16, packed_16 = fused_glu_fwd_and_quant_b128(gu[:16])
+            k_sf_pad = (((2 * inter) // 16 + 3) // 4) * 4
+            dummy_plan = Nvfp4DelayedPrequantPlan(
+                out_q=torch.empty((16, inter), device=device, dtype=torch.uint8),
+                out_sf=torch.zeros((128, k_sf_pad), device=device, dtype=torch.float8_e4m3fn),
+                ring=torch.zeros((4,), device=device, dtype=torch.int32),
+                s_glob_buf=torch.empty((), device=device, dtype=torch.float32),
+                step_ptr=torch.zeros((1,), device=device, dtype=torch.int32),
+                k_sf_pad=k_sf_pad,
+                headroom=16.0,
+                advance_step=False,
+            )
+            fused_b128_swiglu_packed_bwd_with_out(
+                packed_16, sw_16.clone(), write_swiglu_inplace=True, nvfp4_plan=dummy_plan
+            )
+            fused_b128_swiglu_packed_bwd_with_out(
+                packed_16, sw_16, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1, nvfp4_plan=dummy_plan
+            )
+        if not is_blackwell:
+            amax_1 = torch.zeros((1,), device=device, dtype=torch.int32)
+            fused_b128_swiglu_packed_bwd_with_out(packed_1, sw_1, write_swiglu_inplace=True, row_amax_out=amax_1)
+            fused_b128_swiglu_packed_bwd_with_out(
+                packed_1, sw_1, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1, row_amax_out=amax_1
+            )
+            if lora_rank >= 16 and dtype in (torch.bfloat16, torch.float16):
+                h_gu16 = torch.zeros((16, 2 * lora_rank), device=device, dtype=dtype)
+                b_gu16 = torch.zeros((inter, lora_rank), device=device, dtype=dtype)
+                fused_lora_b_swiglu_quant_b128(
+                    gu, h_gu16[:, :lora_rank], b_gu16, 1.0, h_gu16[:, lora_rank:], b_gu16, 1.0
+                )
     if lora_rank >= 16 and (lora_rank & (lora_rank - 1)) == 0 and dtype in (torch.bfloat16, torch.float16):
         s_t = torch.zeros((16, lora_rank), device=device, dtype=dtype)
         d_t = torch.zeros((16, lora_rank), device=device, dtype=dtype)

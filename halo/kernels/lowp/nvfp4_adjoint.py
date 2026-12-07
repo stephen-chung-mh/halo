@@ -449,18 +449,20 @@ def _quant_nvfp4_ptx_delayed_kernel(
     out_s_glob_ptr,
     step_ptr,
     M,
-    K,
+    K_PREFIX,
+    TOTAL_K,
     stride_xm,
     HEADROOM: tl.constexpr,
     K_SF_PAD: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K_GRP: tl.constexpr,
+    CLEAR_RING: tl.constexpr = True,
+    USE_VEC4: tl.constexpr = True,
 ):
     """Single-pass Blackwell PTX NVFP4 quantizer with a lock-free 3-slot ``atomic_max`` delayed-scale ring.
 
-    Reads an on-device step counter from ``step_ptr`` (so CUDA Graph replays advance modulo-3 slots without
-    host sync or recapturing), reads ``ring[step % 3]``, records the current call's ``amax`` into
-    ``ring[(step + 1) % 3]``, and CTA ``(0, 0)`` writes ``s_glob`` and clears ``ring[(step + 2) % 3]``."""
+    Supports both full quantization (``K_PREFIX == TOTAL_K, CLEAR_RING=True``) and split-producer prefix
+    quantization into a shared ``[M, TOTAL_K//2]`` / ``SWIZZLE_32_4_4`` destination (``CLEAR_RING=False``)."""
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
 
@@ -480,7 +482,7 @@ def _quant_nvfp4_ptx_delayed_kernel(
     s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
     inv_s_glob = 1.0 / s_glob
 
-    if pid_m == 0 and pid_k == 0:
+    if CLEAR_RING and pid_m == 0 and pid_k == 0:
         tl.store(out_s_glob_ptr, s_glob)
         tl.store(ring_ptr + clear_idx, prev_amax_i32 & 0)
         tl.store(ring_ptr + 3, prev_amax_i32, mask=is_valid)
@@ -490,12 +492,13 @@ def _quant_nvfp4_ptx_delayed_kernel(
     m_mask = m_offs < M
     g_local = tl.arange(0, BLOCK_K_GRP)
     g_offs = pid_k * BLOCK_K_GRP + g_local
-    g_mask = g_offs < (K // 16)
+    g_mask = g_offs < (K_PREFIX // 16)
 
     k_offs = pid_k * (BLOCK_K_GRP * 16) + tl.arange(0, BLOCK_K_GRP * 16)
-    k_mask = k_offs < K
+    k_mask = k_offs < K_PREFIX
+    m64 = m_offs.to(tl.int64)
     x_2d = tl.load(
-        x_ptr + m_offs[:, None] * stride_xm + k_offs[None, :],
+        x_ptr + m64[:, None] * stride_xm + k_offs[None, :],
         mask=m_mask[:, None] & k_mask[None, :],
         other=0.0,
     ).to(tl.float32)
@@ -523,20 +526,37 @@ def _quant_nvfp4_ptx_delayed_kernel(
     packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_M, BLOCK_K_GRP * 8))
     qk_offs = pid_k * (BLOCK_K_GRP * 8) + tl.arange(0, BLOCK_K_GRP * 8)
     tl.store(
-        out_q_ptr + m_offs[:, None] * (K // 2) + qk_offs[None, :],
+        out_q_ptr + m64[:, None] * (TOTAL_K // 2) + qk_offs[None, :],
         packed_2d,
-        mask=m_mask[:, None] & (qk_offs[None, :] < (K // 2)),
+        mask=m_mask[:, None] & (qk_offs[None, :] < (K_PREFIX // 2)),
     )
 
-    g_tile = g_offs // 4
-    g_in = g_offs % 4
-    sf_idx = (
-        ((pid_m // 4) * (K_SF_PAD // 4) + g_tile[None, :]) * 512
-        + (pid_m % 4) * 4
-        + m_local[:, None] * 16
-        + g_in[None, :]
-    )
-    tl.store(out_sf_ptr + sf_idx, s_f8, mask=m_mask[:, None] & g_mask[None, :])
+    m_tile = m64 // 128
+    m_quad = (m64 % 128) // 32
+    m_in32 = m64 % 32
+    if USE_VEC4:
+        N_QUAD: tl.constexpr = BLOCK_K_GRP // 4
+        s_3d = tl.reshape(s_f8, (BLOCK_M, N_QUAD, 4))
+        q_idx = (pid_k * N_QUAD) + tl.arange(0, N_QUAD)
+        g4 = tl.arange(0, 4)
+        sf_idx = (
+            (m_tile[:, None, None] * (K_SF_PAD // 4) + q_idx[None, :, None].to(tl.int64)) * 512
+            + m_in32[:, None, None] * 16
+            + m_quad[:, None, None] * 4
+            + g4[None, None, :]
+        )
+        sf_m = m_mask[:, None, None] & ((q_idx[None, :, None] * 4 + g4[None, None, :]) < (K_PREFIX // 16))
+        tl.store(out_sf_ptr + sf_idx, s_3d, mask=sf_m)
+    else:
+        g_tile = g_offs // 4
+        g_in = g_offs % 4
+        sf_idx = (
+            (m_tile[:, None] * (K_SF_PAD // 4) + g_tile[None, :].to(tl.int64)) * 512
+            + m_in32[:, None] * 16
+            + m_quad[:, None] * 4
+            + g_in[None, :]
+        )
+        tl.store(out_sf_ptr + sf_idx, s_f8, mask=m_mask[:, None] & g_mask[None, :])
 
 
 @triton.jit
@@ -583,6 +603,56 @@ def nvfp4_emit_1d_block(
     g_in4 = g_offs % 4
     sf_idx = (m_tile * (K_SF_PAD // 4) + g_tile) * 512 + m_in32 * 16 + m_quad * 4 + g_in4
     tl.store(out_sf_ptr + sf_idx, s_f8, mask=g_mask)
+    return blk_max
+
+
+@triton.jit
+def nvfp4_emit_1d_block_vec4(
+    vals_f32,
+    row,
+    col_start,
+    col_end,
+    total_k,
+    out_q_ptr,
+    out_sf_ptr,
+    s_glob,
+    inv_s_glob,
+    K_SF_PAD: tl.constexpr,
+    N_ELEM: tl.constexpr,
+):
+    """Quantize a 1D ``[N_ELEM]`` float32 block (``N_ELEM % 64 == 0``, ``col_start % 64 == 0``) to NVFP4 nibbles +
+    vectorized 4-byte ``SWIZZLE_32_4_4`` FP8 scale quads."""
+    N_GRP: tl.constexpr = N_ELEM // 16
+    N_QUAD: tl.constexpr = N_ELEM // 64
+    x_e, x_o = tl.split(tl.reshape(vals_f32, (N_GRP, 8, 2)))
+    g_max_raw = tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1))
+    blk_max = tl.max(g_max_raw, axis=0)
+    g_max = tl.maximum(g_max_raw, 1e-12)
+    s_f8 = tl.minimum((g_max * (1.0 / 6.0)) * inv_s_glob, 448.0).to(tl.float8e4nv)
+    inv_eff_s = (1.0 / tl.maximum(s_f8.to(tl.float32) * s_glob, 1e-12))[:, None]
+
+    packed_u32 = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; cvt.u32.u8 $0, tmp; }",
+        constraints="=r,f,f",
+        args=[x_e * inv_eff_s, x_o * inv_eff_s],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    packed_1d = tl.reshape(packed_u32.to(tl.uint8), (N_GRP * 8,))
+    qk_offs = (col_start // 2) + tl.arange(0, N_GRP * 8)
+    tl.store(out_q_ptr + row * (total_k // 2) + qk_offs, packed_1d, mask=qk_offs < (col_end // 2))
+
+    m_tile = row // 128
+    m_quad = (row % 128) // 32
+    m_in32 = row % 32
+    sf_row_base = m_tile * (K_SF_PAD // 4) * 512 + m_in32 * 16 + m_quad * 4
+    q_idx = (col_start // 64) + tl.arange(0, N_QUAD)
+    g_idx = tl.arange(0, 4)
+    sf_2d = tl.reshape(s_f8, (N_QUAD, 4))
+    sf_offs = sf_row_base + q_idx[:, None].to(tl.int64) * 512 + g_idx[None, :]
+    sf_mask = (q_idx[:, None] * 4 + g_idx[None, :]) < (col_end // 16)
+    tl.store(out_sf_ptr + sf_offs, sf_2d, mask=sf_mask)
     return blk_max
 
 
@@ -787,13 +857,14 @@ def _graph_step_ptr(device: torch.device) -> torch.Tensor:
 class Nvfp4GraphPhaseTable:
     """Per-occurrence modulo-3 delayed-scale phase buffer bound to one compiled CUDA Graph backward."""
 
-    _SLAB_LEN = 512
+    _SLAB_LEN = 1024
     _MAX_PHASE_CACHE = 32
 
     def __init__(self, device: torch.device) -> None:
         self.device = device
         self.slots: list[_WeightSlotState] = []
-        self._slabs: list[torch.Tensor] = []
+        # Pre-allocate outside stream capture so no cudaMemsetAsync node is captured inside g_bwd.
+        self._slabs: list[torch.Tensor] = [torch.zeros((self._SLAB_LEN,), dtype=torch.int32, device=device)]
         self._const_slabs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         self._phase_cache: dict[tuple[int, ...], list[torch.Tensor]] = {}
         self._finalized = False
@@ -802,7 +873,7 @@ class Nvfp4GraphPhaseTable:
         idx = len(self.slots)
         slab_idx, offset = divmod(idx, self._SLAB_LEN)
         while len(self._slabs) <= slab_idx:
-            self._slabs.append(torch.zeros((self._SLAB_LEN,), dtype=torch.int32, device=self.device))
+            self._slabs.append(torch.empty((self._SLAB_LEN,), dtype=torch.int32, device=self.device))
         self.slots.append(slot)
         return self._slabs[slab_idx][offset : offset + 1]
 
@@ -1053,10 +1124,15 @@ def nvfp4_frozen_bwd_mm(
                 step_ptr = _graph_step_ptr(grad_out.device)
         else:
             step_ptr = _const_step_ptr(grad_out.device, step % 3)
-        use_wide = m_dim >= 4096 and (k_dim // 16) % 16 == 0
-        k_grp = 16 if use_wide else 4
-        q_warps = 4 if use_wide else 2
-        q_grid = (triton.cdiv(m_dim, 32), triton.cdiv(k_dim // 16, k_grp))
+        k_groups = k_dim // 16
+        if m_dim >= 4096 and k_groups % 16 == 0:
+            k_grp = 16
+        elif k_groups % 8 == 0:
+            k_grp = 8
+        else:
+            k_grp = 4
+        q_warps = 4 if k_grp >= 8 else 2
+        q_grid = (triton.cdiv(m_dim, 32), triton.cdiv(k_groups, k_grp))
         _quant_nvfp4_ptx_delayed_kernel[q_grid](
             grad_out,
             out_q,
@@ -1066,11 +1142,14 @@ def nvfp4_frozen_bwd_mm(
             step_ptr,
             m_dim,
             k_dim,
+            k_dim,
             grad_out.stride(0),
             HEADROOM=_DELAYED_HEADROOM,
             K_SF_PAD=k_sf_pad,
             BLOCK_M=32,
             BLOCK_K_GRP=k_grp,
+            CLEAR_RING=True,
+            USE_VEC4=(k_grp >= 4),
             num_warps=q_warps,
         )
         if not capturing:
@@ -1118,16 +1197,21 @@ def prepare_nvfp4_delayed_prequant(
     device: torch.device,
 ) -> Nvfp4DelayedPrequantPlan | None:
     """Prepare pre-quantized NVFP4 buffers when ``entry`` has an initialized delayed ring and 16-aligned rows."""
+    norm_dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if (device.type == "cuda" and device.index is None)
+        else device
+    )
     if (
         entry is None
-        or device.type != "cuda"
-        or entry.q_data.device != device
+        or norm_dev.type != "cuda"
+        or entry.q_data.device != norm_dev
         or m_dim < 16
         or m_dim % 16 != 0
         or entry.k_dim < 32
         or entry.k_dim % 32 != 0
         or entry.n_dim % 16 != 0
-        or not nvfp4_bwd_uses(role, device)
+        or not nvfp4_bwd_uses(role, norm_dev)
     ):
         return None
     _, force_dynamic = _VALID_MODES.get(nvfp4_bwd_mode(), (frozenset(), False))
@@ -1136,18 +1220,18 @@ def prepare_nvfp4_delayed_prequant(
         return None
     m_pad = _round_up(m_dim, 128)
     k_sf_pad = _round_up(entry.k_dim // 16, 4)
-    out_q = torch.empty((m_dim, entry.k_dim // 2), dtype=torch.uint8, device=device)
-    out_sf = torch.empty((m_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=device)
+    out_q = torch.empty((m_dim, entry.k_dim // 2), dtype=torch.uint8, device=norm_dev)
+    out_sf = torch.empty((m_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=norm_dev)
     if m_pad != m_dim or k_sf_pad != (entry.k_dim // 16):
         out_sf.zero_()
     capturing = torch.cuda.is_current_stream_capturing()
     if capturing:
-        if _active_graph_captures and _active_graph_captures[-1].device == device:
+        if _active_graph_captures and _active_graph_captures[-1].device == norm_dev:
             step_ptr = _active_graph_captures[-1].record_occurrence(slot)
         else:
-            step_ptr = _graph_step_ptr(device)
+            step_ptr = _graph_step_ptr(norm_dev)
     else:
-        step_ptr = _const_step_ptr(device, slot.ring_step % 3)
+        step_ptr = _const_step_ptr(norm_dev, slot.ring_step % 3)
     return Nvfp4DelayedPrequantPlan(
         out_q=out_q,
         out_sf=out_sf,
@@ -1185,3 +1269,56 @@ def nvfp4_frozen_bwd_mm_prequant(
         out.copy_(res)
         return out
     return res
+
+
+def quantize_nvfp4_prefix(
+    x_prefix: torch.Tensor,
+    plan: Nvfp4DelayedPrequantPlan,
+) -> None:
+    """Quantize contiguous prefix ``[M, K_prefix]`` into columns ``[0 : K_prefix]`` of a split-producer NVFP4 ``plan``.
+
+    Leaves ``ring[clear_idx]`` and ``s_glob_buf`` untouched (owned by the sibling suffix producer that emitted
+    ``[K_prefix : TOTAL_K]``), while folding the prefix block's ``absmax`` into ``ring[write_idx]`` via ``atomic_max``.
+    """
+    m_dim, k_prefix = x_prefix.shape
+    total_k = plan.out_q.shape[1] * 2
+    if (
+        not x_prefix.is_cuda
+        or x_prefix.stride(1) != 1
+        or m_dim != plan.out_q.shape[0]
+        or k_prefix <= 0
+        or k_prefix > total_k
+        or k_prefix % 64 != 0
+    ):
+        raise ValueError(
+            f"quantize_nvfp4_prefix expects contiguous CUDA [M={plan.out_q.shape[0]}, K_prefix%64==0 <= {total_k}], "
+            f"got shape={tuple(x_prefix.shape)}, stride={x_prefix.stride()}"
+        )
+    k_groups = k_prefix // 16
+    if m_dim >= 4096 and k_groups % 16 == 0:
+        k_grp = 16
+    elif k_groups % 8 == 0:
+        k_grp = 8
+    else:
+        k_grp = 4
+    q_warps = 4 if k_grp >= 8 else 2
+    q_grid = (triton.cdiv(m_dim, 32), triton.cdiv(k_groups, k_grp))
+    _quant_nvfp4_ptx_delayed_kernel[q_grid](
+        x_prefix,
+        plan.out_q,
+        plan.out_sf,
+        plan.ring,
+        plan.s_glob_buf,
+        plan.step_ptr,
+        m_dim,
+        k_prefix,
+        total_k,
+        x_prefix.stride(0),
+        HEADROOM=float(plan.headroom),
+        K_SF_PAD=int(plan.k_sf_pad),
+        BLOCK_M=32,
+        BLOCK_K_GRP=k_grp,
+        CLEAR_RING=False,
+        USE_VEC4=True,
+        num_warps=q_warps,
+    )
