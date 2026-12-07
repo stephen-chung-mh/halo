@@ -6469,15 +6469,9 @@ def _build_text_model_forward(original):
         )
         req_mlp_tile = mlp_tile_tokens_pref()
         mlp_tile = _MLP_TILE_TOKENS
-        if (
-            req_mlp_tile > _MLP_TILE_TOKENS
-            and hidden_states.is_cuda
-            and use_int4_gu
-            and override is None
-            and tokens >= req_mlp_tile
-            and tokens % req_mlp_tile == 0
-        ):
-            avail_pre_tile = _available_activation_bytes(
+
+        def activation_budget(tile_rows: int) -> int:
+            return _available_activation_bytes(
                 hidden_states.device,
                 tokens=tokens,
                 hidden_size=hidden,
@@ -6487,8 +6481,29 @@ def _build_text_model_forward(original):
                 vocab_size=int(getattr(self.config, "vocab_size", 202048)),
                 element_size=hidden_states.element_size(),
                 compact_margin=compact_margin,
-                tile_rows=req_mlp_tile,
+                tile_rows=tile_rows,
             )
+
+        def allocate_arena(tile_rows: int) -> _ForwardTransientArena | None:
+            if not use_fwd_arena:
+                return None
+            return _ForwardTransientArena(
+                tokens=tokens, hidden=hidden, q_cols=q_dim, qkvg_cols=qkvg_dim, inter=b0.inter_dim,
+                sw_rows=(tokens if tokens <= 16384 else tile_rows),
+                device=hidden_states.device, dtype=hidden_states.dtype,
+                gu_aug_cols=gu_aug_max, o_aug_cols=o_aug_max,
+            )
+
+        fwd_arena = None
+        if (
+            req_mlp_tile > _MLP_TILE_TOKENS
+            and hidden_states.is_cuda
+            and use_int4_gu
+            and user_max_tier0 is None
+            and partial_resident_tiles_enabled()
+            and tokens >= req_mlp_tile
+            and tokens % req_mlp_tile == 0
+        ):
             arena_est = (
                 _ForwardTransientArena.estimate_nbytes(
                     tokens=tokens,
@@ -6509,45 +6524,37 @@ def _build_text_model_forward(original):
                 for i, binding in enumerate(bindings[:-1])
                 if _invert_post_mlp(binding.w_post_ff, hidden_states.dtype, default=True)
             )
-            mlp_tile = resolve_adaptive_mlp_tile_tokens(
-                req_mlp_tile,
-                n_layers=len(layers),
-                layer_types=layer_types,
-                tokens=tokens,
-                hidden_size=hidden,
-                q_dim=q_dim,
-                kv_dim=kv_dim,
-                inter_dim=b0.inter_dim,
-                n_q_heads=b0.n_q_heads,
-                element_size=hidden_states.element_size(),
-                available_bytes_for_tile=max(0, avail_pre_tile - arena_est),
-                packed_tile_bytes=b32_int4_packed_tile_bytes(req_mlp_tile, b0.inter_dim),
-                lora_rank=lora_rank,
-                invertible_post_mlp=inv_cand,
-                use_int4_gu=use_int4_gu,
-            )
-        fwd_arena = (
-            _ForwardTransientArena(
-                tokens=tokens, hidden=hidden, q_cols=q_dim, qkvg_cols=qkvg_dim, inter=b0.inter_dim,
-                sw_rows=(tokens if tokens <= 16384 else mlp_tile),
-                device=hidden_states.device, dtype=hidden_states.dtype,
-                gu_aug_cols=gu_aug_max, o_aug_cols=o_aug_max,
-            )
-            if use_fwd_arena
-            else None
-        )
-        avail_bytes = _available_activation_bytes(
-            hidden_states.device,
-            tokens=tokens,
-            hidden_size=hidden,
-            q_dim=q_dim,
-            kv_dim=kv_dim,
-            inter_dim=b0.inter_dim,
-            vocab_size=int(getattr(self.config, "vocab_size", 202048)),
-            element_size=hidden_states.element_size(),
-            compact_margin=compact_margin,
-            tile_rows=mlp_tile,
-        )
+
+            def resident_tile(available: int) -> int:
+                return resolve_adaptive_mlp_tile_tokens(
+                    req_mlp_tile,
+                    n_layers=len(layers),
+                    layer_types=layer_types,
+                    tokens=tokens,
+                    hidden_size=hidden,
+                    q_dim=q_dim,
+                    kv_dim=kv_dim,
+                    inter_dim=b0.inter_dim,
+                    n_q_heads=b0.n_q_heads,
+                    element_size=hidden_states.element_size(),
+                    available_bytes_for_tile=available,
+                    packed_tile_bytes=b32_int4_packed_tile_bytes(req_mlp_tile, b0.inter_dim),
+                    lora_rank=lora_rank,
+                    invertible_post_mlp=inv_cand,
+                    use_int4_gu=use_int4_gu,
+                )
+
+            predicted = activation_budget(req_mlp_tile) - arena_est
+            if resident_tile(predicted) == req_mlp_tile:
+                fwd_arena = allocate_arena(req_mlp_tile)
+                avail_bytes = activation_budget(req_mlp_tile)
+                # Host staging uses 8192 rows. A larger tile must still fit fully resident after allocation.
+                mlp_tile = req_mlp_tile if avail_bytes >= predicted else resident_tile(avail_bytes)
+                if mlp_tile == _MLP_TILE_TOKENS:
+                    fwd_arena = None
+        if mlp_tile == _MLP_TILE_TOKENS:
+            fwd_arena = allocate_arena(mlp_tile)
+            avail_bytes = activation_budget(mlp_tile)
         packed_row_bytes = (
             (b32_int4_packed_row_bytes(b0.inter_dim) if use_int4_gu else b128_int8_packed_row_bytes(b0.inter_dim))
             if b0.inter_dim % 128 == 0
