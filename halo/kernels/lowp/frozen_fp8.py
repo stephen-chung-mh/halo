@@ -2370,11 +2370,12 @@ def _swiglu_fwd_nvfp4_drop_kernel(
     HAS_SEED_PTR: tl.constexpr,
     HAS_DROP: tl.constexpr,
     SAVE_B128: tl.constexpr,
+    SAVE_B32_INT4: tl.constexpr,
     ROWS: tl.constexpr,
     K_SF_PAD: tl.constexpr,
     HEADROOM: tl.constexpr,
 ):
-    """Single-pass SwiGLU + delayed-scale NVFP4 1x16 SWIZZLE_32_4_4 + fmix32-Drop (+ optional Block-128 INT8 save)."""
+    """Single-pass SwiGLU + delayed-scale NVFP4 1x16 SWIZZLE_32_4_4 + fmix32-Drop (+ optional B128 INT8 or B32 INT4 save)."""
     pid_m = tl.program_id(0)
     grp = tl.program_id(1)
     r = pid_m * ROWS + tl.arange(0, ROWS)
@@ -2415,6 +2416,30 @@ def _swiglu_fwd_nvfp4_drop_kernel(
         gmask = rmask & (grp < n_groups)
         tl.store(b128_s_ptr + r64 * stride_bs + grp, sg, mask=gmask)
         tl.store(b128_s_ptr + r64 * stride_bs + n_groups + grp, su, mask=gmask)
+    elif SAVE_B32_INT4:
+        gv_32 = tl.reshape(gv, (ROWS, 4, 32))
+        sg_h = tl.maximum(tl.max(tl.abs(gv_32), axis=2) * (1.0 / 7.0), 1e-6).to(tl.float16)
+        inv_sg = 1.0 / sg_h.to(tl.float32)
+        qg_i = (libdevice.rint(tl.clamp(gv_32 * inv_sg[:, :, None], -7.0, 7.0)).to(tl.int32) + 8).to(tl.uint8)
+        qg_lo, qg_hi = tl.split(tl.reshape(qg_i, (ROWS, 64, 2)))
+        qg_pk = qg_lo | (qg_hi << 4)
+
+        uv_32 = tl.reshape(uv, (ROWS, 4, 32))
+        su_h = tl.maximum(tl.max(tl.abs(uv_32), axis=2) * (1.0 / 7.0), 1e-6).to(tl.float16)
+        inv_su = 1.0 / su_h.to(tl.float32)
+        qu_i = (libdevice.rint(tl.clamp(uv_32 * inv_su[:, :, None], -7.0, 7.0)).to(tl.int32) + 8).to(tl.uint8)
+        qu_lo, qu_hi = tl.split(tl.reshape(qu_i, (ROWS, 64, 2)))
+        qu_pk = qu_lo | (qu_hi << 4)
+
+        pk_c = grp * 64 + tl.arange(0, 64)
+        pk_mask = rmask[:, None] & (pk_c < (inter_dim // 2))[None, :]
+        tl.store(b128_q_ptr + r64[:, None] * stride_bq + pk_c[None, :], qg_pk, mask=pk_mask)
+        tl.store(b128_q_ptr + r64[:, None] * stride_bq + (inter_dim // 2) + pk_c[None, :], qu_pk, mask=pk_mask)
+
+        sc_c = grp * 4 + tl.arange(0, 4)
+        sc_mask = rmask[:, None] & (sc_c < n_groups)[None, :]
+        tl.store(b128_s_ptr + r64[:, None] * stride_bs + sc_c[None, :], sg_h, mask=sc_mask)
+        tl.store(b128_s_ptr + r64[:, None] * stride_bs + n_groups + sc_c[None, :], su_h, mask=sc_mask)
 
     sw_bf = ((gv * tl.sigmoid(gv)) * uv).to(out_dt)
     sw_f32 = sw_bf.to(tl.float32)
@@ -2477,22 +2502,34 @@ def fused_swiglu_fwd_nvfp4_drop(
     sw_out: torch.Tensor | None = None,
     packed_out: torch.Tensor | None = None,
     save_b128: bool = False,
+    save_b32_int4: bool = False,
     drop_p: float = 0.0,
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Compute ``sw_drop`` (+ optional Block-128 INT8 packed ``gate_up``) while emitting delayed-scale NVFP4 into ``plan``."""
+    """Compute ``sw_drop`` (+ optional B128 INT8 or B32 INT4 packed ``gate_up``) while emitting delayed-scale NVFP4."""
+    if save_b128 and save_b32_int4:
+        raise ValueError("save_b128 and save_b32_int4 are mutually exclusive")
     rows, two_i = gate_up.shape
     inter = two_i // 2
     n_groups = inter // 128
+    n_groups_32 = inter // 32
     sw_drop = (
         sw_out[:rows]
         if (sw_out is not None and sw_out.shape[0] >= rows and sw_out.shape[1] == inter)
         else torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype)
     )
     packed: torch.Tensor | None = None
+    save_packed = save_b128 or save_b32_int4
     if save_b128:
         row_bytes = 2 * inter + 2 * n_groups * 4
+        packed = (
+            torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8)
+            if packed_out is None
+            else packed_out
+        )
+    elif save_b32_int4:
+        row_bytes = inter + 2 * n_groups_32 * 2
         packed = (
             torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8)
             if packed_out is None
@@ -2504,11 +2541,16 @@ def fused_swiglu_fwd_nvfp4_drop(
         assert packed is not None
         bq_view = packed.view(torch.int8)[:, : 2 * inter]
         bs_view = packed.view(torch.float32)[:, inter // 2 :]
-        rows_blk, warps = 8, 2
+        n_grp_arg, rows_blk, warps = n_groups, 8, 2
+    elif save_b32_int4:
+        assert packed is not None
+        bq_view = packed[:, :inter]
+        bs_view = packed.view(torch.float16)[:, inter // 2 :]
+        n_grp_arg, rows_blk, warps = n_groups_32, 8, 2
     else:
         bq_view = gate_up
         bs_view = plan.s_glob_buf
-        rows_blk, warps = 16, 4
+        n_grp_arg, rows_blk, warps = n_groups, 16, 4
     has_drop = drop_p > 0.0
     seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, gate_up.device)
     _swiglu_fwd_nvfp4_drop_kernel[(triton.cdiv(rows, rows_blk), n_groups)](
@@ -2524,11 +2566,11 @@ def fused_swiglu_fwd_nvfp4_drop(
         seed_ptr,
         rows,
         inter,
-        n_groups,
+        n_grp_arg,
         gate_up.stride(0),
         sw_drop.stride(0),
-        bq_view.stride(0) if save_b128 else 0,
-        bs_view.stride(0) if save_b128 else 0,
+        bq_view.stride(0) if save_packed else 0,
+        bs_view.stride(0) if save_packed else 0,
         int(base_row),
         drop_threshold_u16(drop_p) if has_drop else 0,
         float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
@@ -2536,6 +2578,7 @@ def fused_swiglu_fwd_nvfp4_drop(
         HAS_SEED_PTR=has_seed_ptr,
         HAS_DROP=has_drop,
         SAVE_B128=save_b128,
+        SAVE_B32_INT4=save_b32_int4,
         ROWS=rows_blk,
         K_SF_PAD=int(plan.k_sf_pad),
         HEADROOM=float(plan.headroom),

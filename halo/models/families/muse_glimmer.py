@@ -2413,11 +2413,9 @@ def _mlp_tiled_forward(
             h2_fp8_t = None
         if (is_res and use_int8_res) or use_int8_host:
             tile_is_int4 = offload_int4 if use_int8_host else (is_res and use_int4_res)
-            # Catch #9: B128-INT8 producer writes 2*I + 8*n_groups bytes; keep B32-INT4 tiles on their half-width
-            # packer (falling through to ordinary nvfp4_frozen_fwd_mm on down_proj) so 32k stays 208/208 resident.
+            # 4-in-1 SwiGLU + (B128-INT8 or B32-INT4) + delayed NVFP4 + fmix32-Drop keeps L00..L15 single-pass on 32k.
             use_b128_nvfp4_down = (
-                not tile_is_int4
-                and not has_gu_aug_cols
+                not has_gu_aug_cols
                 and binding.fp8 is not None
                 and binding.fp8.nvfp4_fwd_down is not None
                 and _can_fused_swiglu_fp8_down(binding, rows, inter, h2.device, h2.dtype)
@@ -2523,7 +2521,8 @@ def _mlp_tiled_forward(
                             plan=d_plan,
                             sw_out=sw_dst,
                             packed_out=host_slot,
-                            save_b128=True,
+                            save_b128=not tile_is_int4,
+                            save_b32_int4=tile_is_int4,
                             drop_p=binding.drop_d,
                             drop_seed=seed_d,
                             base_row=t0,

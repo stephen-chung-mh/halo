@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from peft import LoraConfig, get_peft_model
 from torch import nn
 
-from halo.kernels.lora_epilogues import fused_add_dropout_mm_
+from halo.kernels.lora_epilogues import b32_int4_packed_row_bytes, fused_add_dropout_mm_
 from halo.kernels.lowp.frozen_fp8 import (
     FrozenFP8Weight,
     apply_frozen_fp8_to_peft_model,
@@ -20,6 +22,7 @@ from halo.kernels.lowp.frozen_fp8 import (
     frozen_fp8_mxfp8_w_aug_enabled,
     frozen_fp8_reconstruct_bwd_mode,
     frozen_weight_version_key,
+    fused_swiglu_fwd_nvfp4_drop,
     pack_frozen_weight_fp8,
     release_frozen_fp8_scratch,
 )
@@ -284,6 +287,19 @@ def test_frozen_fp8_reconstruct_bwd_mode_and_has_bwd(monkeypatch: pytest.MonkeyP
     )
     assert not no_bwd_pack.has_bwd()
     release_frozen_fp8_scratch()
+
+
+def test_fused_swiglu_fwd_nvfp4_drop_b32_int4_contract() -> None:
+    """Verify 4-in-1 SwiGLU NVFP4+B32-INT4 mutual-exclusion and zero-row packed layout contract."""
+    inter = 256
+    gu0 = torch.empty((0, 2 * inter), dtype=torch.bfloat16)
+    dummy_plan = SimpleNamespace(k_sf_pad=16, headroom=4.0)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        fused_swiglu_fwd_nvfp4_drop(gu0, plan=dummy_plan, save_b128=True, save_b32_int4=True)  # type: ignore[arg-type]
+    sw0, pk0 = fused_swiglu_fwd_nvfp4_drop(gu0, plan=dummy_plan, save_b32_int4=True)  # type: ignore[arg-type]
+    assert tuple(sw0.shape) == (0, inter)
+    assert pk0 is not None and pk0.dtype == torch.uint8
+    assert tuple(pk0.shape) == (0, b32_int4_packed_row_bytes(inter))
 
 
 if __name__ == "__main__":
