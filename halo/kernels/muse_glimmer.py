@@ -2768,6 +2768,8 @@ def fused_o_dx_sigmoid_gate_dao(
             BN=bn,
             SPLIT_M=split_m,
             num_warps=warps,
+            # Bound SM100 shared memory for large-rank NVFP4 BM=128xBN=64 tiles.
+            num_stages=1 if (emit_nvfp4 and r_pad >= 64) else 3,
         )
         if part_buf is not None:
             reduced = part_buf.sum(dim=0)

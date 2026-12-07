@@ -3502,6 +3502,8 @@ def fused_swiglu_lora_bwd_nvfp4(
             BN=bn,
             SPLIT_M=split_m,
             num_warps=8,
+            # Pipelining four dots exceeds SM100 shared memory at padded ranks 64 and 128.
+            num_stages=1 if r_pad >= 64 else 3,
         )
         if part_dad is not None:
             assert part_dbg is not None and part_dbu is not None
