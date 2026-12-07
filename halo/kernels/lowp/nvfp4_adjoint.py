@@ -857,13 +857,14 @@ def _graph_step_ptr(device: torch.device) -> torch.Tensor:
 class Nvfp4GraphPhaseTable:
     """Per-occurrence modulo-3 delayed-scale phase buffer bound to one compiled CUDA Graph backward."""
 
-    _SLAB_LEN = 512
+    _SLAB_LEN = 1024
     _MAX_PHASE_CACHE = 32
 
     def __init__(self, device: torch.device) -> None:
         self.device = device
         self.slots: list[_WeightSlotState] = []
-        self._slabs: list[torch.Tensor] = []
+        # Pre-allocate outside stream capture so no cudaMemsetAsync node is captured inside g_bwd.
+        self._slabs: list[torch.Tensor] = [torch.zeros((self._SLAB_LEN,), dtype=torch.int32, device=device)]
         self._const_slabs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         self._phase_cache: dict[tuple[int, ...], list[torch.Tensor]] = {}
         self._finalized = False
@@ -872,7 +873,7 @@ class Nvfp4GraphPhaseTable:
         idx = len(self.slots)
         slab_idx, offset = divmod(idx, self._SLAB_LEN)
         while len(self._slabs) <= slab_idx:
-            self._slabs.append(torch.zeros((self._SLAB_LEN,), dtype=torch.int32, device=self.device))
+            self._slabs.append(torch.empty((self._SLAB_LEN,), dtype=torch.int32, device=self.device))
         self.slots.append(slot)
         return self._slabs[slab_idx][offset : offset + 1]
 
