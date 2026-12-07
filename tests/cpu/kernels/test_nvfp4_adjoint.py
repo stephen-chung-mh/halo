@@ -14,11 +14,14 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     _nvfp4_scaled_mm,
     clear_nvfp4_bwd_cache,
     estimate_nvfp4_weight_bytes,
+    fused_swiglu_lora_bwd_enabled,
     get_or_pack_nvfp4_weight,
     nvfp4_bwd_mode,
     nvfp4_bwd_uses,
+    nvfp4_bwd_w_aug_enabled,
     nvfp4_frozen_bwd_mm,
     nvfp4_w_aug_enabled,
+    pack_nvfp4_bwd_n_slice_cpu,
     pack_nvfp4_tail_slice,
     pack_nvfp4_weight_mse,
     set_nvfp4_bwd_cache_limit,
@@ -456,6 +459,139 @@ def test_nvfp4_w_aug_base_invariance_g_glob_cancellation_and_step1_parity() -> N
     assert NVFP4_W_AUG_GAUGE_INV * NVFP4_W_AUG_GAUGE == 1.0
     rel_lora = float((y_lora_nv - y_lora_exact).norm() / y_lora_exact.norm())
     assert rel_lora < 0.16
+
+
+def test_nvfp4_bwd_n_w_aug_and_fused_swiglu_lora_bwd_cpu_parity() -> None:
+    """Backward-N NVFP4 W_aug preserves base rows bit-identically and fused_swiglu_lora_bwd_nvfp4 matches exact CPU."""
+    from halo.kernels.lora_epilogues import (  # noqa: PLC0415
+        fused_add_dropout_mm_,
+        fused_glu_fwd_and_quant_b32_int4,
+        fused_swiglu_lora_bwd_nvfp4,
+        stateless_dropout,
+    )
+    from halo.kernels.muse_glimmer import fused_o_dx_sigmoid_gate_dao  # noqa: PLC0415
+
+    with env_pinned("HALO_NVFP4_BWD_W_AUG", ""), env_pinned("HALO_FUSED_SWIGLU_LORA_BWD", ""):
+        assert not nvfp4_bwd_w_aug_enabled()
+        assert not fused_swiglu_lora_bwd_enabled()
+    with env_pinned("HALO_NVFP4_BWD_W_AUG", "1"), env_pinned("HALO_FUSED_SWIGLU_LORA_BWD", "1"):
+        assert nvfp4_bwd_w_aug_enabled()
+        assert fused_swiglu_lora_bwd_enabled()
+
+    # 1) Backward-N W_aug: appending 128 output rows keeps base rows, scales, and s_glob bit-identical.
+    torch.manual_seed(29)
+    inter, hidden, r_dim, m_dim = 256, 256, 64, 32
+    w_kn = torch.randn((2 * inter, hidden), dtype=torch.bfloat16) * 0.04
+    q0, sf0, sg0 = pack_nvfp4_weight_mse(w_kn)
+    qn, sfn, sgn = pack_nvfp4_weight_mse(w_kn, n_aug_tail=128)
+    assert qn.shape == (hidden + 128, inter)
+    assert sfn.shape == (hidden + 128, (2 * inter) // 16)
+    assert torch.equal(sg0, sgn)
+    assert torch.equal(qn[:hidden], q0)
+    assert torch.equal(qn[hidden:], torch.zeros((128, inter), dtype=torch.uint8))
+    sf0_lin = _unswizzle_nvfp4_scales(sf0)
+    sfn_lin = _unswizzle_nvfp4_scales(sfn)
+    assert torch.equal(sfn_lin[:hidden], sf0_lin)
+    assert torch.equal(sfn_lin[hidden:], torch.zeros((128, (2 * inter) // 16), dtype=torch.float8_e4m3fn))
+
+    # Pack raw B_g into [hidden : hidden+64, 0:inter] and B_u into [hidden+64 : hidden+128, inter:2*inter].
+    b_g = torch.randn((inter, r_dim), dtype=torch.bfloat16) * 0.005
+    b_u = torch.randn((inter, r_dim), dtype=torch.bfloat16) * 0.005
+    pack_nvfp4_bwd_n_slice_cpu(b_g, qn, sfn, sgn, row_off=hidden, col_off=0)
+    pack_nvfp4_bwd_n_slice_cpu(b_u, qn, sfn, sgn, row_off=hidden + r_dim, col_off=inter)
+    assert torch.equal(qn[:hidden], q0)
+    assert torch.equal(_unswizzle_nvfp4_scales(sfn)[:hidden], sf0_lin)
+    # Off-diagonal quadrants stay exact zero.
+    assert torch.equal(qn[hidden : hidden + r_dim, inter // 2 :], torch.zeros((r_dim, inter // 2), dtype=torch.uint8))
+    assert torch.equal(qn[hidden + r_dim :, : inter // 2], torch.zeros((r_dim, inter // 2), dtype=torch.uint8))
+
+    w_aug_deq = _dequantize_packed_nvfp4(qn, sfn, sgn)
+    d_gu = torch.randn((m_dim, 2 * inter), dtype=torch.float32) * 0.1
+    dh_nv = d_gu @ w_aug_deq[hidden:].t()
+    dh_ref = torch.cat([d_gu[:, :inter] @ b_g.float(), d_gu[:, inter:] @ b_u.float()], dim=1)
+    assert float((dh_nv - dh_ref).norm() / dh_ref.norm()) < 0.12
+
+    # 2) fused_swiglu_lora_bwd_nvfp4 CPU parity (BF16 + B32-INT4, dropout, s_g != s_u, accum=False/True).
+    gate_up = torch.randn((m_dim, 2 * inter), dtype=torch.bfloat16)
+    d_sw = torch.randn((m_dim, inter), dtype=torch.bfloat16)
+    d_hd = torch.randn((m_dim, r_dim), dtype=torch.bfloat16) * 0.2
+    a_d = torch.randn((r_dim, inter), dtype=torch.bfloat16) * 0.1
+    h_g = torch.randn((m_dim, r_dim), dtype=torch.bfloat16) * 0.2
+    h_u = torch.randn((m_dim, r_dim), dtype=torch.bfloat16) * 0.2
+    dgu_out = torch.empty_like(gate_up)
+    dad, dbg, dbu = fused_swiglu_lora_bwd_nvfp4(
+        gate_up,
+        d_sw,
+        d_hd,
+        a_d,
+        h_g,
+        h_u,
+        None,
+        s_g=2.0,
+        s_u=1.5,
+        drop_p=0.05,
+        drop_seed=777,
+        base_row=16,
+        d_gate_up_out=dgu_out,
+    )
+    dy_ref = d_sw.clone()
+    fused_add_dropout_mm_(dy_ref, d_hd, a_d, 0.05, 777, base_row=16)
+    g_f, u_f, dy_f = gate_up[:, :inter].float(), gate_up[:, inter:].float(), dy_ref.float()
+    sig = torch.sigmoid(g_f)
+    silu_g = g_f * sig
+    sw_ref = stateless_dropout((silu_g * u_f).to(torch.bfloat16), 0.05, 777, base_row=16)
+    dg_ref = (dy_f * u_f * sig * (1.0 + g_f * (1.0 - sig))).to(torch.bfloat16)
+    du_ref = (dy_f * silu_g).to(torch.bfloat16)
+    assert torch.equal(dgu_out[:, :inter], dg_ref)
+    assert torch.equal(dgu_out[:, inter:], du_ref)
+    assert torch.allclose(dad.float(), d_hd.float().t() @ sw_ref.float(), atol=1e-2, rtol=1e-2)
+    assert torch.allclose(dbg.float(), (dg_ref.float().t() @ h_g.float()) * 2.0, atol=1e-2, rtol=1e-2)
+    assert torch.allclose(dbu.float(), (du_ref.float().t() @ h_u.float()) * 1.5, atol=1e-2, rtol=1e-2)
+
+    # Accumulate a second call in-place (StaticGradSlab / tiled accumulation semantics) + B32-INT4 input.
+    _, packed_b32 = fused_glu_fwd_and_quant_b32_int4(gate_up)
+    dad_acc = torch.zeros((r_dim, inter), dtype=torch.float32)
+    dbg_acc = torch.zeros((inter, r_dim), dtype=torch.float32)
+    dbu_acc = torch.zeros((inter, r_dim), dtype=torch.float32)
+    fused_swiglu_lora_bwd_nvfp4(
+        packed_b32,
+        d_sw,
+        d_hd,
+        a_d,
+        h_g,
+        h_u,
+        None,
+        s_g=1.0,
+        s_u=1.0,
+        drop_p=0.05,
+        drop_seed=777,
+        base_row=16,
+        d_gate_up_out=None,
+        dad_out=dad_acc,
+        dbg_out=dbg_acc,
+        dbu_out=dbu_acc,
+        accum_grads=True,
+    )
+    assert torch.isfinite(dad_acc).all() and torch.isfinite(dbg_acc).all() and torch.isfinite(dbu_acc).all()
+    assert float((dad_acc - dad.float()).norm() / dad.float().norm().clamp(min=1e-6)) < 0.25
+
+    # 3) fused_o_dx_sigmoid_gate_dao with d_gate_dest=None (Layer 0 / skip_bf16_dgate contract).
+    d_gated = torch.randn((m_dim, 128), dtype=torch.bfloat16)
+    d_ho = torch.randn((m_dim, 16), dtype=torch.bfloat16)
+    a_o = torch.randn((16, 128), dtype=torch.bfloat16)
+    attn_o = torch.randn((m_dim, 128), dtype=torch.bfloat16)
+    gate_p = torch.randn((m_dim, 128), dtype=torch.bfloat16)
+    dao_none = torch.zeros((16, 128), dtype=torch.bfloat16)
+    dao_full = torch.zeros((16, 128), dtype=torch.bfloat16)
+    d_gate_buf = torch.empty((m_dim, 128), dtype=torch.bfloat16)
+    da_none = fused_o_dx_sigmoid_gate_dao(
+        d_gated, d_ho, a_o, attn_o, gate_p, None, dao_none, accum_dao=False, drop_p=0.05, drop_seed=42
+    )
+    da_full = fused_o_dx_sigmoid_gate_dao(
+        d_gated, d_ho, a_o, attn_o, gate_p, d_gate_buf, dao_full, accum_dao=False, drop_p=0.05, drop_seed=42
+    )
+    assert torch.equal(da_none, da_full)
+    assert torch.equal(dao_none, dao_full)
 
 
 if __name__ == "__main__":

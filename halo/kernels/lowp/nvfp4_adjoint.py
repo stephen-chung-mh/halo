@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 _ENV_NAME = "HALO_NVFP4_FROZEN_BWD"
 _FWD_ENV_NAME = "HALO_NVFP4_FROZEN_FWD"
 _W_AUG_ENV_NAME = "HALO_NVFP4_W_AUG"
+_BWD_W_AUG_ENV_NAME = "HALO_NVFP4_BWD_W_AUG"
+_FUSED_SWIGLU_LORA_BWD_ENV = "HALO_FUSED_SWIGLU_LORA_BWD"
+_FUSED_O_GATE_NVFP4_BWD_ENV = "HALO_FUSED_O_GATE_NVFP4_BWD"
 NVFP4_W_AUG_GAUGE = 4.0
 NVFP4_W_AUG_GAUGE_INV = 0.25
 _OFF_VALUES = frozenset({"", "0", "off", "false", "no"})
@@ -120,6 +123,21 @@ def nvfp4_fwd_enabled(device: torch.device) -> bool:
 def nvfp4_w_aug_enabled() -> bool:
     """Whether Bi-Scaled Global-Scale-Invariant NVFP4 ``W_aug`` border fusion is enabled."""
     return env_flag(_W_AUG_ENV_NAME, False)
+
+
+def nvfp4_bwd_w_aug_enabled() -> bool:
+    """Whether Backward-N NVFP4 ``W_aug`` (appending LoRA-B rows to ``nvfp4_gu`` for fused ``d_h2|dh_gu``) is enabled."""
+    return env_flag(_BWD_W_AUG_ENV_NAME, False)
+
+
+def fused_swiglu_lora_bwd_enabled() -> bool:
+    """Whether single-pass zero-materialization SwiGLU-LoRA-NVFP4 backward is enabled."""
+    return env_flag(_FUSED_SWIGLU_LORA_BWD_ENV, False)
+
+
+def fused_o_gate_nvfp4_bwd_enabled() -> bool:
+    """Whether opt-in NVFP4-enabled ``fused_o_dx_sigmoid_gate_dao`` is enabled for ``tokens > 1024``."""
+    return env_flag(_FUSED_O_GATE_NVFP4_BWD_ENV, False)
 
 
 def nvfp4_fwd_uses(role: str, layer_idx: int, num_layers: int, device: torch.device) -> bool:
@@ -360,18 +378,24 @@ def pack_nvfp4_weight_mse(
     chunk_rows: int = _PACK_CHUNK_ROWS,
     global_scale: torch.Tensor | None = None,
     k_aug_tail: int = 0,
+    n_aug_tail: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack a frozen ``[K, N]`` weight into MSE-optimal NVFP4 nibbles ``[N, (K+k_aug_tail)/2]``, swizzled E4M3 scales,
-    and 0D FP32 global scale (blocks along reduction axis ``K``)."""
+    """Pack a frozen ``[K, N]`` weight into MSE-optimal NVFP4 nibbles ``[N+n_aug_tail, (K+k_aug_tail)/2]``, swizzled
+    E4M3 scales, and 0D FP32 global scale (blocks along reduction axis ``K``)."""
     k_dim, n_dim = int(weight_kn.shape[0]), int(weight_kn.shape[1])
     if k_dim % 16 != 0:
         raise ValueError(f"NVFP4 packing requires K % 16 == 0, got K={k_dim}")
     if k_aug_tail < 0 or k_aug_tail % 64 != 0 or (k_aug_tail > 0 and k_dim % 64 != 0):
         raise ValueError(f"NVFP4 W_aug requires K % 64 == 0 and k_aug_tail % 64 == 0, got K={k_dim}, tail={k_aug_tail}")
+    if n_aug_tail < 0 or n_aug_tail % 128 != 0 or (n_aug_tail > 0 and n_dim % 128 != 0):
+        raise ValueError(
+            f"NVFP4 Bwd-N W_aug requires N % 128 == 0 and n_aug_tail % 128 == 0, got N={n_dim}, tail={n_aug_tail}"
+        )
     device = weight_kn.device
     k_aug = k_dim + k_aug_tail
+    n_aug = n_dim + n_aug_tail
     k_sf = k_dim // 16
-    n_pad = _round_up(n_dim, 128)
+    n_pad = _round_up(n_aug, 128)
     k_sf_pad = _round_up(k_aug // 16, 4)
 
     if global_scale is None:
@@ -382,12 +406,12 @@ def pack_nvfp4_weight_mse(
 
     if alphas == _MSE_ALPHAS and supports_nvfp4_adjoint(device):
         q_u8 = (
-            torch.zeros((n_dim, k_aug // 2), dtype=torch.uint8, device=device)
-            if k_aug_tail > 0
-            else torch.empty((n_dim, k_aug // 2), dtype=torch.uint8, device=device)
+            torch.zeros((n_aug, k_aug // 2), dtype=torch.uint8, device=device)
+            if (k_aug_tail > 0 or n_aug_tail > 0)
+            else torch.empty((n_aug, k_aug // 2), dtype=torch.uint8, device=device)
         )
         out_sf = torch.empty((n_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=device)
-        if k_aug_tail > 0 or n_pad != n_dim or k_sf_pad != k_sf:
+        if k_aug_tail > 0 or n_aug_tail > 0 or n_pad != n_dim or k_sf_pad != k_sf:
             out_sf.zero_()
         grid = (triton.cdiv(n_dim, 32), triton.cdiv(k_sf, 4))
         transpose_load = int(weight_kn.stride(1)) == 1
@@ -411,7 +435,7 @@ def pack_nvfp4_weight_mse(
 
     w_nk = weight_kn.t()
     inv_s_glob = 1.0 / s_glob
-    q_u8 = torch.zeros((n_dim, k_aug // 2), dtype=torch.uint8, device=device)
+    q_u8 = torch.zeros((n_aug, k_aug // 2), dtype=torch.uint8, device=device)
     sf_lin = torch.zeros((n_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=device)
 
     for r0 in range(0, n_dim, chunk_rows):
@@ -729,6 +753,97 @@ def nvfp4_emit_1d_block_vec4(
     return blk_max
 
 
+@triton.jit
+def nvfp4_emit_2d_tile_128x64(
+    vals_f32,
+    m_mask,
+    m0,
+    col_start,
+    total_k,
+    out_q_ptr,
+    out_sf_ptr,
+    s_glob,
+    inv_s_glob,
+    K_SF_PAD: tl.constexpr,
+):
+    """Quantize a 2D ``[128, 64]`` float32 tile (``m0 % 128 == 0``, ``col_start % 64 == 0``) to NVFP4 nibbles +
+    one contiguous 512-byte ``SWIZZLE_32_4_4`` FP8 scale tile."""
+    x_e, x_o = tl.split(tl.reshape(vals_f32, (128, 4, 8, 2)))
+    g_max_raw = tl.maximum(tl.max(tl.abs(x_e), axis=2), tl.max(tl.abs(x_o), axis=2))
+    blk_max = tl.max(g_max_raw)
+    g_max = tl.maximum(g_max_raw, 1e-12)
+    s_f8 = tl.minimum((g_max * (1.0 / 6.0)) * inv_s_glob, 448.0).to(tl.float8e4nv)
+    inv_eff_s = (1.0 / tl.maximum(s_f8.to(tl.float32) * s_glob, 1e-12))[:, :, None]
+
+    packed_u32 = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; cvt.u32.u8 $0, tmp; }",
+        constraints="=r,f,f",
+        args=[x_e * inv_eff_s, x_o * inv_eff_s],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    packed_2d = tl.reshape(packed_u32.to(tl.uint8), (128, 32))
+    m64 = (m0 + tl.arange(0, 128)).to(tl.int64)
+    qk_offs = (col_start // 2) + tl.arange(0, 32)
+    tl.store(out_q_ptr + m64[:, None] * (total_k // 2) + qk_offs[None, :], packed_2d, mask=m_mask[:, None])
+
+    s_clean = tl.where(m_mask[:, None], s_f8.to(tl.float32), 0.0).to(tl.float8e4nv)
+    sf_512 = tl.reshape(tl.permute(tl.reshape(s_clean, (4, 32, 4)), (1, 0, 2)), (512,))
+    m_tile = (m0 // 128) + tl.zeros((), dtype=tl.int64)
+    q_idx = (col_start // 64) + tl.zeros((), dtype=tl.int64)
+    sf_base = (m_tile * (K_SF_PAD // 4) + q_idx) * 512
+    tl.store(out_sf_ptr + sf_base + tl.arange(0, 512), sf_512)
+    return blk_max
+
+
+@triton.jit
+def _nvfp4_quant_store_4groups_2d(
+    x_2d,
+    m_abs64,
+    m_mask,
+    q_base,
+    stride_q_m,
+    sf_base,
+    s_glob,
+    inv_s_glob,
+    k_byte_off,
+    g_tile,
+    K_SF_PAD_AUG: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """Shared NVFP4 border quantizer + ``SWIZZLE_32_4_4`` writer for 64-column ``[BLOCK_M, 64]`` slices."""
+    x_e, x_o = tl.split(tl.reshape(x_2d, (BLOCK_M, 4, 8, 2)))
+    g_max_raw = tl.maximum(tl.max(tl.abs(x_e), axis=2), tl.max(tl.abs(x_o), axis=2))
+    has_nz = g_max_raw > 0.0
+    s_f8 = tl.where(has_nz, tl.minimum((g_max_raw * (1.0 / 6.0)) * inv_s_glob, 448.0), 0.0).to(tl.float8e4nv)
+    inv_eff_s = tl.where(has_nz, 1.0 / tl.maximum(s_f8.to(tl.float32) * s_glob, 1e-12), 0.0)[:, :, None]
+
+    packed_u32 = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; cvt.u32.u8 $0, tmp; }",
+        constraints="=r,f,f",
+        args=[x_e * inv_eff_s, x_o * inv_eff_s],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_M, 32))
+    qk_offs = k_byte_off + tl.arange(0, 32)
+    tl.store(q_base + m_abs64[:, None] * stride_q_m + qk_offs[None, :], packed_2d, mask=m_mask[:, None])
+
+    m_tile = m_abs64 // 128
+    m_quad = (m_abs64 % 128) // 32
+    m_in32 = m_abs64 % 32
+    g4 = tl.arange(0, 4)
+    sf_idx = (
+        (m_tile[:, None] * (K_SF_PAD_AUG // 4) + g_tile) * 512
+        + m_in32[:, None] * 16
+        + m_quad[:, None] * 4
+        + g4[None, :]
+    )
+    tl.store(sf_base + sf_idx, s_f8, mask=m_mask[:, None])
+
+
 @dataclass
 class _WeightSlotState:
     """Tiny (< 32 B) per-weight metadata surviving bounded-LRU payload eviction across steps."""
@@ -765,6 +880,7 @@ class PackedNvfp4Weight:
     n_dim: int
     inv_sq: torch.Tensor | None = None
     k_aug_tail: int = 0
+    n_aug_tail: int = 0
 
 
 def _cache_key(weight_kn: torch.Tensor) -> _CacheKey:
@@ -838,18 +954,20 @@ def _is_entry_valid(entry: PackedNvfp4Weight, weight_kn: torch.Tensor, owner: to
     )
 
 
-def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight:
+def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor, *, n_aug_tail: int = 0) -> PackedNvfp4Weight:
     """Return cached MSE-optimal NVFP4 payload for frozen ``weight_kn`` (``[K, N]``) with dual-side version checks."""
     key = _cache_key(weight_kn)
     owner = _storage_owner(weight_kn)
     entry = _packed_weight_cache.get(key)
-    if entry is not None and _is_entry_valid(entry, weight_kn, owner):
+    if entry is not None and entry.n_aug_tail == n_aug_tail and _is_entry_valid(entry, weight_kn, owner):
         _packed_weight_cache.move_to_end(key)
         return entry
 
     slot = _get_or_init_slot(key, weight_kn, owner)
     limit = _cache_max_entries[0]
-    q_u8, scales, s_glob = pack_nvfp4_weight_mse(weight_kn, global_scale=slot.weight_global_scale)
+    q_u8, scales, s_glob = pack_nvfp4_weight_mse(
+        weight_kn, global_scale=slot.weight_global_scale, n_aug_tail=n_aug_tail
+    )
     q_data = q_u8.view(torch.float4_e2m1fn_x2) if hasattr(torch, "float4_e2m1fn_x2") else q_u8
     owner_ver = _version_or_none(owner)
     src_ver = _version_or_none(weight_kn)
@@ -870,6 +988,7 @@ def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight:
         slot=slot,
         k_dim=int(weight_kn.shape[0]),
         n_dim=int(weight_kn.shape[1]),
+        n_aug_tail=n_aug_tail,
     )
     if (limit is None or limit > 0) and owner_ver is not None and src_ver is not None:
         _packed_weight_cache[key] = entry
@@ -880,7 +999,7 @@ def get_or_pack_nvfp4_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight:
     return entry
 
 
-def pack_nvfp4_adjoint_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight | None:
+def pack_nvfp4_adjoint_weight(weight_kn: torch.Tensor, *, n_aug_tail: int = 0) -> PackedNvfp4Weight | None:
     """Pack eligible ``[K, N]`` BF16 weight into a self-contained :class:`PackedNvfp4Weight` (or ``None`` if ineligible)."""
     if (
         weight_kn.dtype != torch.bfloat16
@@ -891,7 +1010,9 @@ def pack_nvfp4_adjoint_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight | No
         or not supports_nvfp4_adjoint(weight_kn.device)
     ):
         return None
-    return get_or_pack_nvfp4_weight(weight_kn)
+    if n_aug_tail < 0 or n_aug_tail % 128 != 0 or (n_aug_tail > 0 and weight_kn.shape[1] % 128 != 0):
+        n_aug_tail = 0
+    return get_or_pack_nvfp4_weight(weight_kn, n_aug_tail=n_aug_tail)
 
 
 def _nvfp4_frobenius_energy_ratio(
@@ -1407,9 +1528,9 @@ def _nvfp4_run_mm(
             slot.ring_step = step + 1
         s_glob_a = slot.s_glob_a_buf
 
-    if orig_m == m_dim:
+    if orig_m == m_dim and entry.n_aug_tail == 0:
         return _nvfp4_scaled_mm(out_q, out_sf, s_glob_a, entry, dtype=x_in.dtype, out=out)
-    res = _nvfp4_scaled_mm(out_q, out_sf, s_glob_a, entry, dtype=x_in.dtype, out=None)[:orig_m]
+    res = _nvfp4_scaled_mm(out_q, out_sf, s_glob_a, entry, dtype=x_in.dtype, out=None)[:orig_m, : entry.n_dim]
     if out is not None:
         out.copy_(res)
         return out
@@ -1522,6 +1643,10 @@ def nvfp4_frozen_bwd_mm_prequant(
     """Run Blackwell NVFP4 ``grad_out @ W`` directly from producer-emitted ``plan`` buffers."""
     if plan.advance_step:
         entry.slot.ring_step += 1
+    if entry.n_aug_tail > 0 and out is not None and out.shape[1] == entry.n_dim:
+        res = _nvfp4_scaled_mm(plan.out_q, plan.out_sf, plan.s_glob_buf, entry, dtype=dtype, out=None)[:, : entry.n_dim]
+        out.copy_(res)
+        return out
     return _nvfp4_scaled_mm(plan.out_q, plan.out_sf, plan.s_glob_buf, entry, dtype=dtype, out=out)
 
 
@@ -1612,36 +1737,20 @@ def _pack_nvfp4_tail_slice_kernel(
         ).to(tl.float32)
         * GAUGE_INV
     )
-    x_e, x_o = tl.split(tl.reshape(x_2d, (BLOCK_M, 4, 8, 2)))
-    g_max_raw = tl.maximum(tl.max(tl.abs(x_e), axis=2), tl.max(tl.abs(x_o), axis=2))
-    has_nz = g_max_raw > 0.0
-    s_f8 = tl.where(has_nz, tl.minimum((g_max_raw * (1.0 / 6.0)) * inv_s_glob, 448.0), 0.0).to(tl.float8e4nv)
-    inv_eff_s = tl.where(has_nz, 1.0 / tl.maximum(s_f8.to(tl.float32) * s_glob, 1e-12), 0.0)[:, :, None]
-
-    packed_u32 = tl.inline_asm_elementwise(
-        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; cvt.u32.u8 $0, tmp; }",
-        constraints="=r,f,f",
-        args=[x_e * inv_eff_s, x_o * inv_eff_s],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
+    _nvfp4_quant_store_4groups_2d(
+        x_2d,
+        m64,
+        m_mask,
+        q_aug_ptr,
+        stride_q_m,
+        sf_ptr,
+        s_glob,
+        inv_s_glob,
+        (K_BASE // 2) + pid_g * 32,
+        (K_BASE // 64) + pid_g,
+        K_SF_PAD_AUG,
+        BLOCK_M,
     )
-    packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_M, 32))
-    qk_offs = (K_BASE // 2) + pid_g * 32 + tl.arange(0, 32)
-    tl.store(q_aug_ptr + m64[:, None] * stride_q_m + qk_offs[None, :], packed_2d, mask=m_mask[:, None])
-
-    m_tile = m64 // 128
-    m_quad = (m64 % 128) // 32
-    m_in32 = m64 % 32
-    g_tile = (K_BASE // 64) + pid_g
-    g4 = tl.arange(0, 4)
-    sf_idx = (
-        (m_tile[:, None] * (K_SF_PAD_AUG // 4) + g_tile) * 512
-        + m_in32[:, None] * 16
-        + m_quad[:, None] * 4
-        + g4[None, :]
-    )
-    tl.store(sf_ptr + sf_idx, s_f8, mask=m_mask[:, None])
 
 
 def pack_nvfp4_tail_slice(
@@ -1755,36 +1864,20 @@ def _batched_pack_nvfp4_lora_b_kernel(
         )
         * scale
     )
-    x_e, x_o = tl.split(tl.reshape(x_2d, (BLOCK_M, 4, 8, 2)))
-    g_max_raw = tl.maximum(tl.max(tl.abs(x_e), axis=2), tl.max(tl.abs(x_o), axis=2))
-    has_nz = g_max_raw > 0.0
-    s_f8 = tl.where(has_nz, tl.minimum((g_max_raw * (1.0 / 6.0)) * inv_s_glob, 448.0), 0.0).to(tl.float8e4nv)
-    inv_eff_s = tl.where(has_nz, 1.0 / tl.maximum(s_f8.to(tl.float32) * s_glob, 1e-12), 0.0)[:, :, None]
-
-    packed_u32 = tl.inline_asm_elementwise(
-        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; cvt.u32.u8 $0, tmp; }",
-        constraints="=r,f,f",
-        args=[x_e * inv_eff_s, x_o * inv_eff_s],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
+    _nvfp4_quant_store_4groups_2d(
+        x_2d,
+        m_abs64,
+        m_mask,
+        q_base,
+        K_AUG // 2,
+        sf_base,
+        s_glob,
+        inv_s_glob,
+        (K_BASE // 2) + pid_g * 32,
+        (K_BASE // 64) + pid_g,
+        K_SF_PAD_AUG,
+        BLOCK_M,
     )
-    packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_M, 32))
-    qk_offs = (K_BASE // 2) + pid_g * 32 + tl.arange(0, 32)
-    tl.store(q_base + m_abs64[:, None] * (K_AUG // 2) + qk_offs[None, :], packed_2d, mask=m_mask[:, None])
-
-    m_tile = m_abs64 // 128
-    m_quad = (m_abs64 % 128) // 32
-    m_in32 = m_abs64 % 32
-    g_tile = (K_BASE // 64) + pid_g
-    g4 = tl.arange(0, 4)
-    sf_idx = (
-        (m_tile[:, None] * (K_SF_PAD_AUG // 4) + g_tile) * 512
-        + m_in32[:, None] * 16
-        + m_quad[:, None] * 4
-        + g4[None, :]
-    )
-    tl.store(sf_base + sf_idx, s_f8, mask=m_mask[:, None])
 
 
 def batched_pack_nvfp4_lora_b(
@@ -1827,6 +1920,135 @@ def batched_pack_nvfp4_lora_b(
         BLOCK_M=32,
         num_warps=4,
     )
+
+
+@triton.jit
+def _batched_pack_nvfp4_bwd_n_lora_b_kernel(
+    src_ptrs,
+    q_ptrs,
+    sf_ptrs,
+    s_glob_ptrs,
+    row_offs_ptr,
+    col_offs_ptr,
+    r_lives_ptr,
+    k_sub,
+    TOTAL_K: tl.constexpr,
+    K_SF_PAD: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """Batched 1-launch NVFP4 quantizer transposing ``B [k_sub, r_live] -> [r_live, k_sub]`` into appended
+    output-row tiles ``[row_off : row_off + r_live, col_off : col_off + k_sub]`` of backward ``PackedNvfp4Weight``."""
+    item = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    pid_r = tl.program_id(2)
+    src_base = tl.load(src_ptrs + item).to(tl.pointer_type(tl.bfloat16))
+    q_base = tl.load(q_ptrs + item).to(tl.pointer_type(tl.uint8))
+    sf_base = tl.load(sf_ptrs + item).to(tl.pointer_type(tl.float8e4nv))
+    s_glob_base = tl.load(s_glob_ptrs + item).to(tl.pointer_type(tl.float32))
+    row_off = tl.load(row_offs_ptr + item).to(tl.int64)
+    col_off = tl.load(col_offs_ptr + item)
+    r_live = tl.load(r_lives_ptr + item)
+    s_glob = tl.load(s_glob_base).to(tl.float32)
+    inv_s_glob = 1.0 / tl.maximum(s_glob, 1e-12)
+
+    r_rel = pid_r * BLOCK_M + tl.arange(0, BLOCK_M)
+    r_mask = r_rel < r_live
+    m_abs64 = row_off + r_rel.to(tl.int64)
+    k_rel = pid_k * 64 + tl.arange(0, 64)
+    k_mask = k_rel < k_sub
+    src_mask = r_mask[:, None] & k_mask[None, :]
+    x_2d = tl.load(
+        src_base + k_rel[None, :].to(tl.int64) * r_live.to(tl.int64) + r_rel[:, None],
+        mask=src_mask,
+        other=0.0,
+    ).to(tl.float32)
+    _nvfp4_quant_store_4groups_2d(
+        x_2d,
+        m_abs64,
+        r_mask,
+        q_base,
+        TOTAL_K // 2,
+        sf_base,
+        s_glob,
+        inv_s_glob,
+        (col_off // 2) + pid_k * 32,
+        (col_off // 64) + pid_k,
+        K_SF_PAD,
+        BLOCK_M,
+    )
+
+
+def batched_pack_nvfp4_bwd_n_lora_b(
+    src_ptrs: torch.Tensor,
+    q_ptrs: torch.Tensor,
+    sf_ptrs: torch.Tensor,
+    s_glob_ptrs: torch.Tensor,
+    row_offs: torch.Tensor,
+    col_offs: torch.Tensor,
+    r_lives: torch.Tensor,
+    *,
+    k_sub: int,
+    total_k: int,
+    r_max: int,
+) -> None:
+    """Pack raw LoRA-B transposes into appended 128-row ``SWIZZLE_32_4_4`` tiles of backward ``nvfp4_gu``."""
+    n_items = int(src_ptrs.numel())
+    if n_items == 0 or k_sub == 0 or r_max == 0:
+        return
+    if k_sub % 64 != 0 or total_k % 64 != 0:
+        raise ValueError(f"batched_pack_nvfp4_bwd_n_lora_b requires 64-aligned k_sub={k_sub}, total_k={total_k}")
+    k_sf_pad = _round_up(total_k // 16, 4)
+    _batched_pack_nvfp4_bwd_n_lora_b_kernel[(n_items, k_sub // 64, triton.cdiv(r_max, 32))](
+        src_ptrs,
+        q_ptrs,
+        sf_ptrs,
+        s_glob_ptrs,
+        row_offs,
+        col_offs,
+        r_lives,
+        k_sub,
+        TOTAL_K=total_k,
+        K_SF_PAD=k_sf_pad,
+        BLOCK_M=32,
+        num_warps=4,
+    )
+
+
+def pack_nvfp4_bwd_n_slice_cpu(
+    src_kr: torch.Tensor,
+    q_u8: torch.Tensor,
+    sf_swiz: torch.Tensor,
+    s_glob: torch.Tensor,
+    *,
+    row_off: int,
+    col_off: int,
+) -> None:
+    """Exact CPU reference matching ``batched_pack_nvfp4_bwd_n_lora_b`` for unit tests."""
+    k_sub, r_live = int(src_kr.shape[0]), int(src_kr.shape[1])
+    x_t = src_kr.t().contiguous().float()  # [r_live, k_sub]
+    sg = s_glob.float().clamp(min=1e-12)
+    x_blk = x_t.reshape(r_live, k_sub // 16, 16)
+    gmax = x_blk.abs().amax(dim=-1, keepdim=True)
+    has_nz = gmax > 0.0
+    sf_f8 = torch.where(has_nz, ((gmax * (1.0 / 6.0)) / sg).clamp(max=448.0), torch.zeros_like(gmax)).to(
+        torch.float8_e4m3fn
+    )
+    eff_s = (sf_f8.float() * sg).clamp(min=1e-12)
+    codes, _ = _encode_e2m1_ties_to_even(torch.where(has_nz, x_blk / eff_s, torch.zeros_like(x_blk)))
+    pairs = codes.reshape(r_live, k_sub // 2, 2)
+    q_u8[row_off : row_off + r_live, col_off // 2 : (col_off + k_sub) // 2] = pairs[..., 0] | (pairs[..., 1] << 4)
+    sf_flat = sf_swiz.reshape(-1)
+    k_sf_tiles = int(sf_swiz.shape[1]) // 4
+    sf_tail = sf_f8.squeeze(-1)
+    rows_idx = torch.arange(row_off, row_off + r_live, device=src_kr.device, dtype=torch.long)
+    m_tile = rows_idx // 128
+    m_quad = (rows_idx % 128) // 32
+    m_in32 = rows_idx % 32
+    g4 = torch.arange(4, device=src_kr.device, dtype=torch.long)
+    for pid_k in range(k_sub // 64):
+        g_tile = (col_off // 64) + pid_k
+        idx = (m_tile[:, None] * k_sf_tiles + g_tile) * 512 + m_in32[:, None] * 16 + m_quad[:, None] * 4 + g4[None, :]
+        sf_flat[idx] = sf_tail[:, pid_k * 4 : (pid_k + 1) * 4]
 
 
 def quantize_nvfp4_delayed_with_tail(

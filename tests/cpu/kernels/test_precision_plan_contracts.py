@@ -345,9 +345,14 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     assert plan_4k.nvfp4_w_aug is False
 
     monkeypatch.setenv("HALO_NVFP4_W_AUG", "1")
+    monkeypatch.setenv("HALO_NVFP4_BWD_W_AUG", "1")
+    monkeypatch.setenv("HALO_FUSED_O_GATE_NVFP4_BWD", "1")
     assert resolve_precision_plan(dev, tokens=1024, auto_min_m=1024).nvfp4_w_aug is False
     plan_4k_waug = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
     assert plan_4k_waug.nvfp4_w_aug is True
+    assert plan_4k_waug.nvfp4_bwd_w_aug is True
+    assert plan_4k_waug.fused_swiglu_lora_bwd is False
+    assert plan_4k_waug.fused_o_gate_nvfp4_bwd is True
     assert plan_4k_waug.nvfp4_w_aug_for_tokens(4096) is True
     assert plan_4k_waug.nvfp4_w_aug_for_tokens(512) is False
 
@@ -360,7 +365,15 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "off")
     monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "off")
     plan_exact = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
-    assert not plan_exact.int4_gu and not plan_exact.mxfp8_w_aug and not plan_exact.nvfp4_w_aug and plan_exact.nvfp4_fwd_mode == "off"
+    assert (
+        not plan_exact.int4_gu
+        and not plan_exact.mxfp8_w_aug
+        and not plan_exact.nvfp4_w_aug
+        and not plan_exact.nvfp4_bwd_w_aug
+        and not plan_exact.fused_swiglu_lora_bwd
+        and not plan_exact.fused_o_gate_nvfp4_bwd
+        and plan_exact.nvfp4_fwd_mode == "off"
+    )
 
     # Named PrecisionGraphKey catches single-axis flips and does not thrash tiny models (w_aug_active=False).
     k = PrecisionGraphKey(
@@ -402,6 +415,33 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     k_bf16 = PrecisionGraphKey(fp8_mode="off", fp8_backend="", nvfp4_bwd_mode="off")
     assert k_bf16.needs_pre_pack_clear(
         fp8_mode="off", fp8_backend="", nvfp4_bwd_mode="all", nvfp4_fwd_mode="off", mxfp8_w_aug_requested=False
+    )
+    assert k.needs_pre_pack_clear(
+        fp8_mode="all",
+        fp8_backend="mxfp8",
+        nvfp4_bwd_mode="all",
+        nvfp4_fwd_mode="mlp_prefix",
+        mxfp8_w_aug_requested=True,
+        nvfp4_w_aug_requested=True,
+        nvfp4_bwd_w_aug_requested=True,
+    )
+    assert k.needs_pre_pack_clear(
+        fp8_mode="all",
+        fp8_backend="mxfp8",
+        nvfp4_bwd_mode="all",
+        nvfp4_fwd_mode="mlp_prefix",
+        mxfp8_w_aug_requested=True,
+        nvfp4_w_aug_requested=True,
+        fused_swiglu_lora_bwd=True,
+    )
+    assert k.needs_pre_pack_clear(
+        fp8_mode="all",
+        fp8_backend="mxfp8",
+        nvfp4_bwd_mode="all",
+        nvfp4_fwd_mode="mlp_prefix",
+        mxfp8_w_aug_requested=True,
+        nvfp4_w_aug_requested=True,
+        fused_o_gate_nvfp4_bwd=True,
     )
 
 

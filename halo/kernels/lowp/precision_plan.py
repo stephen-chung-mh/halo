@@ -44,6 +44,10 @@ class PrecisionGraphKey:
     mxfp8_w_aug_active: bool = False
     nvfp4_w_aug_requested: bool = False
     nvfp4_w_aug_active: bool = False
+    nvfp4_bwd_w_aug_requested: bool = False
+    nvfp4_bwd_w_aug_active: bool = False
+    fused_swiglu_lora_bwd: bool = False
+    fused_o_gate_nvfp4_bwd: bool = False
     reconstruct_bwd: bool = False
     qkvg_nt_ptr: int = 0
     qkvg_nn_ptr: int = 0
@@ -60,9 +64,18 @@ class PrecisionGraphKey:
         nvfp4_fwd_mode: str,
         mxfp8_w_aug_requested: bool,
         nvfp4_w_aug_requested: bool = False,
+        nvfp4_bwd_w_aug_requested: bool = False,
+        fused_swiglu_lora_bwd: bool = False,
+        fused_o_gate_nvfp4_bwd: bool = False,
     ) -> bool:
         """Return True when the captured precision mode diverges from the upcoming step before repacking."""
-        if self.fp8_mode != fp8_mode or self.nvfp4_bwd_mode != nvfp4_bwd_mode:
+        if (
+            self.fp8_mode != fp8_mode
+            or self.nvfp4_bwd_mode != nvfp4_bwd_mode
+            or self.nvfp4_bwd_w_aug_requested != nvfp4_bwd_w_aug_requested
+            or self.fused_swiglu_lora_bwd != fused_swiglu_lora_bwd
+            or self.fused_o_gate_nvfp4_bwd != fused_o_gate_nvfp4_bwd
+        ):
             return True
         if fp8_mode != "off":
             return (
@@ -94,6 +107,9 @@ class ResolvedPrecisionPlan:
     nvfp4_fwd_mode: str = "off"
     mxfp8_w_aug: bool = False
     nvfp4_w_aug: bool = False
+    nvfp4_bwd_w_aug: bool = False
+    fused_swiglu_lora_bwd: bool = False
+    fused_o_gate_nvfp4_bwd: bool = False
     int4_gu: bool = False
 
     @property
@@ -296,6 +312,9 @@ def resolve_precision_plan(
     )
     mxfp8_w_aug = bool(fp8_be == "mxfp8" and eff_fp8 == "all" and frozen_fp8.frozen_fp8_mxfp8_w_aug_enabled())
     nvfp4_w_aug = bool(eff_nvfp4_fwd != "off" and nvfp4_adjoint.nvfp4_w_aug_enabled())
+    nvfp4_bwd_w_aug = bool("gu" in nvfp4_roles and nvfp4_adjoint.nvfp4_bwd_w_aug_enabled())
+    fused_swiglu_lora_bwd = bool("gu" in nvfp4_roles and nvfp4_adjoint.fused_swiglu_lora_bwd_enabled())
+    fused_o_gate_nvfp4_bwd = bool("qkvg" in nvfp4_roles and nvfp4_adjoint.fused_o_gate_nvfp4_bwd_enabled())
     int4_gu = resolve_int4_gu_enabled(fp8_mode=eff_fp8, nvfp4_enabled=has_nvfp4)
 
     sticky_mxfp8 = has_existing_mxfp8_pack or (
@@ -335,5 +354,8 @@ def resolve_precision_plan(
         nvfp4_fwd_mode=eff_nvfp4_fwd,
         mxfp8_w_aug=mxfp8_w_aug,
         nvfp4_w_aug=nvfp4_w_aug,
+        nvfp4_bwd_w_aug=nvfp4_bwd_w_aug,
+        fused_swiglu_lora_bwd=fused_swiglu_lora_bwd,
+        fused_o_gate_nvfp4_bwd=fused_o_gate_nvfp4_bwd,
         int4_gu=int4_gu,
     )

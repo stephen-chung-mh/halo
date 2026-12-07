@@ -30,6 +30,7 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     Nvfp4DelayedPrequantPlan,
     nvfp4_emit_1d_block,
     nvfp4_emit_1d_block_vec4,
+    nvfp4_emit_2d_tile_128x64,
     quantize_nvfp4_prefix,
 )
 from halo.kernels.lowp.precision_plan import resolve_precision_plan
@@ -2475,6 +2476,11 @@ def _fused_o_dx_sigmoid_gate_dao_kernel(
     dgate_ptr,
     dao_ptr,
     seed_ptr,
+    out_q_ptr,
+    out_sf_ptr,
+    ring_ptr,
+    out_s_glob_ptr,
+    step_ptr,
     m_dim,
     r_dim,
     q_dim: tl.constexpr,
@@ -2487,17 +2493,24 @@ def _fused_o_dx_sigmoid_gate_dao_kernel(
     stride_da,
     stride_dgt,
     stride_dao,
+    col_offset,
+    total_k,
     thresh_u16,
     drop_scale,
     drop_seed,
     HAS_SEED_PTR: tl.constexpr,
     HAS_DROP: tl.constexpr,
     ACCUM_DAO: tl.constexpr,
+    WRITE_DGATE: tl.constexpr,
+    EMIT_NVFP4: tl.constexpr,
+    HEADROOM: tl.constexpr,
+    K_SF_PAD: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     SPLIT_M: tl.constexpr,
 ):
-    """Single-pass ``d_gated + drop(d_h_o @ A_o)`` + sigmoid-gate backward + ``dA_o`` accumulation in registers."""
+    """Single-pass ``d_gated + drop(d_h_o @ A_o)`` + sigmoid-gate backward + ``dA_o`` (+ optional Blackwell NVFP4
+    ``d_gate`` emission into suffix columns ``[col_offset : col_offset + q_dim]`` with 512-byte coalesced scale tiles)."""
     pid_n = tl.program_id(0)
     pid_s = tl.program_id(1)
     off_n = pid_n * BN
@@ -2513,6 +2526,25 @@ def _fused_o_dx_sigmoid_gate_dao_kernel(
     acc_dao = tl.zeros((R_PAD, BN), dtype=tl.float32)
     seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if HAS_DROP else tl.full((), 0, tl.uint32)
     thr_u32 = thresh_u16.to(tl.uint32)
+    if EMIT_NVFP4:
+        step = tl.load(step_ptr) & 0x7FFFFFFF
+        read_idx = step % 3
+        write_idx = (step + 1) % 3
+        clear_idx = (step + 2) % 3
+        prev_amax_i32 = tl.load(ring_ptr + read_idx)
+        prev_amax = prev_amax_i32.to(tl.float32, bitcast=True)
+        is_valid = (prev_amax > 1e-9) & (prev_amax < 1e30)
+        fb_i32 = tl.load(ring_ptr + 3, mask=~is_valid, other=0)
+        fb_amax = fb_i32.to(tl.float32, bitcast=True)
+        fb_valid = (fb_amax > 1e-9) & (fb_amax < 1e30)
+        safe_amax = tl.where(is_valid, prev_amax, tl.where(fb_valid, fb_amax, 1.0))
+        s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
+        inv_s_glob = 1.0 / s_glob
+        if pid_n == 0 and pid_s == 0:
+            tl.store(out_s_glob_ptr, s_glob)
+            tl.store(ring_ptr + clear_idx, prev_amax_i32 & 0)
+            tl.store(ring_ptr + 3, prev_amax_i32, mask=is_valid)
+        cta_max = tl.full((), 0.0, dtype=tl.float32)
     total_tiles = tl.cdiv(m_dim, BM)
     tiles_per_split = tl.cdiv(total_tiles, SPLIT_M)
     t_start = pid_s * tiles_per_split
@@ -2547,22 +2579,47 @@ def _fused_o_dx_sigmoid_gate_dao_kernel(
         sig = tl.sigmoid(gt)
         gated = at * sig
         d_at = dy * sig
-        d_gt = dy * gated * (1.0 - sig)
         tl.store(
             dattn_ptr + m_offs64[:, None] * stride_da + n_offs[None, :],
             d_at.to(dattn_ptr.dtype.element_ty),
             mask=mn_mask,
         )
-        tl.store(
-            dgate_ptr + m_offs64[:, None] * stride_dgt + n_offs[None, :],
-            d_gt.to(dgate_ptr.dtype.element_ty),
-            mask=mn_mask,
-        )
+        if WRITE_DGATE:
+            d_gt = dy * gated * (1.0 - sig)
+            tl.store(
+                dgate_ptr + m_offs64[:, None] * stride_dgt + n_offs[None, :],
+                d_gt.to(dgate_ptr.dtype.element_ty),
+                mask=mn_mask,
+            )
+        if EMIT_NVFP4:
+            d_gt_f32 = tl.where(
+                mn_mask, (dy * gated * (1.0 - sig)).to(dgated_ptr.dtype.element_ty).to(tl.float32), 0.0
+            )
+            bmax = nvfp4_emit_2d_tile_128x64(
+                d_gt_f32,
+                m_mask,
+                off_m,
+                col_offset + off_n,
+                total_k,
+                out_q_ptr,
+                out_sf_ptr,
+                s_glob,
+                inv_s_glob,
+                K_SF_PAD,
+            )
+            cta_max = tl.maximum(cta_max, bmax)
         if HAS_DROP:
-            g_drop = tl.where(keep, gated * drop_scale, 0.0).to(dho_ptr.dtype.element_ty)
+            g_drop = tl.where(keep, gated.to(dho_ptr.dtype.element_ty).to(tl.float32) * drop_scale, 0.0).to(
+                dho_ptr.dtype.element_ty
+            )
         else:
             g_drop = gated.to(dho_ptr.dtype.element_ty)
         acc_dao = tl.dot(tl.trans(dho), g_drop, acc=acc_dao)
+    if EMIT_NVFP4:
+        cta_max_safe = tl.where((cta_max == cta_max) & (cta_max < 1e30), cta_max, 0.0)
+        cta_max_i32 = cta_max_safe.to(tl.int32, bitcast=True)
+        if cta_max_i32 > tl.load(ring_ptr + write_idx, cache_modifier=".cg"):
+            tl.atomic_max(ring_ptr + write_idx, cta_max_i32)
     rn_mask = r_mask[:, None] & n_mask[None, :]
     if SPLIT_M == 1:
         if ACCUM_DAO:
@@ -2590,14 +2647,17 @@ def fused_o_dx_sigmoid_gate_dao(
     a_o: torch.Tensor,
     attn_out: torch.Tensor,
     gate_pre: torch.Tensor,
-    d_gate_dest: torch.Tensor,
+    d_gate_dest: torch.Tensor | None,
     dao_out: torch.Tensor,
     *,
     accum_dao: bool = True,
     drop_p: float = 0.0,
     drop_seed: int | torch.Tensor = 0,
+    nvfp4_plan: Nvfp4DelayedPrequantPlan | None = None,
+    nvfp4_col_offset: int = 0,
 ) -> torch.Tensor:
-    """Fuse ``o_proj`` LoRA-A ``dX`` + attention sigmoid-gate backward + ``dA_o`` into one register-resident pass."""
+    """Fuse ``o_proj`` LoRA-A ``dX`` + attention sigmoid-gate backward + ``dA_o`` (+ optional Blackwell NVFP4
+    ``d_gate`` emission with zero BF16 ``d_gate`` or ``d_gated`` HBM traffic) into one register-resident pass."""
     rows, q_dim = d_gated.shape
     r_dim = a_o.shape[0]
     d_attn = torch.empty((rows, q_dim), device=d_gated.device, dtype=d_gated.dtype)
@@ -2605,6 +2665,26 @@ def fused_o_dx_sigmoid_gate_dao(
         if not accum_dao:
             dao_out.zero_()
         return d_attn
+    emit_nvfp4 = nvfp4_plan is not None
+    write_dgate = d_gate_dest is not None
+    if emit_nvfp4:
+        assert nvfp4_plan is not None
+        total_k = nvfp4_plan.out_q.shape[1] * 2
+        if (
+            not d_gated.is_cuda
+            or write_dgate
+            or rows < 16
+            or rows % 16 != 0
+            or q_dim % 64 != 0
+            or nvfp4_col_offset % 64 != 0
+            or nvfp4_col_offset + q_dim > total_k
+        ):
+            raise ValueError(
+                f"nvfp4_plan fused_o_dx_sigmoid_gate_dao requires CUDA, d_gate_dest=None, 16-aligned rows >= 16, "
+                f"and 64-aligned [col_offset={nvfp4_col_offset}, q_dim={q_dim}] <= {total_k}"
+            )
+    else:
+        total_k = q_dim
     has_drop = drop_p > 0.0
     if (
         d_gated.is_cuda
@@ -2613,25 +2693,38 @@ def fused_o_dx_sigmoid_gate_dao(
         and a_o.dtype == d_gated.dtype
         and attn_out.dtype == d_gated.dtype
         and gate_pre.dtype == d_gated.dtype
-        and d_gate_dest.dtype == d_gated.dtype
+        and (not write_dgate or (d_gate_dest is not None and d_gate_dest.dtype == d_gated.dtype and d_gate_dest.stride(1) == 1))
         and d_gated.stride(1) == 1
         and d_h_o.stride(1) == 1
         and a_o.stride(1) == 1
         and attn_out.stride(1) == 1
         and gate_pre.stride(1) == 1
-        and d_gate_dest.stride(1) == 1
         and dao_out.stride(1) == 1
-        and q_dim % 32 == 0
+        and q_dim % (64 if emit_nvfp4 else 32) == 0
         and 1 <= r_dim <= 128
     ):
         r_pad = max(16, triton.next_power_of_2(r_dim))
-        bm, bn = 64, 32
-        split_m = 4 if (rows > 2048 and rows >= 4 * bm) else 1
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, d_gated.device)
+        if emit_nvfp4:
+            bm, bn, warps = 128, 64, 8
+            split_m = 4 if rows >= 4 * bm else 1
+            assert nvfp4_plan is not None
+            out_q_arg, out_sf_arg = nvfp4_plan.out_q, nvfp4_plan.out_sf
+            ring_arg, s_glob_arg, step_arg = nvfp4_plan.ring, nvfp4_plan.s_glob_buf, nvfp4_plan.step_ptr
+            headroom_v, k_sf_pad_v = float(nvfp4_plan.headroom), int(nvfp4_plan.k_sf_pad)
+        else:
+            bm, bn, warps = 64, 32, 4
+            split_m = 4 if (rows > 2048 and rows >= 4 * bm) else 1
+            out_q_arg = out_sf_arg = d_attn
+            ring_arg = step_arg = seed_ptr
+            s_glob_arg = d_attn
+            headroom_v, k_sf_pad_v = 16.0, 4
         part_buf = (
             torch.empty((split_m, r_dim, q_dim), device=d_gated.device, dtype=torch.float32) if split_m > 1 else None
         )
         dst_ptr = dao_out if split_m == 1 else part_buf
+        dgate_arg = d_gate_dest if write_dgate else d_attn
+        assert dgate_arg is not None
         _fused_o_dx_sigmoid_gate_dao_kernel[(triton.cdiv(q_dim, bn), split_m)](
             d_gated,
             d_h_o,
@@ -2639,9 +2732,14 @@ def fused_o_dx_sigmoid_gate_dao(
             attn_out,
             gate_pre,
             d_attn,
-            d_gate_dest,
+            dgate_arg,
             dst_ptr,
             seed_ptr,
+            out_q_arg,
+            out_sf_arg,
+            ring_arg,
+            s_glob_arg,
+            step_arg,
             rows,
             r_dim,
             q_dim,
@@ -2652,18 +2750,24 @@ def fused_o_dx_sigmoid_gate_dao(
             attn_out.stride(0),
             gate_pre.stride(0),
             d_attn.stride(0),
-            d_gate_dest.stride(0),
+            dgate_arg.stride(0),
             dao_out.stride(0),
+            int(nvfp4_col_offset),
+            int(total_k),
             drop_threshold_u16(drop_p) if has_drop else 0,
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
             seed_i,
             HAS_SEED_PTR=has_seed_ptr,
             HAS_DROP=has_drop,
             ACCUM_DAO=accum_dao,
+            WRITE_DGATE=write_dgate,
+            EMIT_NVFP4=emit_nvfp4,
+            HEADROOM=headroom_v,
+            K_SF_PAD=k_sf_pad_v,
             BM=bm,
             BN=bn,
             SPLIT_M=split_m,
-            num_warps=4,
+            num_warps=warps,
         )
         if part_buf is not None:
             reduced = part_buf.sum(dim=0)
@@ -2675,7 +2779,15 @@ def fused_o_dx_sigmoid_gate_dao(
     dg = d_gated.clone()
     fused_add_dropout_mm_(dg, d_h_o, a_o, drop_p, drop_seed)
     d_attn = fused_attn_sigmoid_gate_bwd(
-        dg, attn_out, gate_pre, d_gate_dest, recompute_gated_inplace=True, drop_p=drop_p, drop_seed=drop_seed
+        dg,
+        attn_out,
+        gate_pre,
+        d_gate_dest,
+        recompute_gated_inplace=True,
+        drop_p=drop_p,
+        drop_seed=drop_seed,
+        nvfp4_plan=nvfp4_plan,
+        nvfp4_col_offset=nvfp4_col_offset,
     )
     dao_val = torch.mm(d_h_o.float().t(), dg.float()).to(dao_out.dtype)
     if accum_dao:
