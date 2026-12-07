@@ -273,9 +273,14 @@ def _centered_rmsnorm_bwd_dx_1pass(
     tl.store(dx_ptr + row * stride_dx + cols, dx_dt, mask=mask)
     if EMIT_NVFP4:
         dx_q_in = tl.where(mask, dx_dt.to(tl.float32), 0.0)
-        row_max = nvfp4_emit_1d_block(
-            dx_q_in, row, 0, hidden, hidden, out_q_ptr, out_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, BLOCK
-        )
+        if BLOCK >= 64:
+            row_max = nvfp4_emit_1d_block_vec4(
+                dx_q_in, row, 0, hidden, hidden, out_q_ptr, out_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, BLOCK
+            )
+        else:
+            row_max = nvfp4_emit_1d_block(
+                dx_q_in, row, 0, hidden, hidden, out_q_ptr, out_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, BLOCK
+            )
         row_max_safe = tl.where((row_max == row_max) & (row_max < 1e30), row_max, 0.0)
         row_max_i32 = row_max_safe.to(tl.int32, bitcast=True)
         if row_max_i32 > tl.load(ring_ptr + write_idx, cache_modifier=".cg"):
@@ -773,6 +778,119 @@ def _sandwich_bwd_1pass(
         tl.store(out_sf_ptr + row, scale)
 
 
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _sandwich_bwd_tiled_kernel(
+    dh2_ptr,
+    dx_res_ptr,
+    x_mid_ptr,
+    y_o_ptr,
+    w_pre_ptr,
+    rstd_pre_ptr,
+    w_post_ptr,
+    rstd_post_ptr,
+    dx_mid_out_ptr,
+    dy_o_out_ptr,
+    h_pre_drop_ptr,
+    seed_ptr,
+    stride_dh2,
+    stride_row,
+    stride_h_pre,
+    hidden,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    FROM_RESIDUAL: tl.constexpr,
+    RECOMPUTE_X_MID: tl.constexpr,
+    WRITE_H_PRE_DROP: tl.constexpr,
+    HAS_DROP_PRE: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Sub-frame tiled sandwich backward for SM100+ wide hidden dims (safe under ``h_pre_drop_out is dh2``)."""
+    row = tl.program_id(0).to(tl.int64)
+    rstd_pre = tl.load(rstd_pre_ptr + row)
+    rstd_post = tl.load(rstd_post_ptr + row)
+    out_dt = dx_mid_out_ptr.dtype.element_ty
+    if HAS_DROP_PRE:
+        seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
+        thr_u32 = thresh_u16.to(tl.uint32)
+
+    acc_pre = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    for c0 in tl.range(0, hidden, BLOCK_K, loop_unroll_factor=1):
+        cols = c0 + tl.arange(0, BLOCK_K)
+        mask = cols < hidden
+        off = row * stride_row + cols
+        if RECOMPUTE_X_MID:
+            yo = tl.load(y_o_ptr + off, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            gpost = 1.0 + tl.load(w_post_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            normed = ((yo * rstd_post) * gpost).to(out_dt).to(tl.float32)
+            xin = tl.load(x_mid_ptr + off, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            xm = (xin + normed).to(out_dt).to(tl.float32)
+        else:
+            xm = tl.load(x_mid_ptr + off, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        dh2 = tl.load(dh2_ptr + row * stride_dh2 + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(
+            tl.float32
+        )
+        gp = 1.0 + tl.load(w_pre_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        acc_pre += (dh2 * gp) * xm
+    coeff_pre = rstd_pre * rstd_pre * rstd_pre * (tl.sum(acc_pre, axis=0) / hidden)
+
+    acc_post = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    for c0 in tl.range(0, hidden, BLOCK_K, loop_unroll_factor=1):
+        cols = c0 + tl.arange(0, BLOCK_K)
+        mask = cols < hidden
+        off = row * stride_row + cols
+        yo = tl.load(y_o_ptr + off, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        gpost = 1.0 + tl.load(w_post_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        if RECOMPUTE_X_MID:
+            normed = ((yo * rstd_post) * gpost).to(out_dt).to(tl.float32)
+            xin = tl.load(x_mid_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            xm = (xin + normed).to(out_dt).to(tl.float32)
+        else:
+            xm = tl.load(x_mid_ptr + off, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        dh2 = tl.load(dh2_ptr + row * stride_dh2 + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        gp = 1.0 + tl.load(w_pre_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        if WRITE_H_PRE_DROP:
+            h_pre_dt = ((xm * rstd_pre) * gp).to(h_pre_drop_ptr.dtype.element_ty)
+            if HAS_DROP_PRE:
+                keep = fmix32_pair_keep_row(base_row + row, c0, hidden, seed_u32, thr_u32, BLOCK_K, EVEN_WIDTH)
+                h_pre_dt = tl.where(keep, h_pre_dt.to(tl.float32) * drop_scale, 0.0).to(h_pre_drop_ptr.dtype.element_ty)
+            tl.store(h_pre_drop_ptr + row * stride_h_pre + cols, h_pre_dt, mask=mask, eviction_policy="evict_first")
+        dx_from_h2 = (dh2 * gp) * rstd_pre - xm * coeff_pre
+        dx_res = tl.load(dx_res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first")
+        dx_mid_dt = dx_res + dx_from_h2.to(out_dt)
+        tl.store(dx_mid_out_ptr + off, dx_mid_dt, mask=mask, eviction_policy="evict_last")
+        dx_mid = tl.where(mask, dx_mid_dt.to(tl.float32), 0.0)
+        if FROM_RESIDUAL:
+            acc_post += (dx_mid * gpost) * ((xm - yo) / tl.where(mask, gpost, 1.0))
+        else:
+            acc_post += (dx_mid * gpost) * yo
+    coeff_post = (
+        (tl.sum(acc_post, axis=0) / hidden)
+        if FROM_RESIDUAL
+        else (rstd_post * rstd_post * rstd_post * (tl.sum(acc_post, axis=0) / hidden))
+    )
+
+    for c0 in tl.range(0, hidden, BLOCK_K, loop_unroll_factor=1):
+        cols = c0 + tl.arange(0, BLOCK_K)
+        mask = cols < hidden
+        off = row * stride_row + cols
+        dx_mid = tl.load(dx_mid_out_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        yo = tl.load(y_o_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        gpost = 1.0 + tl.load(w_post_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        if FROM_RESIDUAL:
+            xm = tl.load(x_mid_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            u = (xm - yo) / tl.where(mask, gpost, 1.0)
+            dy_o = rstd_post * (dx_mid * gpost - u * coeff_post)
+        else:
+            dy_o = (dx_mid * gpost) * rstd_post - yo * coeff_post
+        tl.store(dy_o_out_ptr + off, dy_o.to(dy_o_out_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+
+
 def centered_rmsnorm_fwd(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -935,7 +1053,7 @@ def centered_rmsnorm_bwd_dx(
             out_q_arg = out_sf_arg = ring_arg = s_glob_arg = step_arg = rstd
             headroom_arg = 16.0
             k_sf_pad_arg = 4
-        warps = 16 if (hidden > 4096 and (invert or has_dy_add)) else 8
+        warps = 8 if (emit_nvfp4 and residual_sources is None) else (16 if (hidden > 4096 and (invert or has_dy_add)) else 8)
         _centered_rmsnorm_bwd_dx_1pass[(rows,)](
             dy,
             x,
@@ -1346,6 +1464,7 @@ def fused_sandwich_bwd(
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
     row_fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    _force_tiled: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(dx_mid, dy_o)`` for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` in one pass.
 
@@ -1371,6 +1490,45 @@ def fused_sandwich_bwd(
         h_pre_arg = h_pre_drop_out if write_h_pre else y_o_c
         out_q_arg, out_sf_arg = row_fp8_out if emit_row_fp8 else (rstd_post, rstd_post)
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y_o.device)
+        is_bw = _is_blackwell(y_o.device)
+        if (
+            is_bw
+            and not emit_row_fp8
+            and hidden > 4096
+            and (_force_tiled or (from_residual and rows >= 8192) or (recompute_x_mid and rows >= 4096))
+        ):
+            _sandwich_bwd_tiled_kernel[(rows,)](
+                dh2_c,
+                dx_res_c,
+                x_mid_c,
+                y_o_c,
+                w_pre,
+                rstd_pre,
+                w_post,
+                rstd_post,
+                dx_mid,
+                dy_o,
+                h_pre_arg,
+                seed_ptr,
+                dh2_c.stride(0),
+                y_o_c.stride(0),
+                h_pre_arg.stride(0),
+                hidden,
+                int(base_row),
+                drop_threshold_u16(drop_p) if has_drop_pre else 0,
+                float(1.0 / (1.0 - drop_p)) if has_drop_pre else 1.0,
+                seed_i,
+                HAS_SEED_PTR=has_seed_ptr,
+                FROM_RESIDUAL=from_residual,
+                RECOMPUTE_X_MID=recompute_x_mid,
+                WRITE_H_PRE_DROP=write_h_pre,
+                HAS_DROP_PRE=has_drop_pre,
+                EVEN_WIDTH=(hidden % 2 == 0),
+                BLOCK_K=512,
+                num_warps=(2 if from_residual else 4),
+            )
+            return dx_mid, dy_o
+        warps = 8 if (is_bw and from_residual and not emit_row_fp8 and hidden > 4096) else (16 if hidden > 4096 else 8)
         _sandwich_bwd_1pass[(rows,)](
             dh2_c,
             dx_res_c,
@@ -1403,7 +1561,7 @@ def fused_sandwich_bwd(
             RECOMPUTE_X_MID=recompute_x_mid,
             EMIT_ROW_FP8=emit_row_fp8,
             FMAX=E4M3_MAX,
-            num_warps=(16 if hidden > 4096 else 8),
+            num_warps=warps,
         )
         return dx_mid, dy_o
     if emit_row_fp8:
@@ -3152,8 +3310,31 @@ def warm_muse_glimmer_kernels(
     centered_rmsnorm_bwd_dx(
         h_next, x, w, r1, add_to=x_out, dy_add=y, dy_add_drop_p=0.05, dy_add_seed=seed_dev_bwd, h_drop_out=y
     )
+    is_blackwell = _is_blackwell(device)
     fused_sandwich_bwd(h_next, x_out, x_mid, y, w, r2, w, r1)
     fused_sandwich_bwd(h_next, x_out, x_mid, y, w, r2, w, r1, h_pre_drop_out=h_next, drop_p=0.05, drop_seed=1)
+    if is_blackwell and hidden_size > 4096:
+        for h_out, dp, sd in ((None, 0.0, 1), (h_next, 0.05, 1), (h_next, 0.05, seed_dev_bwd)):
+            fused_sandwich_bwd(
+                h_next, x_out, x_mid, y, w, r2, w, r1, from_residual=True, h_pre_drop_out=h_out, drop_p=dp, drop_seed=sd
+            )
+            for fr, rc in ((True, False), (False, True)):
+                fused_sandwich_bwd(
+                    h_next,
+                    x_out,
+                    x_mid,
+                    y,
+                    w,
+                    r2,
+                    w,
+                    r1,
+                    from_residual=fr,
+                    recompute_x_mid=rc,
+                    h_pre_drop_out=h_out,
+                    drop_p=dp,
+                    drop_seed=sd,
+                    _force_tiled=True,
+                )
 
     q_cols = n_q_heads * head_dim
     k_cols = n_kv_heads * head_dim
@@ -3163,7 +3344,6 @@ def warm_muse_glimmer_kernels(
     sin_b1 = torch.zeros((1, 16, head_dim), device=device, dtype=dtype)
     cos_b2 = torch.ones((2, 16, head_dim), device=device, dtype=dtype)
     sin_b2 = torch.zeros((2, 16, head_dim), device=device, dtype=dtype)
-    is_blackwell = _is_blackwell(device)
     for c_arg, s_arg in ((cos_b1, sin_b1), (cos_b2, sin_b2), (None, None)):
         qr, kr, vr, q_rs, k_rs = fused_qkv_qk_norm_scale_rope_fwd(
             qkvg,
