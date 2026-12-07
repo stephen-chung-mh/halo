@@ -137,6 +137,13 @@ from halo.models.direct_flash import (
     _layer_window_size,
     _resolve_flash_callable,
 )
+from halo.models.frozen_weight_shadow import (
+    SHADOW_ATTR,
+    has_bf16_shadow,
+    offload_module_bf16_shadow,
+    restore_all_bf16_shadows,
+    restore_module_bf16_shadow,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.host_embedding import maybe_offload_frozen_embedding
 from halo.models.introspection.config_access import model_type_matches
@@ -195,10 +202,7 @@ _VISION_HOOK_ATTR = "_halo_vision_restore_hook"
 _STATE_DICT_HOOK_ATTR = "_halo_packed_state_dict_hook"
 _FP8_PACK_ATTR = "_halo_frozen_fp8_pack"
 _FP8_BOUND_ATTR = "_halo_frozen_fp8_bound"
-_FP8_SHADOW_ATTR = "_halo_frozen_fp8_bf16_shadow"
-_FP8_SHADOW_VIEWS_ATTR = "_halo_frozen_fp8_bf16_shadow_views"
-_FP8_SHADOW_HOOK_ATTR = "_halo_frozen_fp8_shadow_state_dict_hook"
-_FP8_MERGE_HOOK_ATTR = "_halo_frozen_fp8_merge_hook"
+_FP8_SHADOW_ATTR = SHADOW_ATTR
 
 _zero_scalar_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 _zero_3d_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
@@ -1024,139 +1028,75 @@ def _nvfp4_bwd_aug_entry(fp8: _FrozenFP8Pack | None, slot: str, device: torch.de
     return entry if (entry is not None and entry.n_aug_tail > 0) else None
 
 
-def _restore_layer_bf16_shadow(layer: nn.Module, *, keep_binding: bool = False) -> bool:
-    """Restore any CPU-shadowed frozen BF16 base storages back to GPU in place."""
-    shadow = getattr(layer, _FP8_SHADOW_ATTR, None)
-    if shadow is None:
-        return False
-    # Release cached GPU FP8/NVFP4 weights before regrowing BF16 storages so restore never peaks at lowp + BF16.
+def _release_layer_lowp_packs(layer: nn.Module, storages: tuple[torch.UntypedStorage, ...]) -> None:
+    """Release cached GPU FP8/NVFP4 packs for ``layer`` before regrowing shadowed BF16 storages."""
     clear_lowp_head_cache()
-    discard_nvfp4_weights(st for st, *_ in shadow)
+    discard_nvfp4_weights(storages)
     release_frozen_fp8_scratch()
     setattr(layer, _FP8_PACK_ATTR, None)
     setattr(layer, _FP8_BOUND_ATTR, None)
-    for st, nbytes, cpu_buf, dev in shadow:
-        if st.nbytes() == 0:
-            st.resize_(nbytes)
-            torch.tensor([], dtype=torch.uint8, device=dev).set_(st, 0, (nbytes,)).copy_(cpu_buf)
-    setattr(layer, _FP8_SHADOW_ATTR, None)
-    setattr(layer, _FP8_SHADOW_VIEWS_ATTR, None)
-    if not keep_binding:
-        setattr(layer, _BINDING_CACHE_ATTR, None)
-    return True
+
+
+def _clear_layer_binding_cache(layer: nn.Module) -> None:
+    setattr(layer, _BINDING_CACHE_ATTR, None)
+
+
+def _restore_layer_bf16_shadow(layer: nn.Module, *, keep_binding: bool = False) -> bool:
+    """Restore any CPU-shadowed frozen BF16 base storages back to GPU in place."""
+    return restore_module_bf16_shadow(
+        layer,
+        release_packs_fn=_release_layer_lowp_packs,
+        post_restore_fn=_clear_layer_binding_cache,
+        run_post_restore=not keep_binding,
+        flush_cuda_cache=False,
+    )
 
 
 def _restore_all_bf16_shadows(layers) -> bool:
     """Release all cached low-precision layer packs across ``layers`` before regrowing shadowed BF16 storages."""
-    shadowed = [lyr for lyr in layers if getattr(lyr, _FP8_SHADOW_ATTR, None) is not None]
-    if not shadowed:
-        return False
-    clear_lowp_head_cache()
-    clear_nvfp4_bwd_cache()
-    release_frozen_fp8_scratch()
-    for lyr in shadowed:
+
+    def _release_global() -> None:
+        clear_lowp_head_cache()
+        clear_nvfp4_bwd_cache()
+        release_frozen_fp8_scratch()
+
+    def _release_per_layer(lyr: nn.Module, _storages: tuple[torch.UntypedStorage, ...]) -> None:
         setattr(lyr, _FP8_PACK_ATTR, None)
         setattr(lyr, _FP8_BOUND_ATTR, None)
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    for lyr in shadowed:
-        _restore_layer_bf16_shadow(lyr)
-    return True
+
+    return restore_all_bf16_shadows(
+        layers,
+        release_packs_fn=_release_per_layer,
+        release_global_fn=_release_global,
+        post_restore_fn=_clear_layer_binding_cache,
+    )
 
 
-def _serve_shadow_state_dict_post_hook(
-    module: nn.Module, destination: dict, prefix: str, _local_metadata: dict
-) -> None:
-    """Serve CPU shadow views on ``state_dict()`` with zero GPU restore; restore peak-safely only for ``keep_vars``."""
-    shadow_views = getattr(module, _FP8_SHADOW_VIEWS_ATTR, None)
-    if not shadow_views:
-        return
-    for rel_key, _ in shadow_views:
-        val = destination.get(prefix + rel_key)
-        if isinstance(val, nn.Parameter) and val.untyped_storage().nbytes() == 0:
-            _restore_layer_bf16_shadow(module)
-            return
-    for rel_key, cpu_view in shadow_views:
-        full_key = prefix + rel_key
-        val = destination.get(full_key)
-        if torch.is_tensor(val) and val.untyped_storage().nbytes() == 0:
-            destination[full_key] = cpu_view
-
-
-def _restore_shadow_load_state_dict_pre_hook(
-    module: nn.Module, state_dict: dict, prefix: str, *_args, **_kwargs
-) -> None:
-    shadow_views = getattr(module, _FP8_SHADOW_VIEWS_ATTR, None)
-    if not shadow_views:
-        return
-    if any((prefix + rel_key) in state_dict for rel_key, _ in shadow_views):
-        _restore_layer_bf16_shadow(module)
-
-
-def _wrap_shadow_merge_restore(layer: nn.Module) -> None:
-    """Ensure direct ``merge_adapter()`` / ``merge_and_unload()`` restores shadowed base storages peak-safely first."""
+def _layer_merge_targets(layer: nn.Module) -> list[nn.Module]:
     attn, mlp = getattr(layer, "self_attn", None), getattr(layer, "mlp", None)
-    projs = []
+    projs: list[nn.Module] = []
     if attn is not None:
         for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
             proj = getattr(attn, name, None)
-            if proj is not None and callable(getattr(proj, "merge", None)):
+            if proj is not None:
                 projs.append(proj)
     if mlp is not None:
         for name in ("gate_proj", "up_proj", "down_proj"):
             proj = getattr(mlp, name, None)
-            if proj is not None and callable(getattr(proj, "merge", None)):
+            if proj is not None:
                 projs.append(proj)
-    for proj in projs:
-        if getattr(proj, _FP8_MERGE_HOOK_ATTR, False):
-            continue
-        orig_merge = proj.merge
-
-        @functools.wraps(orig_merge)
-        def _merge_with_restore(*args, _layer=layer, _orig=orig_merge, **kwargs):
-            _restore_layer_bf16_shadow(_layer)
-            return _orig(*args, **kwargs)
-
-        proj.merge = _merge_with_restore
-        setattr(proj, _FP8_MERGE_HOOK_ATTR, True)
+    return projs
 
 
 def _offload_layer_bf16_shadow(layer: nn.Module, binding: _LayerBinding) -> bool:
     """Back up the 4 frozen BF16 base storages to CPU once and release GPU bytes while cached FP8 weights serve."""
-    if getattr(layer, _FP8_SHADOW_ATTR, None) is not None:
-        return False
-    if not getattr(layer, _FP8_SHADOW_HOOK_ATTR, False):
-        layer.register_state_dict_post_hook(_serve_shadow_state_dict_post_hook)
-        layer.register_load_state_dict_pre_hook(_restore_shadow_load_state_dict_pre_hook)
-        setattr(layer, _FP8_SHADOW_HOOK_ATTR, True)
-    _wrap_shadow_merge_restore(layer)
-    ptr_to_cpu: dict[int, torch.Tensor] = {}
-    entries = []
-    for w in (binding.w_qkvg, binding.w_o, binding.w_gu, binding.w_down):
-        st = w.untyped_storage()
-        ptr = st.data_ptr()
-        nbytes = st.nbytes()
-        if ptr == 0 or nbytes == 0 or ptr in ptr_to_cpu:
-            continue
-        cpu_buf = torch.empty(nbytes, dtype=torch.uint8)
-        cpu_buf.copy_(torch.tensor([], dtype=torch.uint8, device=w.device).set_(st, 0, (nbytes,)))
-        ptr_to_cpu[ptr] = cpu_buf
-        entries.append((st, nbytes, cpu_buf, w.device))
-    if not entries:
-        return False
-    shadow_views: list[tuple[str, torch.Tensor]] = []
-    for rel_key, param in layer.named_parameters(remove_duplicate=False):
-        cpu_buf = ptr_to_cpu.get(param.untyped_storage().data_ptr())
-        if cpu_buf is not None:
-            cpu_view = torch.tensor([], dtype=param.dtype, device="cpu").set_(
-                cpu_buf.untyped_storage(), param.storage_offset(), param.shape, param.stride()
-            )
-            shadow_views.append((rel_key, cpu_view))
-    for st, _, _, _ in entries:
-        st.resize_(0)
-    setattr(layer, _FP8_SHADOW_ATTR, entries)
-    setattr(layer, _FP8_SHADOW_VIEWS_ATTR, shadow_views)
-    return True
+    return offload_module_bf16_shadow(
+        layer,
+        (binding.w_qkvg, binding.w_o, binding.w_gu, binding.w_down),
+        release_packs_fn=_release_layer_lowp_packs,
+        post_restore_fn=_clear_layer_binding_cache,
+        merge_targets=_layer_merge_targets(layer),
+    )
 
 
 @dataclass(frozen=True)
@@ -1427,7 +1367,7 @@ def _attach_frozen_fp8_packs(
         cached = getattr(layer, _FP8_PACK_ATTR, None)
         # SmoothQuant also reads this resident norm when the projection itself is shadowed.
         sq_norm_key = frozen_weight_version_key(binding.w_pre_ff) if fwd_nvfp4_gu_on else None
-        shadow_active = getattr(layer, _FP8_SHADOW_ATTR, None) is not None
+        shadow_active = has_bf16_shadow(layer)
         shadow_valid = (
             shadow_active
             and cached is not None
@@ -1791,7 +1731,7 @@ def _bind_layer_or_reason(
     use_gu_aug_hint: bool | None = None,
     use_o_aug_hint: bool | None = None,
 ) -> tuple[_LayerBinding | None, str | None]:
-    has_shadow = getattr(layer, _FP8_SHADOW_ATTR, None) is not None
+    has_shadow = has_bf16_shadow(layer)
     if has_shadow and (frozen_fp8_mode() if fp8_mode_hint is None else fp8_mode_hint) != "all":
         _restore_layer_bf16_shadow(layer)
         has_shadow = False
@@ -6379,7 +6319,7 @@ def _build_text_model_forward(original):
             if (
                 gc_pre is not None
                 and gc_pre._graph is not None
-                and any(getattr(lyr, _FP8_SHADOW_ATTR, None) is not None for lyr in layers)
+                and any(has_bf16_shadow(lyr) for lyr in layers)
             ):
                 gc_pre.clear()
         use_gu_aug_hint = _use_gu_w_aug(hidden_states.device, fp8_all_active=fp8_all_active)
@@ -6431,7 +6371,7 @@ def _build_text_model_forward(original):
         b0 = bindings[0]
         graph_cache: StaticDecoderGraphCache | None = getattr(self, "_halo_static_graph_cache", None)
         # Free any mismatched graph pool before regrowing shadowed BF16 weights on shape/mode changes.
-        has_fp8_shadows = any(getattr(lyr, _FP8_SHADOW_ATTR, None) is not None for lyr in layers)
+        has_fp8_shadows = any(has_bf16_shadow(lyr) for lyr in layers)
         cur_fp8_mode, cur_fp8_be, cur_nvfp4 = precision_plan.graph_cache_key_for_tokens(tokens)
         cur_w_aug = precision_plan.mxfp8_w_aug_for_tokens(tokens)
         cur_nvfp4_w_aug = precision_plan.nvfp4_w_aug_for_tokens(tokens)
