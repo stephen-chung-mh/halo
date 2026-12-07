@@ -1994,8 +1994,10 @@ def _mlp_tiled_backward(
         dgu_amax_t: torch.Tensor | None = None
         gu_nvfp4_entry = binding.fp8.nvfp4_gu if binding.fp8 is not None else None
         gu_nvfp4_plan = None
+        if h2.is_cuda and inter >= 4096 and inter % 64 == 0:
+            gu_nvfp4_plan = prepare_nvfp4_delayed_prequant(gu_nvfp4_entry, rows, role="gu", device=h2.device)
         if gu_t.dtype == torch.uint8:
-            if _can_hopper_regime3_swiglu_bwd(binding, rows, 2 * inter, h2.device, dt):
+            if gu_nvfp4_plan is None and _can_hopper_regime3_swiglu_bwd(binding, rows, 2 * inter, h2.device, dt):
                 dgu_amax_t = torch.empty((rows,), device=h2.device, dtype=torch.int32)
             d_gu_t = fused_b128_swiglu_packed_bwd_with_out(
                 gu_t,
@@ -2005,10 +2007,9 @@ def _mlp_tiled_backward(
                 drop_seed=seed_d,
                 base_row=t0,
                 row_amax_out=dgu_amax_t,
+                nvfp4_plan=gu_nvfp4_plan,
             )
         else:
-            if h2.is_cuda and inter >= 4096 and inter % 64 == 0:
-                gu_nvfp4_plan = prepare_nvfp4_delayed_prequant(gu_nvfp4_entry, rows, role="gu", device=h2.device)
             if gu_nvfp4_plan is None and _can_hopper_regime3_swiglu_bwd(binding, rows, 2 * inter, h2.device, dt):
                 dgu_amax_t = torch.empty((rows,), device=h2.device, dtype=torch.int32)
             d_gu_t = fused_swiglu_packed_bwd_with_out(

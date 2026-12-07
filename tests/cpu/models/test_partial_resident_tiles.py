@@ -535,6 +535,19 @@ def test_b128_int8_packed_out_row_slicing_and_host_offload_layer():
     with pytest.raises(ValueError, match="2D"):
         fused_b128_swiglu_packed_bwd_with_out(legacy_1d, torch.zeros((4, 256), dtype=torch.bfloat16))
 
+    # Reject non-CUDA / mutually-exclusive nvfp4_plan requests on CPU cleanly.
+    packed_16 = torch.zeros((16, b128_int8_packed_tile_bytes(1, 256)), dtype=torch.uint8)
+    dsw_16 = torch.zeros((16, 256), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        fused_b128_swiglu_packed_bwd_with_out(
+            packed_16,
+            dsw_16,
+            row_amax_out=torch.zeros((16,), dtype=torch.int32),
+            nvfp4_plan=object(),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="CUDA"):
+        fused_b128_swiglu_packed_bwd_with_out(packed_16, dsw_16, nvfp4_plan=object())  # type: ignore[arg-type]
+
 
 def test_f9c2_tiled_hoisting_cpu_bf16_nonzero_lora_b():
     """Verify F9-C2 hoisted tiled forward/backward in CPU BF16 with nonzero LoRA-B, drop_p=0/0.05, mixed tiles."""
