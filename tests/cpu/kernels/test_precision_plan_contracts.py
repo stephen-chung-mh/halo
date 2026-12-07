@@ -322,6 +322,8 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     monkeypatch.setenv("HALO_MUSE_GLIMMER_INT4_GU", "auto")
     monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "all")
     monkeypatch.setenv("HALO_NVFP4_FROZEN_FWD", "mlp_prefix")
+    monkeypatch.delenv("HALO_NVFP4_W_AUG", raising=False)
+    monkeypatch.delenv("HALO_NVFP4_W_BWD_AUG", raising=False)
     monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
     monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
     monkeypatch.setattr(frozen_fp8, "_mxfp8_available", lambda: True)
@@ -580,6 +582,50 @@ def test_sft_fused_head_isolates_non_muse_backbones_from_lowp_ce(monkeypatch: py
     assert captured[0] is not None
     assert captured[0].model_qualified is False
     assert captured[0].ce_mode == "off"
+
+
+def test_auto_mode_nvfp4_w_bwd_aug_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """HALO_NVFP4_W_BWD_AUG under auto mode activates only on qualified single-GPU SM100 tokens >= min_m."""
+    dev = _fake_cuda_device(0)
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "auto")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "auto")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_FWD", "auto")
+    monkeypatch.setenv("HALO_NVFP4_W_BWD_AUG", "1")
+    monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
+    monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
+    monkeypatch.setattr(frozen_fp8, "_mxfp8_available", lambda: True)
+    monkeypatch.setattr(torch, "_scaled_mm", object(), raising=False)
+    monkeypatch.setattr(torch, "float4_e2m1fn_x2", object(), raising=False)
+    monkeypatch.setattr(nvfp4_adjoint.F, "scaled_mm", object(), raising=False)
+    monkeypatch.setattr(
+        nvfp4_adjoint.F, "ScalingType", SimpleNamespace(BlockWise1x16="b16", TensorWise="tw"), raising=False
+    )
+    monkeypatch.setattr(
+        nvfp4_adjoint.F, "SwizzleType", SimpleNamespace(SWIZZLE_32_4_4="s32", NO_SWIZZLE="ns"), raising=False
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
+
+    p_1k = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, single_gpu=True, model_qualified=True)
+    assert p_1k.nvfp4_mode == "all" and p_1k.nvfp4_w_bwd_aug is True and p_1k.nvfp4_w_bwd_aug_for_tokens(1024) is True
+
+    p_small = resolve_precision_plan(dev, tokens=512, auto_min_m=1024, single_gpu=True, model_qualified=True)
+    assert p_small.nvfp4_mode == "off" and p_small.nvfp4_w_bwd_aug is False
+
+    p_multi = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=False, model_qualified=True)
+    assert p_multi.nvfp4_mode == "off" and p_multi.nvfp4_w_bwd_aug is False
+
+    p_unqual = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=True, model_qualified=False)
+    assert p_unqual.nvfp4_mode == "off" and p_unqual.nvfp4_w_bwd_aug is False
+
+
+def test_quantize_nvfp4_delayed_with_tail_rejects_uninitialized_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Capture-time delayed tail quantization fails loudly if the ring was never warmed outside graph capture."""
+    slot = SimpleNamespace(ring_initialized=False)
+    entry = SimpleNamespace(inv_sq=None, k_aug_tail=64, slot=slot)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="initialized delayed ring"):
+        nvfp4_adjoint.quantize_nvfp4_delayed_with_tail(torch.zeros((32, 64), dtype=torch.bfloat16), entry)
+
 
 
 if __name__ == "__main__":
