@@ -536,6 +536,34 @@ def _layer_base_sources(layer: nn.Module) -> tuple[tuple[torch.Tensor, ...], ...
     )
 
 
+def _use_1k_deepgemm_sub_backend(
+    layers,
+    *,
+    backend: str,
+    mode: str,
+    tokens: int,
+    device: torch.device,
+) -> bool:
+    """Return True to route 1k o/down to DeepGEMM unless layers already hold full-MXFP8 packs (Rule 3(b) R19)."""
+    if (
+        backend != "mxfp8"
+        or tokens > 1024
+        or frozen_fp8_backend_pref() != "auto"
+        or not frozen_fp8_deepgemm_available(device)
+    ):
+        return False
+    for lyr in layers[:1]:
+        cached = getattr(lyr, _FP8_PACK_ATTR, None)
+        if (
+            cached is not None
+            and cached[1].mode == mode
+            and cached[1].backend == "mxfp8"
+            and cached[1].sub_backends == ("mxfp8", "mxfp8", "mxfp8", "mxfp8")
+        ):
+            return False
+    return True
+
+
 def _attach_frozen_fp8_packs(
     layers,
     bindings: list[_LayerBinding],
@@ -576,12 +604,7 @@ def _attach_frozen_fp8_packs(
     nvfp4_o_on = nvfp4_bwd_uses("o", device)
     nvfp4_gu_on = nvfp4_bwd_uses("gu", device)
     nvfp4_down_on = nvfp4_bwd_uses("down", device)
-    use_1k_dg = (
-        backend == "mxfp8"
-        and tokens <= 1024
-        and frozen_fp8_backend_pref() == "auto"
-        and frozen_fp8_deepgemm_available(device)
-    )
+    use_1k_dg = _use_1k_deepgemm_sub_backend(layers, backend=backend, mode=mode, tokens=tokens, device=device)
     out_bindings: list[_LayerBinding] = []
     any_offloaded = False
     for layer, binding in zip(layers, bindings, strict=True):
@@ -4646,7 +4669,19 @@ def _build_text_model_forward(original):
             and (
                 graph_cache._key[0] != batch
                 or graph_cache._key[1] != seq_len
-                or (len(graph_cache._key) > 8 and graph_cache._key[8][0] != fp8_mode)
+                or (
+                    len(graph_cache._key) > 8
+                    and (
+                        graph_cache._key[8][0] != fp8_mode
+                        or (
+                            fp8_mode != "off"
+                            and (
+                                graph_cache._key[8][1] != (frozen_fp8_backend(hidden_states.device) or "")
+                                or graph_cache._key[8][3] != nvfp4_bwd_mode()
+                            )
+                        )
+                    )
+                )
                 or (fp8_mode == "off" and has_fp8_shadows)
             )
         ):
