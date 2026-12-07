@@ -72,6 +72,8 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     NVFP4_FWD_DELAYED_HEADROOM,
     PackedNvfp4Weight,
     clear_nvfp4_bwd_cache,
+    discard_nvfp4_weights,
+    nvfp4_bwd_enabled,
     nvfp4_bwd_uses,
     nvfp4_frozen_bwd_mm,
     nvfp4_frozen_bwd_mm_prequant,
@@ -380,6 +382,8 @@ class _FrozenFP8Pack:
     reconstruct_bwd: bool = False
     mxfp8_w_aug: bool = False
     pack_gen: int = field(default_factory=_next_fp8_pack_gen)
+    # A graph key can outlive this pack; keep a unique token without pinning its weights.
+    graph_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
 
 _mxfp8_w_aug_plan_cache: dict[tuple, list] = {}
@@ -708,14 +712,14 @@ def _base_mm_nn(
     return torch.mm(dy, w, out=out) if out is not None else torch.mm(dy, w)
 
 
-def _restore_layer_bf16_shadow(layer: nn.Module) -> bool:
+def _restore_layer_bf16_shadow(layer: nn.Module, *, keep_binding: bool = False) -> bool:
     """Restore any CPU-shadowed frozen BF16 base storages back to GPU in place."""
     shadow = getattr(layer, _FP8_SHADOW_ATTR, None)
     if shadow is None:
         return False
     # Release cached GPU FP8/NVFP4 weights before regrowing BF16 storages so restore never peaks at lowp + BF16.
     clear_lowp_head_cache()
-    clear_nvfp4_bwd_cache()
+    discard_nvfp4_weights(st for st, *_ in shadow)
     release_frozen_fp8_scratch()
     setattr(layer, _FP8_PACK_ATTR, None)
     setattr(layer, _FP8_BOUND_ATTR, None)
@@ -725,7 +729,8 @@ def _restore_layer_bf16_shadow(layer: nn.Module) -> bool:
             torch.tensor([], dtype=torch.uint8, device=dev).set_(st, 0, (nbytes,)).copy_(cpu_buf)
     setattr(layer, _FP8_SHADOW_ATTR, None)
     setattr(layer, _FP8_SHADOW_VIEWS_ATTR, None)
-    setattr(layer, _BINDING_CACHE_ATTR, None)
+    if not keep_binding:
+        setattr(layer, _BINDING_CACHE_ATTR, None)
     return True
 
 
@@ -1037,21 +1042,29 @@ def _attach_frozen_fp8_packs(
         )
         sub_backends = (backend, o_be, backend, down_be)
         lc = binding.lora_cache
+        fwd_nvfp4_gu_on = nvfp4_fwd != "off" and nvfp4_fwd_uses("gu", layer_idx, num_layers, device)
+        fwd_nvfp4_down_on = nvfp4_fwd != "off" and nvfp4_fwd_uses("down", layer_idx, num_layers, device)
         aug_tails = (
             _mxfp8_w_aug_slot_tail(
                 binding.w_qkvg, (lc.b_q, lc.b_k, lc.b_v), backend=backend, enabled=mxfp8_w_aug
             ),
             _mxfp8_w_aug_slot_tail(binding.w_o, (lc.b_o,), backend=o_be, enabled=mxfp8_w_aug),
-            _mxfp8_w_aug_slot_tail(binding.w_gu, (lc.b_g, lc.b_u), backend=backend, enabled=mxfp8_w_aug),
-            _mxfp8_w_aug_slot_tail(binding.w_down, (lc.b_d,), backend=down_be, enabled=mxfp8_w_aug),
+            _mxfp8_w_aug_slot_tail(
+                binding.w_gu, (lc.b_g, lc.b_u), backend=backend, enabled=(mxfp8_w_aug and not fwd_nvfp4_gu_on)
+            ),
+            _mxfp8_w_aug_slot_tail(
+                binding.w_down, (lc.b_d,), backend=down_be, enabled=(mxfp8_w_aug and not fwd_nvfp4_down_on)
+            ),
         )
         layer_w_aug = any(t > 0 for t in aug_tails)
         cached = getattr(layer, _FP8_PACK_ATTR, None)
+        # SmoothQuant also reads this resident norm when the projection itself is shadowed.
+        sq_norm_key = frozen_weight_version_key(binding.w_pre_ff) if fwd_nvfp4_gu_on else None
         shadow_active = getattr(layer, _FP8_SHADOW_ATTR, None) is not None
-        w_pre_ff_vkey = frozen_weight_version_key(binding.w_pre_ff)
         shadow_valid = (
             shadow_active
             and cached is not None
+            and cached[0][-1] == sq_norm_key
             and cached[1].mode == mode
             and cached[1].min_m == min_m
             and cached[1].nvfp4_mode == nvfp4_mode
@@ -1067,11 +1080,10 @@ def _attach_frozen_fp8_packs(
             )
             == aug_tails
             and (cached[1].reconstruct_bwd == reconstruct_bwd or (reconstruct_bwd and not cached[1].reconstruct_bwd))
-            and (cached[1].nvfp4_fwd_gu is None or (len(cached[0]) > 11 and cached[0][11] == w_pre_ff_vkey))
         )
         if shadow_active and (not offload_base or not shadow_valid):
-            _restore_layer_bf16_shadow(layer)
-            setattr(layer, _FP8_BOUND_ATTR, None)
+            cached = None
+            _restore_layer_bf16_shadow(layer, keep_binding=True)
             shadow_active = False
         if not use_cached:
             pack = _FrozenFP8Pack(
@@ -1128,6 +1140,12 @@ def _attach_frozen_fp8_packs(
                     pack = cached[1]
             else:
                 qkvg_s, o_s, gu_s, down_s = _layer_base_sources(layer)
+                projection_keys = (
+                    frozen_weight_version_key(binding.w_qkvg, qkvg_s),
+                    frozen_weight_version_key(binding.w_o, o_s),
+                    frozen_weight_version_key(binding.w_gu, gu_s),
+                    frozen_weight_version_key(binding.w_down, down_s),
+                )
                 vkey = (
                     mode,
                     backend,
@@ -1138,11 +1156,8 @@ def _attach_frozen_fp8_packs(
                     reconstruct_bwd,
                     layer_w_aug,
                     aug_tails,
-                    frozen_weight_version_key(binding.w_qkvg, qkvg_s),
-                    frozen_weight_version_key(binding.w_o, o_s),
-                    frozen_weight_version_key(binding.w_gu, gu_s),
-                    frozen_weight_version_key(binding.w_down, down_s),
-                    w_pre_ff_vkey,
+                    projection_keys,
+                    sq_norm_key,
                 )
                 if cached is not None and cached[0] == vkey:
                     pack = cached[1]
@@ -1156,12 +1171,16 @@ def _attach_frozen_fp8_packs(
                             out_bindings.append(bound_hit[5])
                             continue
                 else:
-                    fwd_nvfp4_gu_on = (
-                        nvfp4_fwd != "off" and nvfp4_fwd_uses("gu", layer_idx, num_layers, device)
-                    )
-                    fwd_nvfp4_down_on = (
-                        nvfp4_fwd != "off" and nvfp4_fwd_uses("down", layer_idx, num_layers, device)
-                    )
+                    if cached is not None and cached[0][-2] != projection_keys:
+                        # PEFT projection slices can change without incrementing the packed view's version.
+                        previous = getattr(layer, _FP8_BOUND_ATTR, None)
+                        old = previous[5] if previous is not None else binding
+                        weights = (old.w_qkvg, old.w_o, old.w_gu, old.w_down)
+                        discard_nvfp4_weights(
+                            w.untyped_storage()
+                            for w, before, after in zip(weights, cached[0][-2], projection_keys, strict=True)
+                            if before != after
+                        )
                     nvfp4_fwd_gu = (
                         pack_nvfp4_fwd_weight(binding.w_gu, norm_weight=binding.w_pre_ff, norm_add_one=True)
                         if fwd_nvfp4_gu_on
@@ -1313,6 +1332,15 @@ def _attach_frozen_fp8_packs(
     return out_bindings
 
 
+def _gate_up_views_match(packed: torch.Tensor, gate: torch.Tensor, up: torch.Tensor) -> bool:
+    return (
+        gate.untyped_storage() is packed.untyped_storage() is up.untyped_storage()
+        and gate.storage_offset() == packed.storage_offset()
+        and up.storage_offset() == packed.storage_offset() + gate.shape[0] * packed.stride(0)
+        and gate.stride() == packed.stride() == up.stride()
+    )
+
+
 def _bind_layer_or_reason(
     layer: nn.Module,
     x_dtype: torch.dtype,
@@ -1336,12 +1364,17 @@ def _bind_layer_or_reason(
             and (c_binding.lora_cache.w_o_aug is not None) == want_o_aug
             and (has_shadow or c_binding.w_qkvg.data_ptr() == c_ptrs[0])
             and (has_shadow or c_binding.w_gu.data_ptr() == c_ptrs[1])
+            and _gate_up_views_match(
+                c_binding.w_gu, layer.mlp.gate_proj.base_layer.weight, layer.mlp.up_proj.base_layer.weight
+            )
             and c_binding.w_o is layer.self_attn.o_proj.base_layer.weight
             and (has_shadow or c_binding.w_o.data_ptr() == c_ptrs[4])
             and c_binding.w_down is layer.mlp.down_proj.base_layer.weight
             and c_binding.lora_q.a.data_ptr() == c_ptrs[2]
             and c_binding.lora_d.b.data_ptr() == c_ptrs[3]
             and not c_binding.w_in.requires_grad
+            and c_binding.w_pre_ff is layer.pre_feedforward_layernorm.weight
+            and not c_binding.w_pre_ff.requires_grad
             and c_binding.w_post_ff is layer.post_feedforward_layernorm.weight
             and not c_binding.w_post_ff.requires_grad
             and c_binding.lora_q.a.requires_grad
@@ -1417,7 +1450,7 @@ def _bind_layer_or_reason(
         or packed[0].device != q_base.weight.device
         or packed[0].dtype != x_dtype
         or packed[0].untyped_storage().data_ptr() != q_base.weight.untyped_storage().data_ptr()
-        or packed[1].untyped_storage().data_ptr() != g_base.weight.untyped_storage().data_ptr()
+        or not _gate_up_views_match(packed[1], g_base.weight, u_base.weight)
         or (packed[2] is not None) != use_gu_aug
         or packed[3].untyped_storage().data_ptr() != o_base.weight.untyped_storage().data_ptr()
         or (packed[4] is not None) != use_o_aug
@@ -5616,7 +5649,8 @@ def _build_text_model_forward(original):
         overlap_key = select_static_graph_overlap_mode(hidden_states.device, tokens)
         layer_weight_sig = tuple(
             (
-                id(b.fp8),
+                b.fp8.graph_token if b.fp8 is not None else None,
+                b.w_pre_ff.data_ptr(),
                 b.w_qkvg.data_ptr(),
                 _tensor_version_safe(b.w_qkvg),
                 b.w_o.data_ptr(),

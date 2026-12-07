@@ -283,15 +283,16 @@ def test_nvfp4_fwd_mode_prefix_and_guards():
         assert not nvfp4_fwd_uses("gu", 0, 52, torch.device("cpu"))
     assert pack_nvfp4_fwd_weight(torch.randn(32, 64, dtype=torch.bfloat16)) is None
 
-    # Regression guard: shadowed weights (storage.resize_(0) -> data_ptr()==0) must not alias in _cache_key.
+    # Offloading changes the data address. A live layer must still find its own slot afterwards.
     from halo.kernels.lowp.nvfp4_adjoint import _cache_key  # noqa: PLC0415
 
     w1 = torch.empty((32, 64), dtype=torch.bfloat16)
     w2 = torch.empty((32, 64), dtype=torch.bfloat16)
+    original_key = _cache_key(w1)
     w1.untyped_storage().resize_(0)
     w2.untyped_storage().resize_(0)
     assert w1.untyped_storage().data_ptr() == 0 and w2.untyped_storage().data_ptr() == 0
-    assert _cache_key(w1) == _cache_key(w1)
+    assert _cache_key(w1) == original_key
     assert _cache_key(w1) != _cache_key(w2)
 
     # Data-free spherical energy conservation ratio restores MMSE weight clipping norm shrinkage (g_glob > 1.0).

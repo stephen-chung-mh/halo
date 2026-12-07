@@ -22,6 +22,7 @@ from halo.kernels.lora_epilogues import (
     stateless_dropout,
     stateless_dropout_add_,
 )
+from halo.kernels.lowp import nvfp4_adjoint
 from halo.kernels.muse_glimmer import (
     centered_rmsnorm_bwd_dx,
     centered_rmsnorm_fwd,
@@ -1235,6 +1236,74 @@ def test_recompute_write_x_mid_false_and_tiled_inplace_d_h2_parity():
     assert x_none is None and h_none is None
     assert torch.equal(h_only, h_next_ref)
     assert torch.equal(x_only, x_mid_ref)
+
+
+@pytest.mark.parametrize("offload", [False, True], ids=["resident", "shadow"])
+@pytest.mark.parametrize("update", ["inplace", "norm_load", "assign_norm", "norm_and_gate", "assign_gate", "assign_up"])
+@torch.no_grad()
+def test_nvfp4_smoothquant_pack_tracks_norm_and_projection(monkeypatch, offload, update):
+    # Use the native packer's eager CPU implementation for both directions. Only the FP8
+    # attention packs are placeholders; they trigger the ordinary BF16 shadow lifecycle.
+    nvfp4_adjoint.clear_nvfp4_bwd_cache()
+    monkeypatch.setattr(nvfp4_adjoint, "supports_nvfp4_adjoint", lambda device: True)
+    real_mse = nvfp4_adjoint.pack_nvfp4_weight_mse
+
+    def cpu_mse(*args, **kwargs):
+        with monkeypatch.context() as cpu:
+            cpu.setattr(nvfp4_adjoint, "supports_nvfp4_adjoint", lambda device: False)
+            return real_mse(*args, **kwargs)
+
+    monkeypatch.setattr(nvfp4_adjoint, "pack_nvfp4_weight_mse", cpu_mse)
+    monkeypatch.setattr(muse_glimmer, "frozen_fp8_backend", lambda device: "mxfp8")
+    monkeypatch.setattr(muse_glimmer, "pack_frozen_weight_fp8", lambda *args, **kwargs: object())
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "all")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "all")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_FWD", "mlp_prefix")
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_OFFLOAD_BASE", str(int(offload)))
+    layers = _build_peft_tiny_model().bfloat16().base_model.model.model.language_model.layers[:2]
+    device = torch.device("cpu")
+
+    def resolve():
+        bindings = [muse_glimmer._bind_layer(layer, torch.bfloat16) for layer in layers]
+        return muse_glimmer._attach_frozen_fp8_packs(layers, bindings, mode="all", tokens=4096, device=device)
+
+    layer = layers[0]
+    raw = torch.cat([p.base_layer.weight for p in (layer.mlp.gate_proj, layer.mlp.up_proj)])
+    first, other = resolve()
+    assert resolve()[0] is first
+    assert (first.w_gu.untyped_storage().nbytes() == 0) == offload
+    norm = layer.pre_feedforward_layernorm.weight
+    changed = norm.clone()
+    changed[::2] = -1
+    if update == "inplace":
+        norm.copy_(changed)
+    else:
+        state = {"0.pre_feedforward_layernorm.weight": changed}
+        if update in ("norm_and_gate", "assign_gate", "assign_up"):
+            projection = "up_proj" if update == "assign_up" else "gate_proj"
+            halves = raw.split(layer.mlp.gate_proj.out_features)
+            weight = halves[1] if projection == "up_proj" else halves[0]
+            state[f"0.mlp.{projection}.base_layer.weight"] = weight.mul_(-2).clone()
+        layers.load_state_dict(state, strict=False, assign=update.startswith("assign"))
+
+    refreshed, same = resolve()
+    assert refreshed.w_pre_ff is layer.pre_feedforward_layernorm.weight
+    assert same is other
+    assert resolve()[0] is refreshed
+    assert any(slot is other.fp8.nvfp4_gu.slot for slot, *_ in nvfp4_adjoint.snapshot_nvfp4_rings(device)[1])
+    fresh_fwd = nvfp4_adjoint.pack_nvfp4_fwd_weight(raw, norm_weight=changed)
+    fresh_bwd = nvfp4_adjoint.pack_nvfp4_adjoint_weight(raw)
+    assert not torch.equal(first.fp8.nvfp4_fwd_gu.inv_sq, fresh_fwd.inv_sq)
+    for actual, expected, fields in (
+        (refreshed.fp8.nvfp4_fwd_gu, fresh_fwd, ("q_data", "scales", "global_scale", "inv_sq")),
+        (refreshed.fp8.nvfp4_gu, fresh_bwd, ("q_data", "scales", "global_scale")),
+    ):
+        for name in fields:
+            a = getattr(actual, name).reshape(-1).view(torch.uint8)
+            b = getattr(expected, name).reshape(-1).view(torch.uint8)
+            assert torch.equal(a, b), name
+    assert refreshed.fp8.graph_token is not first.fp8.graph_token
+    nvfp4_adjoint.clear_nvfp4_bwd_cache()
 
 
 def test_cpu_shadow_offload_serves_state_dict_zero_restore_and_lifecycle():
