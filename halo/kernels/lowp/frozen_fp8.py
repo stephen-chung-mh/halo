@@ -177,6 +177,12 @@ def frozen_fp8_backend_pref() -> str:
     return pref
 
 
+def frozen_fp8_deepgemm_available(device: torch.device) -> bool:
+    """Return True when Blackwell SM100 DeepGEMM 1x128 dense kernels are available on ``device``."""
+    major, _ = _device_sm(device)
+    return major == 10 and _deep_gemm_dense() is not None
+
+
 def frozen_fp8_backend(device: torch.device) -> str | None:
     """Select active FP8 backend for ``device``: ``'mxfp8'``, ``'deepgemm'``, ``'scaled_mm'``, or ``None``."""
     major, _ = _device_sm(device)

@@ -211,5 +211,37 @@ def test_prepare_nvfp4_delayed_prequant_guards_and_swizzle_identity():
                 assert idx_1d == idx_2d
 
 
+def test_quantize_nvfp4_prefix_and_gate_bwd_guards():
+    """Split-producer prefix quantizer and gate-only NVFP4/Layer-0 backward validate shapes and match CPU ref."""
+    from halo.kernels.lowp.nvfp4_adjoint import Nvfp4DelayedPrequantPlan, quantize_nvfp4_prefix  # noqa: PLC0415
+    from halo.kernels.muse_glimmer import fused_attn_sigmoid_gate_bwd  # noqa: PLC0415
+
+    plan = Nvfp4DelayedPrequantPlan(
+        out_q=torch.empty((16, 128), dtype=torch.uint8),
+        out_sf=torch.zeros((128, 16), dtype=torch.float8_e4m3fn),
+        ring=torch.zeros((4,), dtype=torch.int32),
+        s_glob_buf=torch.empty((), dtype=torch.float32),
+        step_ptr=torch.zeros((1,), dtype=torch.int32),
+        k_sf_pad=16,
+        headroom=16.0,
+        advance_step=False,
+    )
+    with pytest.raises(ValueError, match="quantize_nvfp4_prefix"):
+        quantize_nvfp4_prefix(torch.randn(16, 128, dtype=torch.bfloat16), plan)
+
+    torch.manual_seed(7)
+    d_gated = torch.randn(8, 64, dtype=torch.bfloat16)
+    attn_out = torch.randn(8, 64, dtype=torch.bfloat16)
+    gate_pre = torch.randn(8, 64, dtype=torch.bfloat16)
+    dg_dest = torch.empty_like(d_gated)
+    d1, d2 = d_gated.clone(), d_gated.clone()
+    da_full = fused_attn_sigmoid_gate_bwd(d1, attn_out, gate_pre, dg_dest, recompute_gated_inplace=True, drop_p=0.1, drop_seed=3)
+    da_nodg = fused_attn_sigmoid_gate_bwd(d2, attn_out, gate_pre, None, recompute_gated_inplace=True, drop_p=0.1, drop_seed=3)
+    assert torch.equal(da_nodg, da_full)
+    assert torch.equal(d2, d1)
+    with pytest.raises(ValueError, match="nvfp4_plan gate backward"):
+        fused_attn_sigmoid_gate_bwd(d_gated.clone(), attn_out, gate_pre, None, nvfp4_plan=plan, nvfp4_col_offset=128)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

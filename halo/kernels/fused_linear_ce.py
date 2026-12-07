@@ -78,6 +78,7 @@ def _chunk_rows(
     *,
     total_tokens: int | None = None,
     device: torch.device | None = None,
+    prefer_mxfp8_chunk: bool = False,
 ) -> int:
     if n_active <= 0:
         return 1
@@ -99,6 +100,9 @@ def _chunk_rows(
                 budget = _CHUNK_ELEMENTS_FAST_B200
             else:
                 budget = _CHUNK_ELEMENTS_FAST_H200 if wave_chunks else (2048 * 204800)
+        elif large_vram and prefer_mxfp8_chunk and wave_chunks:
+            # 3584 rows (14x256) avoids cuBLASLt MXFP8's 2560-row wave trough and cuts W_lm reads (~1.8-3.5 ms).
+            budget = _CHUNK_ELEMENTS_FAST_B200
         elif t_ref <= 16384 and large_vram:
             budget = _CHUNK_ELEMENTS_MID_B200
         elif large_vram and wave_chunks:
@@ -338,13 +342,31 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         full_idx = active_idx + active_idx // shift_len
         flat_hidden = hidden_states.reshape(-1, hidden_dim)
 
-        chunk = _chunk_rows(n_active, vocab_size, total_tokens=batch * seq_len, device=device)
+        use_triton = hidden_states.is_cuda
+        lowp_plan = (
+            resolve_lowp_head_plan(
+                hidden_states,
+                w_eff,
+                need_x_grad=need_x_grad,
+                need_w_grad=need_w_grad,
+                need_b_grad=need_b_grad,
+                n_active=n_active,
+            )
+            if use_triton
+            else None
+        )
+        chunk = _chunk_rows(
+            n_active,
+            vocab_size,
+            total_tokens=batch * seq_len,
+            device=device,
+            prefer_mxfp8_chunk=(lowp_plan is not None and lowp_plan.bwd_backend == "mxfp8"),
+        )
         loss_sum = torch.zeros((), device=device, dtype=torch.float32)
         correct_sum = torch.zeros((), device=device, dtype=torch.int64)
         dw_eff = torch.zeros_like(w_eff, dtype=torch.float32) if need_w_grad else None
         db_eff = torch.zeros_like(b_eff, dtype=torch.float32) if need_b_grad else None
 
-        use_triton = hidden_states.is_cuda
         flat_grad_workspace = None
         grad_hidden = None
         use_grad_workspace = (
@@ -381,18 +403,6 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
 
         use_fast_ptx = _supports_fast_ptx(device)
         inv_denom_arg = inv_denom if has_inv_denom_ptr else w_eff
-        lowp_plan = (
-            resolve_lowp_head_plan(
-                hidden_states,
-                w_eff,
-                need_x_grad=need_x_grad,
-                need_w_grad=need_w_grad,
-                need_b_grad=need_b_grad,
-                n_active=n_active,
-            )
-            if use_triton
-            else None
-        )
         logits_width = lowp_plan.logits_width if lowp_plan is not None else vocab_size
         use_logits_buf = use_triton and (
             not torch.is_autocast_enabled(device.type) or torch.get_autocast_dtype(device.type) == w_eff.dtype

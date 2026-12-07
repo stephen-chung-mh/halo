@@ -1249,7 +1249,9 @@ def lowp_head_ce_and_bwd_chunk(
         m_pad = _round_up(m, 128)
         k_sf_pad = _round_up(vocab_size // 32, 4)
         q_mx = torch.empty((m, vocab_size), device=device, dtype=torch.float8_e4m3fn)
-        sf_mx = torch.zeros((m_pad, k_sf_pad), device=device, dtype=torch.uint8)
+        sf_mx = torch.empty((m_pad, k_sf_pad), device=device, dtype=torch.uint8)
+        if m_pad != m:
+            sf_mx[(m // 128) * 128 :].zero_()
         _ce_2spike_mxfp8_1x32_kernel[(m,)](
             logits_c,
             bias_arg,
@@ -1276,7 +1278,7 @@ def lowp_head_ce_and_bwd_chunk(
             USE_FAST_PTX=use_fast_ptx,
             RETURN_ACC=return_acc,
             BLOCK_V=block_v,
-            num_warps=8,
+            num_warps=(4 if m >= 1536 else 8),
         )
         dx_c = _mxfp8_mm_nt(
             q_mx, sf_mx.view(torch.float8_e8m0fnu), plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn, out=dx_out

@@ -210,5 +210,24 @@ def test_frozen_head_gradient_workspace_scatter(monkeypatch, active, reverse, ex
         assert torch.equal(grad.view(-1, width), expected * coefficient)
 
 
+def test_chunk_rows_mxfp8_b200_uses_3584_while_bf16_keeps_2560(monkeypatch):
+    """On >=150 GiB B200, MXFP8 CE selects 3584 rows at 16k/32k (avoiding 2560 wave trough) while BF16 keeps 2560."""
+    fake_cuda = torch.device("cuda", 0)
+    monkeypatch.setattr(fused_linear_ce, "_device_total_memory", lambda _dev: 180 * (1024**3))
+    for total_tokens in (16384, 32768):
+        assert (
+            fused_linear_ce._chunk_rows(
+                total_tokens, 202048, total_tokens=total_tokens, device=fake_cuda, prefer_mxfp8_chunk=True
+            )
+            == 3584
+        )
+        assert (
+            fused_linear_ce._chunk_rows(
+                total_tokens, 202048, total_tokens=total_tokens, device=fake_cuda, prefer_mxfp8_chunk=False
+            )
+            == 2560
+        )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
