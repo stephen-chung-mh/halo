@@ -1003,15 +1003,6 @@ def restore_nvfp4_rings(
         _graph_step_ptr(device).fill_((first_step - 1) % 3)
 
 
-def advance_nvfp4_ring_step(device: torch.device) -> None:
-    """Legacy shared-counter advance kept for standalone callers outside ``Nvfp4GraphPhaseTable``."""
-    if device.type != "cuda":
-        return
-    buf = _graph_ring_step.get(device.index or 0)
-    if buf is not None:
-        buf.add_(1)
-
-
 def clear_nvfp4_bwd_cache() -> None:
     """Release all cached NVFP4 backward weight payloads, slot states, and reset cache bounds."""
     _packed_weight_cache.clear()
