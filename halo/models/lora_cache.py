@@ -113,7 +113,7 @@ def _extract_lora_slot(module: nn.Module) -> tuple[nn.Linear, _LoraSlot] | None:
     base = module.base_layer
     if type(base) is not nn.Linear or base.bias is not None:
         return None
-    if type(base.weight) is not nn.Parameter or base.weight.requires_grad:
+    if type(base.weight) is not nn.Parameter or type(base.weight.data) is not torch.Tensor or base.weight.requires_grad:
         return None
     drop = module.lora_dropout[adapter]
     if isinstance(drop, nn.Dropout):
@@ -127,7 +127,12 @@ def _extract_lora_slot(module: nn.Module) -> tuple[nn.Linear, _LoraSlot] | None:
     lora_a, lora_b = module.lora_A[adapter], module.lora_B[adapter]
     if lora_a.bias is not None or lora_b.bias is not None:
         return None
-    if type(lora_a.weight) is not nn.Parameter or type(lora_b.weight) is not nn.Parameter:
+    if (
+        type(lora_a.weight) is not nn.Parameter
+        or type(lora_b.weight) is not nn.Parameter
+        or type(lora_a.weight.data) is not torch.Tensor
+        or type(lora_b.weight.data) is not torch.Tensor
+    ):
         return None
     if not (lora_a.weight.requires_grad and lora_b.weight.requires_grad):
         return None

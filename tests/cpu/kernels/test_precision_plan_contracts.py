@@ -226,5 +226,56 @@ def test_dead_ho_fwd_kernel_removed_and_device_sm_cpu() -> None:
     assert frozen_fp8.device_sm_capability(torch.device("cpu")) == (0, 0)
 
 
+def test_nvfp4_cache_key_disjoint_after_zero_byte_shadowing() -> None:
+    """Two distinct weights whose storages are resized to 0 bytes (data_ptr()==0) must not collide on _cache_key."""
+    w1 = torch.randn((64, 32), dtype=torch.bfloat16)
+    w2 = torch.randn((64, 32), dtype=torch.bfloat16)
+    w1.untyped_storage().resize_(0)
+    w2.untyped_storage().resize_(0)
+    assert w1.untyped_storage().data_ptr() == 0
+    assert w2.untyped_storage().data_ptr() == 0
+    k1_a = nvfp4_adjoint._cache_key(w1)
+    k1_b = nvfp4_adjoint._cache_key(w1)
+    k2 = nvfp4_adjoint._cache_key(w2)
+    assert k1_a == k1_b
+    assert k1_a[0] < 0 and k2[0] < 0
+    assert k1_a != k2
+
+
+def test_extract_lora_slot_rejects_tensor_subclass_weights() -> None:
+    """Wrapper-subclass parameter payloads (e.g. single-rank FSDP2 DTensor) must route to fallback cleanly."""
+    from peft import LoraConfig, get_peft_model  # noqa: PLC0415
+    from torch import nn  # noqa: PLC0415
+
+    from halo.models.lora_cache import _extract_lora_slot  # noqa: PLC0415
+
+    class _FakeShardedTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, elem: torch.Tensor):
+            obj = torch.Tensor._make_wrapper_subclass(cls, elem.shape, dtype=elem.dtype, device=elem.device)
+            obj._elem = elem
+            return obj
+
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.detach.default:
+                return cls(args[0]._elem)
+            return NotImplemented
+
+    class _TinyProj(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(16, 16, bias=False)
+
+    model = get_peft_model(_TinyProj(), LoraConfig(r=4, lora_alpha=8, bias="none", target_modules=["proj"]))
+    lora_mod = model.base_model.model.proj
+    assert _extract_lora_slot(lora_mod) is not None
+
+    wrapped = nn.Parameter(_FakeShardedTensor(torch.zeros((16, 16))), requires_grad=False)
+    assert isinstance(wrapped, nn.Parameter) and type(wrapped.data) is _FakeShardedTensor
+    lora_mod.base_layer.weight = wrapped
+    assert _extract_lora_slot(lora_mod) is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

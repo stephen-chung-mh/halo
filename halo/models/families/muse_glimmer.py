@@ -922,7 +922,12 @@ def _bind_layer_or_reason(
         layer.post_feedforward_layernorm,
     )
     for norm in norms:
-        if _has_hooks(norm) or type(norm.weight) is not nn.Parameter or norm.weight.requires_grad:
+        if (
+            _has_hooks(norm)
+            or type(norm.weight) is not nn.Parameter
+            or type(norm.weight.data) is not torch.Tensor
+            or norm.weight.requires_grad
+        ):
             return None, "norm hooked or trainable"
     attn_gate = attn.gate_proj
     if (
@@ -930,6 +935,7 @@ def _bind_layer_or_reason(
         or attn_gate.bias is not None
         or _has_hooks(attn_gate)
         or type(attn_gate.weight) is not nn.Parameter
+        or type(attn_gate.weight.data) is not torch.Tensor
         or attn_gate.weight.requires_grad
     ):
         return None, "attn.gate_proj ineligible"
@@ -947,9 +953,9 @@ def _bind_layer_or_reason(
     if any(b.weight.dtype != x_dtype for b in bases):
         return None, f"base weight dtype mismatch vs {x_dtype}"
 
-    use_gu_aug = _use_gu_w_aug(g_base.weight.device)
+    use_gu_aug = _use_gu_w_aug(g_base.weight.device) if use_gu_aug_hint is None else use_gu_aug_hint
     gu_aug_cols = (lg.a.shape[0] + lu.a.shape[0]) if use_gu_aug else 0
-    use_o_aug = _use_o_w_aug(o_base.weight.device)
+    use_o_aug = _use_o_w_aug(o_base.weight.device) if use_o_aug_hint is None else use_o_aug_hint
     o_aug_cols = lo.a.shape[0] if use_o_aug else 0
     packed = getattr(layer, _PACKED_WEIGHTS_ATTR, None)
     if (

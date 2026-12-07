@@ -699,8 +699,13 @@ class PackedNvfp4Weight:
 
 
 def _cache_key(weight_kn: torch.Tensor) -> _CacheKey:
+    storage = weight_kn.untyped_storage()
+    ptr = int(storage.data_ptr())
+    if ptr == 0:
+        # Shadowed zero-byte storages share data_ptr()==0; use StorageImpl identity to prevent cross-layer aliasing.
+        ptr = -int(StorageWeakRef(storage).cdata)
     return (
-        int(weight_kn.untyped_storage().data_ptr()),
+        ptr,
         int(weight_kn.storage_offset()),
         (int(weight_kn.shape[0]), int(weight_kn.shape[1])),
         (int(weight_kn.stride(0)), int(weight_kn.stride(1))),
@@ -1049,6 +1054,8 @@ def nvfp4_frozen_bwd_mm(
             return torch.mm(grad_out, weight_kn, out=out)
         entry = packed
     else:
+        if not w_resident:
+            raise RuntimeError("nvfp4_frozen_bwd_mm requires a pre-packed entry when base weight storage is offloaded")
         n_dim = int(weight_kn.shape[1])
         if (
             grad_out.dtype != torch.bfloat16
