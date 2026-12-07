@@ -201,6 +201,7 @@ def _centered_rmsnorm_bwd_dx_1pass(
     K_SF_PAD: tl.constexpr = 4,
     FMAX: tl.constexpr = 448.0,
     residual_sources=None,
+    STORE_MID: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     if EMIT_NVFP4:
@@ -254,10 +255,11 @@ def _centered_rmsnorm_bwd_dx_1pass(
             w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
             rstd_post = tl.load(rstd_post_ptr + row)
             res = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            dtype = residual_ptr.dtype.element_ty
+            dtype = residual_ptr.dtype.element_ty if STORE_MID else y_ptr.dtype.element_ty
             normed = ((y * rstd_post) * (1.0 + w_post)).to(dtype).to(tl.float32)
             mid_dt = (res + normed).to(dtype)
-            tl.store(residual_ptr + off, mid_dt, mask=mask, eviction_policy="evict_first")
+            if STORE_MID:
+                tl.store(residual_ptr + off, mid_dt, mask=mask, eviction_policy="evict_first")
             mid = mid_dt.to(tl.float32)
         u = (x - mid) / tl.where(mask, gain, 1.0)
         u = u * tl.rsqrt(tl.maximum(tl.sum(u * u, axis=0) / hidden, 1.0))
@@ -876,24 +878,27 @@ def centered_rmsnorm_bwd_dx(
 ) -> torch.Tensor:
     """Centered RMSNorm input gradient with optional dropout, residual inversion and quantized outputs.
 
-    Given (skip, y, post_weight, post_rstd) in residual_sources, write the reconstructed midpoint to
-    residual and consume its rounded value in the inverse gradient.
+    Given (skip, y, post_weight, post_rstd) in residual_sources, consume the rounded midpoint in the
+    inverse gradient. Supplying residual also writes the midpoint there for a later reader.
     """
     if nvfp4_plan is not None and row_fp8_out is not None:
         raise ValueError("nvfp4_plan and row_fp8_out cannot both be provided")
     rows, hidden = x.shape
     if residual_sources is not None:
-        if residual is None or not residual.is_contiguous():
+        if residual is not None and not residual.is_contiguous():
             raise ValueError("reconstructing the midpoint requires a contiguous residual output")
         residual_sources = tuple(t.contiguous() for t in residual_sources)
+    invert = residual is not None or residual_sources is not None
     has_dy_add = dy_add is not None
     write_h_drop = h_drop_out is not None
     dy_add_drop = (has_dy_add or write_h_drop) and dy_add_drop_p > 0.0
     emit_nvfp4 = nvfp4_plan is not None
     emit_row_fp8 = row_fp8_out is not None
     if x.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
-        if residual is not None:
-            x, dy, residual = x.contiguous(), dy.contiguous(), residual.contiguous()
+        if invert:
+            x, dy = x.contiguous(), dy.contiguous()
+            if residual is not None:
+                residual = residual.contiguous()
         dx = torch.empty_like(x)
         has_add = add_to is not None
         add_arg = add_to if has_add else x
@@ -918,7 +923,7 @@ def centered_rmsnorm_bwd_dx(
             out_q_arg = out_sf_arg = ring_arg = s_glob_arg = step_arg = rstd
             headroom_arg = 16.0
             k_sf_pad_arg = 4
-        warps = 16 if (hidden > 4096 and (residual is not None or has_dy_add)) else 8
+        warps = 16 if (hidden > 4096 and (invert or has_dy_add)) else 8
         _centered_rmsnorm_bwd_dx_1pass[(rows,)](
             dy,
             x,
@@ -949,7 +954,7 @@ def centered_rmsnorm_bwd_dx(
             seed_i,
             HAS_SEED_PTR=has_seed_ptr,
             HAS_ADD=has_add,
-            FROM_RESIDUAL=residual is not None,
+            FROM_RESIDUAL=invert,
             HAS_DY_ADD=has_dy_add,
             DY_ADD_DROP=dy_add_drop,
             WRITE_H_DROP=write_h_drop,
@@ -961,6 +966,7 @@ def centered_rmsnorm_bwd_dx(
             K_SF_PAD=k_sf_pad_arg,
             FMAX=E4M3_MAX,
             residual_sources=residual_sources,
+            STORE_MID=residual is not None,
             num_warps=warps,
         )
         return dx
@@ -979,10 +985,11 @@ def centered_rmsnorm_bwd_dx(
             stateless_dropout(h_val, dy_add_drop_p, dy_add_seed, base_row=dy_add_base_row, out=h_drop_out)
         else:
             h_drop_out.copy_(h_val)
+    if residual_sources is not None:
+        skip, y, w_post, rstd_post = residual_sources
+        mid = skip + centered_rmsnorm_recompute(y, w_post, rstd_post)
+        residual = mid if residual is None else residual.copy_(mid)
     if residual is not None:
-        if residual_sources is not None:
-            skip, y, w_post, rstd_post = residual_sources
-            residual.copy_(skip + centered_rmsnorm_recompute(y, w_post, rstd_post))
         u = (xf - residual.float()) / scale
         u = u * u.square().mean(-1, keepdim=True).clamp_min(1.0).rsqrt()
         dx = (rstd.unsqueeze(-1) * (dy_w - u * (dy_w * u).mean(-1, keepdim=True))).to(x.dtype)

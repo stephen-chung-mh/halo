@@ -231,8 +231,10 @@ def test_inverted_gradient_produces_rounded_midpoint(dtype):
     expected_dx = centered_rmsnorm_bwd_dx(dy, output, w_ff, r_ff, residual=expected_mid)
     mid = torch.empty_like(expected_mid)
     dx = centered_rmsnorm_bwd_dx(dy, output, w_ff, r_ff, residual=mid, residual_sources=(skip, y, w_att, r_att))
+    dx_recomputed = centered_rmsnorm_bwd_dx(dy, output, w_ff, r_ff, residual_sources=(skip, y, w_att, r_att))
     assert torch.equal(mid.view(torch.int16), expected_mid.view(torch.int16))
     assert torch.equal(dx.view(torch.int16), expected_dx.view(torch.int16))
+    assert torch.equal(dx_recomputed.view(torch.int16), expected_dx.view(torch.int16))
 
 
 if __name__ == "__main__":

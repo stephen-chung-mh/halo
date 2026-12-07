@@ -3983,7 +3983,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             defer_h2 = h2_already_dropped and h_g is not None and h_u is not None
             x_mid = None
             if defer_h2 and ctx.invert_post_ff:
-                x_mid = torch.empty_like(y_o, memory_format=torch.contiguous_format)
                 residual_sources = (x_2d, y_o, binding.w_post_attn, rstd_post_attn)
             elif not (defer_x_mid and defer_h2):
                 x_mid, h2 = fused_post_norm_res_pre_norm_recompute(
@@ -4290,7 +4289,9 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 del d_gate_up, d_h_g, d_h_u, h2, h_g, h_u
 
         # --- 3. Sandwich norm backward (pre_ff_norm + res + post_attn_norm) ---
-        recomp_xmid_fused = x_mid is None and x_2d.is_cuda and not _is_blackwell(x_2d.device)
+        recomp_xmid_fused = x_mid is None and (
+            ctx.invert_post_ff or (x_2d.is_cuda and not _is_blackwell(x_2d.device))
+        )
         if x_mid is None and not recomp_xmid_fused:
             x_mid, _ = fused_post_norm_res_pre_norm_recompute(
                 x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff, write_h_next=False
