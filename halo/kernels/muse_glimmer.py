@@ -30,10 +30,9 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     Nvfp4DelayedPrequantPlan,
     nvfp4_emit_1d_block,
     nvfp4_emit_1d_block_vec4,
-    nvfp4_emit_2d_tile_128x64,
     quantize_nvfp4_prefix,
 )
-from halo.kernels.lowp.precision_plan import resolve_precision_plan
+from halo.kernels.lowp.precision_plan import ResolvedPrecisionPlan, resolve_precision_plan
 from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.masked_lora import (
     drop_threshold_u16,
@@ -201,6 +200,8 @@ def _centered_rmsnorm_bwd_dx_1pass(
     HEADROOM: tl.constexpr = 16.0,
     K_SF_PAD: tl.constexpr = 4,
     FMAX: tl.constexpr = 448.0,
+    residual_sources=None,
+    STORE_MID: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     if EMIT_NVFP4:
@@ -245,7 +246,21 @@ def _centered_rmsnorm_bwd_dx_1pass(
         tl.store(h_drop_ptr + row * stride_h_drop + cols, h_dt, mask=mask)
     dy_w = dy * gain
     if FROM_RESIDUAL:
-        mid = tl.load(residual_ptr + row * stride_residual + cols, mask=mask, other=0.0).to(tl.float32)
+        if residual_sources is None:
+            mid = tl.load(residual_ptr + row * stride_residual + cols, mask=mask, other=0.0).to(tl.float32)
+        else:
+            res_ptr, y_ptr, w_post_ptr, rstd_post_ptr = residual_sources
+            off = row * stride_residual + cols
+            y = tl.load(y_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            rstd_post = tl.load(rstd_post_ptr + row)
+            res = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            dtype = residual_ptr.dtype.element_ty if STORE_MID else y_ptr.dtype.element_ty
+            normed = ((y * rstd_post) * (1.0 + w_post)).to(dtype).to(tl.float32)
+            mid_dt = (res + normed).to(dtype)
+            if STORE_MID:
+                tl.store(residual_ptr + off, mid_dt, mask=mask, eviction_policy="evict_first")
+            mid = mid_dt.to(tl.float32)
         u = (x - mid) / tl.where(mask, gain, 1.0)
         u = u * tl.rsqrt(tl.maximum(tl.sum(u * u, axis=0) / hidden, 1.0))
         dx = rstd * (dy_w - u * (tl.sum(dy_w * u, axis=0) / hidden))
@@ -675,6 +690,8 @@ def _sandwich_bwd_1pass(
     dy_o_out_ptr,
     h_pre_drop_ptr,
     seed_ptr,
+    out_q_ptr,
+    out_sf_ptr,
     stride_dh2,
     stride_row,
     stride_h_pre,
@@ -690,6 +707,8 @@ def _sandwich_bwd_1pass(
     EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
     RECOMPUTE_X_MID: tl.constexpr = False,
+    EMIT_ROW_FP8: tl.constexpr = False,
+    FMAX: tl.constexpr = 448.0,
 ):
     """Fused backward for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` (supports inverted/recomputed residual)."""
     row = tl.program_id(0).to(tl.int64)
@@ -743,7 +762,15 @@ def _sandwich_bwd_1pass(
     else:
         coeff_post = rstd_post * rstd_post * rstd_post * (tl.sum(dx_mid_w * y_o, axis=0) / hidden)
         dy_o = dx_mid_w * rstd_post - y_o * coeff_post
-    tl.store(dy_o_out_ptr + off, dy_o.to(dy_o_out_ptr.dtype.element_ty), mask=mask)
+    dy_o_dt = dy_o.to(dy_o_out_ptr.dtype.element_ty)
+    tl.store(dy_o_out_ptr + off, dy_o_dt, mask=mask)
+    if EMIT_ROW_FP8:
+        dy_o_f = tl.where(mask, dy_o_dt.to(tl.float32), 0.0)
+        amax = tl.max(tl.abs(dy_o_f), axis=0)
+        scale = tl.where(amax > 0.0, amax / FMAX, 1.0)
+        inv = tl.where(amax > 0.0, FMAX / amax, 1.0)
+        tl.store(out_q_ptr + row * hidden + cols, (dy_o_f * inv).to(tl.float8e4nv), mask=mask)
+        tl.store(out_sf_ptr + row, scale)
 
 
 def centered_rmsnorm_fwd(
@@ -852,6 +879,7 @@ def centered_rmsnorm_bwd_dx(
     add_to: torch.Tensor | None = None,
     *,
     residual: torch.Tensor | None = None,
+    residual_sources: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     dy_add: torch.Tensor | None = None,
     dy_add_drop_p: float = 0.0,
     dy_add_seed: int | torch.Tensor = 0,
@@ -860,19 +888,29 @@ def centered_rmsnorm_bwd_dx(
     nvfp4_plan: Nvfp4DelayedPrequantPlan | None = None,
     row_fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Centered RMSNorm input gradient, optionally fusing ``dy += stateless_dropout(dy_add)``, emitting dropped ``h``,
-    or directly emitting Blackwell NVFP4 / Hopper rowwise FP8 quantizations from registers."""
+    """Centered RMSNorm input gradient with optional dropout, residual inversion and quantized outputs.
+
+    Given (skip, y, post_weight, post_rstd) in residual_sources, consume the rounded midpoint in the
+    inverse gradient. Supplying residual also writes the midpoint there for a later reader.
+    """
     if nvfp4_plan is not None and row_fp8_out is not None:
         raise ValueError("nvfp4_plan and row_fp8_out cannot both be provided")
     rows, hidden = x.shape
+    if residual_sources is not None:
+        if residual is not None and not residual.is_contiguous():
+            raise ValueError("reconstructing the midpoint requires a contiguous residual output")
+        residual_sources = tuple(t.contiguous() for t in residual_sources)
+    invert = residual is not None or residual_sources is not None
     has_dy_add = dy_add is not None
     write_h_drop = h_drop_out is not None
     dy_add_drop = (has_dy_add or write_h_drop) and dy_add_drop_p > 0.0
     emit_nvfp4 = nvfp4_plan is not None
     emit_row_fp8 = row_fp8_out is not None
     if x.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
-        if residual is not None:
-            x, dy, residual = x.contiguous(), dy.contiguous(), residual.contiguous()
+        if invert:
+            x, dy = x.contiguous(), dy.contiguous()
+            if residual is not None:
+                residual = residual.contiguous()
         dx = torch.empty_like(x)
         has_add = add_to is not None
         add_arg = add_to if has_add else x
@@ -897,7 +935,7 @@ def centered_rmsnorm_bwd_dx(
             out_q_arg = out_sf_arg = ring_arg = s_glob_arg = step_arg = rstd
             headroom_arg = 16.0
             k_sf_pad_arg = 4
-        warps = 16 if (hidden > 4096 and (residual is not None or has_dy_add)) else 8
+        warps = 16 if (hidden > 4096 and (invert or has_dy_add)) else 8
         _centered_rmsnorm_bwd_dx_1pass[(rows,)](
             dy,
             x,
@@ -928,7 +966,7 @@ def centered_rmsnorm_bwd_dx(
             seed_i,
             HAS_SEED_PTR=has_seed_ptr,
             HAS_ADD=has_add,
-            FROM_RESIDUAL=residual is not None,
+            FROM_RESIDUAL=invert,
             HAS_DY_ADD=has_dy_add,
             DY_ADD_DROP=dy_add_drop,
             WRITE_H_DROP=write_h_drop,
@@ -939,6 +977,8 @@ def centered_rmsnorm_bwd_dx(
             HEADROOM=headroom_arg,
             K_SF_PAD=k_sf_pad_arg,
             FMAX=E4M3_MAX,
+            residual_sources=residual_sources,
+            STORE_MID=residual is not None,
             num_warps=warps,
         )
         return dx
@@ -957,6 +997,10 @@ def centered_rmsnorm_bwd_dx(
             stateless_dropout(h_val, dy_add_drop_p, dy_add_seed, base_row=dy_add_base_row, out=h_drop_out)
         else:
             h_drop_out.copy_(h_val)
+    if residual_sources is not None:
+        skip, y, w_post, rstd_post = residual_sources
+        mid = skip + centered_rmsnorm_recompute(y, w_post, rstd_post)
+        residual = mid if residual is None else residual.copy_(mid)
     if residual is not None:
         u = (xf - residual.float()) / scale
         u = u * u.square().mean(-1, keepdim=True).clamp_min(1.0).rsqrt()
@@ -1301,6 +1345,7 @@ def fused_sandwich_bwd(
     drop_p: float = 0.0,
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
+    row_fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(dx_mid, dy_o)`` for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` in one pass.
 
@@ -1308,12 +1353,14 @@ def fused_sandwich_bwd(
     derivative is recovered from ``(x_mid - x_in) / (1 + w_post)`` without storing ``y_o``.
     When ``recompute_x_mid=True``, ``x_mid`` carries ``x_in`` and ``x_mid`` is recomputed bit-identically in-register.
     When ``h_pre_drop_out`` is given (may alias ``dh2`` in place), also emits dropped ``pre_norm(x_mid)``.
+    When ``row_fp8_out`` is given on CUDA (``hidden <= 8192``), also emits bit-identical rowwise E4M3 ``dy_o``.
     """
     if recompute_x_mid and from_residual:
         raise ValueError("recompute_x_mid and from_residual cannot both be True")
     rows, hidden = y_o.shape
     write_h_pre = h_pre_drop_out is not None
     has_drop_pre = write_h_pre and drop_p > 0.0
+    emit_row_fp8 = row_fp8_out is not None
     if y_o.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
         dh2_c = dh2 if dh2.stride(1) == 1 else dh2.contiguous()
         dx_res_c = dx_res.contiguous()
@@ -1322,6 +1369,7 @@ def fused_sandwich_bwd(
         dx_mid = torch.empty_like(y_o_c)
         dy_o = torch.empty_like(y_o_c)
         h_pre_arg = h_pre_drop_out if write_h_pre else y_o_c
+        out_q_arg, out_sf_arg = row_fp8_out if emit_row_fp8 else (rstd_post, rstd_post)
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y_o.device)
         _sandwich_bwd_1pass[(rows,)](
             dh2_c,
@@ -1336,6 +1384,8 @@ def fused_sandwich_bwd(
             dy_o,
             h_pre_arg,
             seed_ptr,
+            out_q_arg,
+            out_sf_arg,
             dh2_c.stride(0),
             y_o_c.stride(0),
             h_pre_arg.stride(0),
@@ -1351,9 +1401,13 @@ def fused_sandwich_bwd(
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             RECOMPUTE_X_MID=recompute_x_mid,
+            EMIT_ROW_FP8=emit_row_fp8,
+            FMAX=E4M3_MAX,
             num_warps=(16 if hidden > 4096 else 8),
         )
         return dx_mid, dy_o
+    if emit_row_fp8:
+        raise ValueError("row_fp8_out requires CUDA with hidden <= 8192")
     if recompute_x_mid:
         x_mid, _ = fused_post_norm_res_pre_norm_recompute(
             x_mid, y_o, w_post, rstd_post, w_pre, rstd_pre, write_h_next=False
@@ -2476,11 +2530,6 @@ def _fused_o_dx_sigmoid_gate_dao_kernel(
     dgate_ptr,
     dao_ptr,
     seed_ptr,
-    out_q_ptr,
-    out_sf_ptr,
-    ring_ptr,
-    out_s_glob_ptr,
-    step_ptr,
     m_dim,
     r_dim,
     q_dim: tl.constexpr,
@@ -2493,24 +2542,17 @@ def _fused_o_dx_sigmoid_gate_dao_kernel(
     stride_da,
     stride_dgt,
     stride_dao,
-    col_offset,
-    total_k,
     thresh_u16,
     drop_scale,
     drop_seed,
     HAS_SEED_PTR: tl.constexpr,
     HAS_DROP: tl.constexpr,
     ACCUM_DAO: tl.constexpr,
-    WRITE_DGATE: tl.constexpr,
-    EMIT_NVFP4: tl.constexpr,
-    HEADROOM: tl.constexpr,
-    K_SF_PAD: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     SPLIT_M: tl.constexpr,
 ):
-    """Single-pass ``d_gated + drop(d_h_o @ A_o)`` + sigmoid-gate backward + ``dA_o`` (+ optional Blackwell NVFP4
-    ``d_gate`` emission into suffix columns ``[col_offset : col_offset + q_dim]`` with 512-byte coalesced scale tiles)."""
+    """Single-pass ``d_gated + drop(d_h_o @ A_o)`` + sigmoid-gate backward + ``dA_o`` accumulation in registers."""
     pid_n = tl.program_id(0)
     pid_s = tl.program_id(1)
     off_n = pid_n * BN
@@ -2526,25 +2568,6 @@ def _fused_o_dx_sigmoid_gate_dao_kernel(
     acc_dao = tl.zeros((R_PAD, BN), dtype=tl.float32)
     seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if HAS_DROP else tl.full((), 0, tl.uint32)
     thr_u32 = thresh_u16.to(tl.uint32)
-    if EMIT_NVFP4:
-        step = tl.load(step_ptr) & 0x7FFFFFFF
-        read_idx = step % 3
-        write_idx = (step + 1) % 3
-        clear_idx = (step + 2) % 3
-        prev_amax_i32 = tl.load(ring_ptr + read_idx)
-        prev_amax = prev_amax_i32.to(tl.float32, bitcast=True)
-        is_valid = (prev_amax > 1e-9) & (prev_amax < 1e30)
-        fb_i32 = tl.load(ring_ptr + 3, mask=~is_valid, other=0)
-        fb_amax = fb_i32.to(tl.float32, bitcast=True)
-        fb_valid = (fb_amax > 1e-9) & (fb_amax < 1e30)
-        safe_amax = tl.where(is_valid, prev_amax, tl.where(fb_valid, fb_amax, 1.0))
-        s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
-        inv_s_glob = 1.0 / s_glob
-        if pid_n == 0 and pid_s == 0:
-            tl.store(out_s_glob_ptr, s_glob)
-            tl.store(ring_ptr + clear_idx, prev_amax_i32 & 0)
-            tl.store(ring_ptr + 3, prev_amax_i32, mask=is_valid)
-        cta_max = tl.full((), 0.0, dtype=tl.float32)
     total_tiles = tl.cdiv(m_dim, BM)
     tiles_per_split = tl.cdiv(total_tiles, SPLIT_M)
     t_start = pid_s * tiles_per_split
@@ -2579,46 +2602,22 @@ def _fused_o_dx_sigmoid_gate_dao_kernel(
         sig = tl.sigmoid(gt)
         gated = at * sig
         d_at = dy * sig
+        d_gt = dy * gated * (1.0 - sig)
         tl.store(
             dattn_ptr + m_offs64[:, None] * stride_da + n_offs[None, :],
             d_at.to(dattn_ptr.dtype.element_ty),
             mask=mn_mask,
         )
-        if WRITE_DGATE:
-            d_gt = dy * gated * (1.0 - sig)
-            tl.store(
-                dgate_ptr + m_offs64[:, None] * stride_dgt + n_offs[None, :],
-                d_gt.to(dgate_ptr.dtype.element_ty),
-                mask=mn_mask,
-            )
-        if EMIT_NVFP4:
-            d_gt_f32 = tl.where(
-                mn_mask, (dy * gated * (1.0 - sig)).to(dgated_ptr.dtype.element_ty).to(tl.float32), 0.0
-            )
-            bmax = nvfp4_emit_2d_tile_128x64(
-                d_gt_f32,
-                m_mask,
-                off_m,
-                col_offset + off_n,
-                total_k,
-                out_q_ptr,
-                out_sf_ptr,
-                s_glob,
-                inv_s_glob,
-                K_SF_PAD,
-            )
-            cta_max = tl.maximum(cta_max, bmax)
+        tl.store(
+            dgate_ptr + m_offs64[:, None] * stride_dgt + n_offs[None, :],
+            d_gt.to(dgate_ptr.dtype.element_ty),
+            mask=mn_mask,
+        )
         if HAS_DROP:
-            g_in = gated.to(dho_ptr.dtype.element_ty).to(tl.float32) if EMIT_NVFP4 else gated
-            g_drop = tl.where(keep, g_in * drop_scale, 0.0).to(dho_ptr.dtype.element_ty)
+            g_drop = tl.where(keep, gated * drop_scale, 0.0).to(dho_ptr.dtype.element_ty)
         else:
             g_drop = gated.to(dho_ptr.dtype.element_ty)
         acc_dao = tl.dot(tl.trans(dho), g_drop, acc=acc_dao)
-    if EMIT_NVFP4:
-        cta_max_safe = tl.where((cta_max == cta_max) & (cta_max < 1e30), cta_max, 0.0)
-        cta_max_i32 = cta_max_safe.to(tl.int32, bitcast=True)
-        if cta_max_i32 > tl.load(ring_ptr + write_idx, cache_modifier=".cg"):
-            tl.atomic_max(ring_ptr + write_idx, cta_max_i32)
     rn_mask = r_mask[:, None] & n_mask[None, :]
     if SPLIT_M == 1:
         if ACCUM_DAO:
@@ -2646,17 +2645,14 @@ def fused_o_dx_sigmoid_gate_dao(
     a_o: torch.Tensor,
     attn_out: torch.Tensor,
     gate_pre: torch.Tensor,
-    d_gate_dest: torch.Tensor | None,
+    d_gate_dest: torch.Tensor,
     dao_out: torch.Tensor,
     *,
     accum_dao: bool = True,
     drop_p: float = 0.0,
     drop_seed: int | torch.Tensor = 0,
-    nvfp4_plan: Nvfp4DelayedPrequantPlan | None = None,
-    nvfp4_col_offset: int = 0,
 ) -> torch.Tensor:
-    """Fuse ``o_proj`` LoRA-A ``dX`` + attention sigmoid-gate backward + ``dA_o`` (+ optional Blackwell NVFP4
-    ``d_gate`` emission with zero BF16 ``d_gate`` or ``d_gated`` HBM traffic) into one register-resident pass."""
+    """Fuse ``o_proj`` LoRA-A ``dX`` + attention sigmoid-gate backward + ``dA_o`` into one register-resident pass."""
     rows, q_dim = d_gated.shape
     r_dim = a_o.shape[0]
     d_attn = torch.empty((rows, q_dim), device=d_gated.device, dtype=d_gated.dtype)
@@ -2664,27 +2660,6 @@ def fused_o_dx_sigmoid_gate_dao(
         if not accum_dao:
             dao_out.zero_()
         return d_attn
-    emit_nvfp4 = nvfp4_plan is not None
-    write_dgate = d_gate_dest is not None
-    if emit_nvfp4:
-        assert nvfp4_plan is not None
-        total_k = nvfp4_plan.out_q.shape[1] * 2
-        if (
-            not d_gated.is_cuda
-            or write_dgate
-            or rows < 16
-            or rows % 16 != 0
-            or q_dim % 64 != 0
-            or nvfp4_col_offset < 0
-            or nvfp4_col_offset % 64 != 0
-            or nvfp4_col_offset + q_dim > total_k
-        ):
-            raise ValueError(
-                f"nvfp4_plan fused_o_dx_sigmoid_gate_dao requires CUDA, d_gate_dest=None, 16-aligned rows >= 16, "
-                f"and 64-aligned [col_offset={nvfp4_col_offset}, q_dim={q_dim}] <= {total_k}"
-            )
-    else:
-        total_k = q_dim
     has_drop = drop_p > 0.0
     if (
         d_gated.is_cuda
@@ -2693,38 +2668,25 @@ def fused_o_dx_sigmoid_gate_dao(
         and a_o.dtype == d_gated.dtype
         and attn_out.dtype == d_gated.dtype
         and gate_pre.dtype == d_gated.dtype
-        and (not write_dgate or (d_gate_dest is not None and d_gate_dest.dtype == d_gated.dtype and d_gate_dest.stride(1) == 1))
+        and d_gate_dest.dtype == d_gated.dtype
         and d_gated.stride(1) == 1
         and d_h_o.stride(1) == 1
         and a_o.stride(1) == 1
         and attn_out.stride(1) == 1
         and gate_pre.stride(1) == 1
+        and d_gate_dest.stride(1) == 1
         and dao_out.stride(1) == 1
-        and q_dim % (64 if emit_nvfp4 else 32) == 0
+        and q_dim % 32 == 0
         and 1 <= r_dim <= 128
     ):
         r_pad = max(16, triton.next_power_of_2(r_dim))
+        bm, bn = 64, 32
+        split_m = 4 if (rows > 2048 and rows >= 4 * bm) else 1
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, d_gated.device)
-        if emit_nvfp4:
-            bm, bn, warps = 128, 64, 8
-            split_m = 4 if rows >= 4 * bm else 1
-            assert nvfp4_plan is not None
-            out_q_arg, out_sf_arg = nvfp4_plan.out_q, nvfp4_plan.out_sf
-            ring_arg, s_glob_arg, step_arg = nvfp4_plan.ring, nvfp4_plan.s_glob_buf, nvfp4_plan.step_ptr
-            headroom_v, k_sf_pad_v = float(nvfp4_plan.headroom), int(nvfp4_plan.k_sf_pad)
-        else:
-            bm, bn, warps = 64, 32, 4
-            split_m = 4 if (rows > 2048 and rows >= 4 * bm) else 1
-            out_q_arg = out_sf_arg = d_attn
-            ring_arg = step_arg = seed_ptr
-            s_glob_arg = d_attn
-            headroom_v, k_sf_pad_v = 16.0, 4
         part_buf = (
             torch.empty((split_m, r_dim, q_dim), device=d_gated.device, dtype=torch.float32) if split_m > 1 else None
         )
         dst_ptr = dao_out if split_m == 1 else part_buf
-        dgate_arg = d_gate_dest if write_dgate else d_attn
-        assert dgate_arg is not None
         _fused_o_dx_sigmoid_gate_dao_kernel[(triton.cdiv(q_dim, bn), split_m)](
             d_gated,
             d_h_o,
@@ -2732,14 +2694,9 @@ def fused_o_dx_sigmoid_gate_dao(
             attn_out,
             gate_pre,
             d_attn,
-            dgate_arg,
+            d_gate_dest,
             dst_ptr,
             seed_ptr,
-            out_q_arg,
-            out_sf_arg,
-            ring_arg,
-            s_glob_arg,
-            step_arg,
             rows,
             r_dim,
             q_dim,
@@ -2750,26 +2707,18 @@ def fused_o_dx_sigmoid_gate_dao(
             attn_out.stride(0),
             gate_pre.stride(0),
             d_attn.stride(0),
-            dgate_arg.stride(0),
+            d_gate_dest.stride(0),
             dao_out.stride(0),
-            int(nvfp4_col_offset),
-            int(total_k),
             drop_threshold_u16(drop_p) if has_drop else 0,
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
             seed_i,
             HAS_SEED_PTR=has_seed_ptr,
             HAS_DROP=has_drop,
             ACCUM_DAO=accum_dao,
-            WRITE_DGATE=write_dgate,
-            EMIT_NVFP4=emit_nvfp4,
-            HEADROOM=headroom_v,
-            K_SF_PAD=k_sf_pad_v,
             BM=bm,
             BN=bn,
             SPLIT_M=split_m,
-            num_warps=warps,
-            # Bound SM100 shared memory for large-rank NVFP4 BM=128xBN=64 tiles.
-            num_stages=1 if (emit_nvfp4 and r_pad >= 64) else 3,
+            num_warps=4,
         )
         if part_buf is not None:
             reduced = part_buf.sum(dim=0)
@@ -2781,15 +2730,7 @@ def fused_o_dx_sigmoid_gate_dao(
     dg = d_gated.clone()
     fused_add_dropout_mm_(dg, d_h_o, a_o, drop_p, drop_seed)
     d_attn = fused_attn_sigmoid_gate_bwd(
-        dg,
-        attn_out,
-        gate_pre,
-        d_gate_dest,
-        recompute_gated_inplace=True,
-        drop_p=drop_p,
-        drop_seed=drop_seed,
-        nvfp4_plan=nvfp4_plan,
-        nvfp4_col_offset=nvfp4_col_offset,
+        dg, attn_out, gate_pre, d_gate_dest, recompute_gated_inplace=True, drop_p=drop_p, drop_seed=drop_seed
     )
     dao_val = torch.mm(d_h_o.float().t(), dg.float()).to(dao_out.dtype)
     if accum_dao:
@@ -3181,6 +3122,7 @@ def warm_muse_glimmer_kernels(
     inter: int,
     *,
     lora_rank: int = 64,
+    precision_plan: ResolvedPrecisionPlan | None = None,
 ) -> None:
     """Compile every Triton kernel in this module once on a 16-aligned dummy batch at model load."""
     if device.type != "cuda":
@@ -3298,7 +3240,8 @@ def warm_muse_glimmer_kernels(
         fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True, row_amax_out=amax16)
     replay_dropped_swiglu_(gu, dy, 0.05, 1, 1)
     expand_swiglu_derivative_(gu, gu.clone(), 1)
-    precision_plan = resolve_precision_plan(device, tokens=1024)
+    if precision_plan is None:
+        precision_plan = resolve_precision_plan(device, tokens=1024, auto_min_m=1024)
     if precision_plan.nvfp4_enabled and hidden_size % 16 == 0:
         rstd16 = torch.ones((16,), device=device, dtype=torch.float32)
         k_sf_pad = ((hidden_size // 16 + 3) // 4) * 4

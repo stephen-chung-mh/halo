@@ -19,6 +19,10 @@ from halo.kernels.lowp.precision_plan import (
     resolve_ce_mode,
     resolve_precision_plan,
 )
+from halo.models.families import muse_glimmer as muse_glimmer_family
+from halo.models.head_transform import HeadTransform
+from halo.trainers import sft as sft_mod
+from halo.trainers.hidden_state_forward import ProjectedModel
 
 
 def _fake_cuda_device(index: int = 0) -> SimpleNamespace:
@@ -318,6 +322,8 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     monkeypatch.setenv("HALO_MUSE_GLIMMER_INT4_GU", "auto")
     monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "all")
     monkeypatch.setenv("HALO_NVFP4_FROZEN_FWD", "mlp_prefix")
+    monkeypatch.delenv("HALO_NVFP4_W_AUG", raising=False)
+    monkeypatch.delenv("HALO_NVFP4_W_BWD_AUG", raising=False)
     monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
     monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
     monkeypatch.setattr(frozen_fp8, "_mxfp8_available", lambda: True)
@@ -345,16 +351,18 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     assert plan_4k.nvfp4_w_aug is False
 
     monkeypatch.setenv("HALO_NVFP4_W_AUG", "1")
-    monkeypatch.setenv("HALO_NVFP4_BWD_W_AUG", "1")
-    monkeypatch.setenv("HALO_FUSED_O_GATE_NVFP4_BWD", "1")
     assert resolve_precision_plan(dev, tokens=1024, auto_min_m=1024).nvfp4_w_aug is False
     plan_4k_waug = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
     assert plan_4k_waug.nvfp4_w_aug is True
-    assert plan_4k_waug.nvfp4_bwd_w_aug is True
-    assert plan_4k_waug.fused_swiglu_lora_bwd is False
-    assert plan_4k_waug.fused_o_gate_nvfp4_bwd is True
     assert plan_4k_waug.nvfp4_w_aug_for_tokens(4096) is True
     assert plan_4k_waug.nvfp4_w_aug_for_tokens(512) is False
+    assert plan_4k_waug.nvfp4_w_bwd_aug is False
+
+    monkeypatch.setenv("HALO_NVFP4_W_BWD_AUG", "1")
+    plan_4k_bwd = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
+    assert plan_4k_bwd.nvfp4_w_bwd_aug is True
+    assert plan_4k_bwd.nvfp4_w_bwd_aug_for_tokens(4096) is True
+    assert plan_4k_bwd.nvfp4_w_bwd_aug_for_tokens(512) is False
 
     plan_1k_sticky = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, existing_nvfp4_fwd_mode="mlp_prefix")
     assert plan_1k_sticky.nvfp4_fwd_mode == "mlp_prefix"
@@ -369,9 +377,7 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
         not plan_exact.int4_gu
         and not plan_exact.mxfp8_w_aug
         and not plan_exact.nvfp4_w_aug
-        and not plan_exact.nvfp4_bwd_w_aug
-        and not plan_exact.fused_swiglu_lora_bwd
-        and not plan_exact.fused_o_gate_nvfp4_bwd
+        and not plan_exact.nvfp4_w_bwd_aug
         and plan_exact.nvfp4_fwd_mode == "off"
     )
 
@@ -386,6 +392,8 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
         mxfp8_w_aug_active=False,
         nvfp4_w_aug_requested=True,
         nvfp4_w_aug_active=False,
+        nvfp4_w_bwd_aug_requested=True,
+        nvfp4_w_bwd_aug_active=False,
     )
     assert not k.needs_pre_pack_clear(
         fp8_mode="all",
@@ -394,6 +402,16 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
         nvfp4_fwd_mode="mlp_prefix",
         mxfp8_w_aug_requested=True,
         nvfp4_w_aug_requested=True,
+        nvfp4_w_bwd_aug_requested=True,
+    )
+    assert k.needs_pre_pack_clear(
+        fp8_mode="all",
+        fp8_backend="mxfp8",
+        nvfp4_bwd_mode="all",
+        nvfp4_fwd_mode="mlp_prefix",
+        mxfp8_w_aug_requested=True,
+        nvfp4_w_aug_requested=True,
+        nvfp4_w_bwd_aug_requested=False,
     )
     assert k.needs_pre_pack_clear(
         fp8_mode="all",
@@ -416,32 +434,252 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     assert k_bf16.needs_pre_pack_clear(
         fp8_mode="off", fp8_backend="", nvfp4_bwd_mode="all", nvfp4_fwd_mode="off", mxfp8_w_aug_requested=False
     )
-    assert k.needs_pre_pack_clear(
+
+
+def test_auto_mode_isolates_small_tokens_multi_gpu_non_muse_and_standalone_callers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``auto`` activates only on qualified single-GPU runs with tokens >= min_m and stays exact BF16 elsewhere."""
+    dev = _fake_cuda_device(0)
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "auto")
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_BACKEND", "auto")
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_MXFP8_W_AUG", "1")
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_INT4_GU", "auto")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "auto")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_FWD", "auto")
+    monkeypatch.setenv("HALO_FUSED_CE_LOWP", "auto")
+    monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
+    monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
+    monkeypatch.setattr(frozen_fp8, "_mxfp8_available", lambda: True)
+    monkeypatch.setattr(frozen_fp8, "_deep_gemm_dense", lambda: object())
+    monkeypatch.setattr(torch, "_scaled_mm", object(), raising=False)
+    monkeypatch.setattr(torch, "float4_e2m1fn_x2", object(), raising=False)
+    monkeypatch.setattr(nvfp4_adjoint.F, "scaled_mm", object(), raising=False)
+    monkeypatch.setattr(
+        nvfp4_adjoint.F, "ScalingType", SimpleNamespace(BlockWise1x16="b16", TensorWise="tw"), raising=False
+    )
+    monkeypatch.setattr(
+        nvfp4_adjoint.F, "SwizzleType", SimpleNamespace(SWIZZLE_32_4_4="s32", NO_SWIZZLE="ns"), raising=False
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
+
+    assert frozen_fp8.frozen_fp8_mode() == "auto"
+    assert nvfp4_adjoint.nvfp4_bwd_mode() == "auto"
+    assert nvfp4_adjoint.nvfp4_fwd_mode() == "auto"
+
+    # Standalone callers without a resolved plan remain exact BF16 under ``auto``.
+    assert not nvfp4_adjoint.nvfp4_bwd_enabled(dev)
+    assert not nvfp4_adjoint.nvfp4_bwd_uses("down", dev)
+    assert not nvfp4_adjoint.nvfp4_fwd_enabled(dev)
+    assert not nvfp4_adjoint.nvfp4_fwd_uses("gu", 0, 52, dev)
+    assert fused_linear_ce_lowp._resolve_effective_mode(dev) == "off"
+    assert nvfp4_adjoint.nvfp4_bwd_uses("down", dev, mode_override="all")
+    assert nvfp4_adjoint.nvfp4_fwd_uses("gu", 0, 52, dev, mode_override="mlp_prefix")
+
+    # Qualified single-GPU Blackwell at 4096 and 1024 activates expected modes; small-token (64, 512) stays exact BF16.
+    p4k = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, model_qualified=True, single_gpu=True)
+    assert p4k.fp8_mode == "all" and p4k.fp8_backend == "mxfp8"
+    assert p4k.nvfp4_mode == "all" and p4k.nvfp4_fwd_mode == "mlp_prefix"
+    assert p4k.ce_mode == "fp8" and p4k.mxfp8_w_aug and p4k.int4_gu
+
+    p1k = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, model_qualified=True, single_gpu=True)
+    assert p1k.fp8_mode == "all" and p1k.nvfp4_mode == "all"
+    assert p1k.nvfp4_fwd_mode == "off" and p1k.ce_mode == "fp8"
+
+    for tiny in (64, 82, 512):
+        pt = resolve_precision_plan(dev, tokens=tiny, auto_min_m=1024, model_qualified=True, single_gpu=True)
+        assert pt.fp8_mode == "off" and pt.fp8_backend is None
+        assert pt.nvfp4_mode == "off" and pt.nvfp4_fwd_mode == "off"
+        assert pt.ce_mode == "off" and not pt.mxfp8_w_aug and not pt.int4_gu
+
+    # Multi-GPU (single_gpu=False) and non-Muse (model_qualified=False) stay 100% pure exact BF16 under ``auto``.
+    pmg = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, model_qualified=True, single_gpu=False)
+    assert pmg.fp8_mode == "off" and pmg.nvfp4_mode == "off" and pmg.nvfp4_fwd_mode == "off" and pmg.ce_mode == "off"
+    assert not pmg.int4_gu and not pmg.mxfp8_w_aug
+
+    pnm = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, model_qualified=False, single_gpu=True)
+    assert pnm.fp8_mode == "off" and pnm.nvfp4_mode == "off" and pnm.nvfp4_fwd_mode == "off" and pnm.ce_mode == "off"
+
+    # Hopper SM90 under ``auto`` activates rowwise scaled_mm FP8 at 4096 while collapsing NVFP4 to off.
+    monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
+    monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (9, 0))
+    ph4k = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, model_qualified=True, single_gpu=True)
+    assert ph4k.fp8_mode == "all" and ph4k.fp8_backend == "scaled_mm"
+    assert ph4k.nvfp4_mode == "off" and ph4k.nvfp4_fwd_mode == "off" and ph4k.ce_mode == "fp8"
+    ph512 = resolve_precision_plan(dev, tokens=512, auto_min_m=1024, model_qualified=True, single_gpu=True)
+    assert ph512.fp8_mode == "off" and ph512.ce_mode == "off"
+
+
+def test_composite_muse_glimmer_propagates_precision_plan_and_marks_qualified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MuseGlimmerModel propagates language_model._halo_last_precision_plan for SFT head isolation (Catch D)."""
+    muse_glimmer_family.apply_muse_glimmer_patches()
+    assert getattr(muse_glimmer_family.muse_glimmer_modeling.MuseGlimmerTextModel, "_halo_lowp_qualified", False) is True
+    assert getattr(muse_glimmer_family.muse_glimmer_modeling.MuseGlimmerModel, "_halo_lowp_qualified", False) is True
+
+    sentinel_plan = resolve_precision_plan(torch.device("cpu"), model_qualified=False)
+
+    class _FakeLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._halo_last_precision_plan = None
+
+    class _FakeComposite(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.language_model = _FakeLM()
+            self.config = SimpleNamespace(image_token_id=-1, video_token_id=-2)
+
+    def _orig_forward(self, **_kw):
+        self.language_model._halo_last_precision_plan = sentinel_plan
+        return SimpleNamespace(last_hidden_state=torch.zeros((1, 4, 8)))
+
+    wrapped = muse_glimmer_family._build_composite_model_forward(_orig_forward)
+    comp = _FakeComposite()
+    comp.eval()
+    wrapped(comp, input_ids=None, inputs_embeds=torch.zeros((1, 4, 8)))
+    assert getattr(comp, "_halo_last_precision_plan", None) is sentinel_plan
+
+
+def test_sft_fused_head_isolates_non_muse_backbones_from_lowp_ce(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-Muse backbones in SFTTrainer always receive an explicit model_qualified=False plan (Catch A)."""
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "all")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "all")
+    monkeypatch.setenv("HALO_FUSED_CE_LOWP", "auto")
+
+    captured: list[ResolvedPrecisionPlan | None] = []
+
+    def _fake_ce(hidden, weight, labels, **kw):
+        captured.append(kw.get("precision_plan"))
+        return torch.tensor(1.0, requires_grad=True), torch.tensor(0.5)
+
+    monkeypatch.setattr(sft_mod, "fused_linear_cross_entropy", _fake_ce)
+    monkeypatch.setattr(sft_mod, "get_global_world_size", lambda: 1)
+
+    class _NonMuseBackbone(torch.nn.Module):
+        def forward(self, **_kw):
+            return SimpleNamespace(last_hidden_state=torch.zeros((1, 4, 8), dtype=torch.bfloat16))
+
+    head_lin = torch.nn.Linear(8, 16, bias=False, dtype=torch.bfloat16)
+    head_lin.weight.requires_grad_(False)
+    head_obj = SimpleNamespace(
+        linear=head_lin,
+        transform=HeadTransform(),
+        projector=lambda: SimpleNamespace(weight=head_lin.weight, bias=None, transform=HeadTransform()),
+    )
+    projected = ProjectedModel(backbone=_NonMuseBackbone(), head=head_obj)
+    fake_trainer = SimpleNamespace(
+        model_accepts_loss_kwargs=False,
+        args=SimpleNamespace(average_tokens_across_devices=False),
+    )
+    labels = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    sft_mod.DistributedSFTTrainer._fused_sft_head_forward(
+        fake_trainer, projected, labels, num_items_in_batch=None, input_ids=labels
+    )
+    assert len(captured) == 1
+    assert captured[0] is not None
+    assert captured[0].model_qualified is False
+    assert captured[0].ce_mode == "off"
+
+
+def test_auto_mode_nvfp4_w_bwd_aug_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """HALO_NVFP4_W_BWD_AUG under auto mode activates only on qualified single-GPU SM100 tokens >= min_m."""
+    dev = _fake_cuda_device(0)
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "auto")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "auto")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_FWD", "auto")
+    monkeypatch.setenv("HALO_NVFP4_W_BWD_AUG", "1")
+    monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
+    monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
+    monkeypatch.setattr(frozen_fp8, "_mxfp8_available", lambda: True)
+    monkeypatch.setattr(torch, "_scaled_mm", object(), raising=False)
+    monkeypatch.setattr(torch, "float4_e2m1fn_x2", object(), raising=False)
+    monkeypatch.setattr(nvfp4_adjoint.F, "scaled_mm", object(), raising=False)
+    monkeypatch.setattr(
+        nvfp4_adjoint.F, "ScalingType", SimpleNamespace(BlockWise1x16="b16", TensorWise="tw"), raising=False
+    )
+    monkeypatch.setattr(
+        nvfp4_adjoint.F, "SwizzleType", SimpleNamespace(SWIZZLE_32_4_4="s32", NO_SWIZZLE="ns"), raising=False
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
+
+    p_1k = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, single_gpu=True, model_qualified=True)
+    assert p_1k.nvfp4_mode == "all" and p_1k.nvfp4_w_bwd_aug is True and p_1k.nvfp4_w_bwd_aug_for_tokens(1024) is True
+
+    p_small = resolve_precision_plan(dev, tokens=512, auto_min_m=1024, single_gpu=True, model_qualified=True)
+    assert p_small.nvfp4_mode == "off" and p_small.nvfp4_w_bwd_aug is False
+
+    p_multi = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=False, model_qualified=True)
+    assert p_multi.nvfp4_mode == "off" and p_multi.nvfp4_w_bwd_aug is False
+
+    p_unqual = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=True, model_qualified=False)
+    assert p_unqual.nvfp4_mode == "off" and p_unqual.nvfp4_w_bwd_aug is False
+
+
+def test_quantize_nvfp4_delayed_with_tail_rejects_uninitialized_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Capture-time delayed tail quantization fails loudly if the ring was never warmed outside graph capture."""
+    slot = SimpleNamespace(ring_initialized=False)
+    entry = SimpleNamespace(inv_sq=None, k_aug_tail=64, slot=slot)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="initialized delayed ring"):
+        nvfp4_adjoint.quantize_nvfp4_delayed_with_tail(torch.zeros((32, 64), dtype=torch.bfloat16), entry)
+
+
+def test_hopper_fp8_w_bwd_aug_precision_plan_and_graph_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """HALO_MUSE_GLIMMER_FP8_W_BWD_AUG activates only on SM90 scaled_mm with FP8 enabled and invalidates graph keys."""
+    dev = _fake_cuda_device(0)
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "auto")
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_BACKEND", "auto")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "auto")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_FWD", "auto")
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_FP8_W_BWD_AUG", raising=False)
+    monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
+    monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
+    monkeypatch.setattr(frozen_fp8, "_mxfp8_available", lambda: True)
+    monkeypatch.setattr(torch, "_scaled_mm", object(), raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (9, 0))
+
+    p_default = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=True, model_qualified=True)
+    assert p_default.fp8_backend == "scaled_mm" and p_default.fp8_w_bwd_aug is False
+
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FP8_W_BWD_AUG", "1")
+    p_sm90 = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=True, model_qualified=True)
+    assert p_sm90.fp8_backend == "scaled_mm" and p_sm90.fp8_w_bwd_aug is True
+    assert p_sm90.fp8_w_bwd_aug_for_tokens(4096) is True
+    assert p_sm90.fp8_w_bwd_aug_for_tokens(512) is False
+
+    # Isolated under small tokens, multi-GPU, unqualified models, and SM100 MXFP8.
+    assert resolve_precision_plan(dev, tokens=512, auto_min_m=1024, single_gpu=True, model_qualified=True).fp8_w_bwd_aug is False
+    assert resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=False, model_qualified=True).fp8_w_bwd_aug is False
+    assert resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=True, model_qualified=False).fp8_w_bwd_aug is False
+    monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
+    p_sm100 = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=True, model_qualified=True)
+    assert p_sm100.fp8_backend == "mxfp8" and p_sm100.fp8_w_bwd_aug is False
+
+    k = PrecisionGraphKey(
         fp8_mode="all",
-        fp8_backend="mxfp8",
-        nvfp4_bwd_mode="all",
-        nvfp4_fwd_mode="mlp_prefix",
-        mxfp8_w_aug_requested=True,
-        nvfp4_w_aug_requested=True,
-        nvfp4_bwd_w_aug_requested=True,
+        fp8_backend="scaled_mm",
+        fp8_w_bwd_aug_requested=True,
+        fp8_w_bwd_aug_active=True,
+    )
+    assert not k.needs_pre_pack_clear(
+        fp8_mode="all",
+        fp8_backend="scaled_mm",
+        nvfp4_bwd_mode="off",
+        nvfp4_fwd_mode="off",
+        mxfp8_w_aug_requested=False,
+        fp8_w_bwd_aug_requested=True,
     )
     assert k.needs_pre_pack_clear(
         fp8_mode="all",
-        fp8_backend="mxfp8",
-        nvfp4_bwd_mode="all",
-        nvfp4_fwd_mode="mlp_prefix",
-        mxfp8_w_aug_requested=True,
-        nvfp4_w_aug_requested=True,
-        fused_swiglu_lora_bwd=True,
-    )
-    assert k.needs_pre_pack_clear(
-        fp8_mode="all",
-        fp8_backend="mxfp8",
-        nvfp4_bwd_mode="all",
-        nvfp4_fwd_mode="mlp_prefix",
-        mxfp8_w_aug_requested=True,
-        nvfp4_w_aug_requested=True,
-        fused_o_gate_nvfp4_bwd=True,
+        fp8_backend="scaled_mm",
+        nvfp4_bwd_mode="off",
+        nvfp4_fwd_mode="off",
+        mxfp8_w_aug_requested=False,
+        fp8_w_bwd_aug_requested=False,
     )
 
 

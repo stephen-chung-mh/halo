@@ -44,10 +44,10 @@ class PrecisionGraphKey:
     mxfp8_w_aug_active: bool = False
     nvfp4_w_aug_requested: bool = False
     nvfp4_w_aug_active: bool = False
-    nvfp4_bwd_w_aug_requested: bool = False
-    nvfp4_bwd_w_aug_active: bool = False
-    fused_swiglu_lora_bwd: bool = False
-    fused_o_gate_nvfp4_bwd: bool = False
+    nvfp4_w_bwd_aug_requested: bool = False
+    nvfp4_w_bwd_aug_active: bool = False
+    fp8_w_bwd_aug_requested: bool = False
+    fp8_w_bwd_aug_active: bool = False
     reconstruct_bwd: bool = False
     qkvg_nt_ptr: int = 0
     qkvg_nn_ptr: int = 0
@@ -64,17 +64,14 @@ class PrecisionGraphKey:
         nvfp4_fwd_mode: str,
         mxfp8_w_aug_requested: bool,
         nvfp4_w_aug_requested: bool = False,
-        nvfp4_bwd_w_aug_requested: bool = False,
-        fused_swiglu_lora_bwd: bool = False,
-        fused_o_gate_nvfp4_bwd: bool = False,
+        nvfp4_w_bwd_aug_requested: bool = False,
+        fp8_w_bwd_aug_requested: bool = False,
     ) -> bool:
         """Return True when the captured precision mode diverges from the upcoming step before repacking."""
         if (
             self.fp8_mode != fp8_mode
             or self.nvfp4_bwd_mode != nvfp4_bwd_mode
-            or self.nvfp4_bwd_w_aug_requested != nvfp4_bwd_w_aug_requested
-            or self.fused_swiglu_lora_bwd != fused_swiglu_lora_bwd
-            or self.fused_o_gate_nvfp4_bwd != fused_o_gate_nvfp4_bwd
+            or self.nvfp4_w_bwd_aug_requested != nvfp4_w_bwd_aug_requested
         ):
             return True
         if fp8_mode != "off":
@@ -83,6 +80,7 @@ class PrecisionGraphKey:
                 or self.nvfp4_fwd_mode != nvfp4_fwd_mode
                 or self.mxfp8_w_aug_requested != mxfp8_w_aug_requested
                 or self.nvfp4_w_aug_requested != nvfp4_w_aug_requested
+                or self.fp8_w_bwd_aug_requested != fp8_w_bwd_aug_requested
             )
         return False
 
@@ -107,9 +105,8 @@ class ResolvedPrecisionPlan:
     nvfp4_fwd_mode: str = "off"
     mxfp8_w_aug: bool = False
     nvfp4_w_aug: bool = False
-    nvfp4_bwd_w_aug: bool = False
-    fused_swiglu_lora_bwd: bool = False
-    fused_o_gate_nvfp4_bwd: bool = False
+    nvfp4_w_bwd_aug: bool = False
+    fp8_w_bwd_aug: bool = False
     int4_gu: bool = False
 
     @property
@@ -140,6 +137,14 @@ class ResolvedPrecisionPlan:
     def nvfp4_w_aug_for_tokens(self, tokens: int) -> bool:
         """Whether bi-scaled NVFP4 W_aug is requested and eligible at ``tokens``."""
         return self.nvfp4_w_aug and self.nvfp4_fwd_enabled and self.fp8_active_for_tokens(tokens)
+
+    def nvfp4_w_bwd_aug_for_tokens(self, tokens: int) -> bool:
+        """Whether N-augmented NVFP4 backward adjoint W_bwd_aug is requested and eligible at ``tokens``."""
+        return self.nvfp4_w_bwd_aug and self.nvfp4_enabled and self.fp8_active_for_tokens(tokens)
+
+    def fp8_w_bwd_aug_for_tokens(self, tokens: int) -> bool:
+        """Whether Hopper per-column-exact FP8 backward adjoint W_bwd_aug is requested and eligible at ``tokens``."""
+        return self.fp8_w_bwd_aug and self.fp8_active_for_tokens(tokens)
 
     def fp8_active_for_tokens(self, tokens: int) -> bool:
         return self.fp8_enabled and tokens >= self.fp8_min_m
@@ -256,12 +261,15 @@ def resolve_precision_plan(
     tile_rows: int = 8192,
     ce_pref: str = "auto",
     model_qualified: bool = True,
+    single_gpu: bool = True,
     fp8_backend_override: str | None = None,
 ) -> ResolvedPrecisionPlan:
     """Project raw low-precision flags onto ``device`` capabilities once per forward lifecycle boundary.
 
     Guarantees capability-projection idempotence: unsupported backends (for example, Hopper SM90 or GeForce SM120
     under ``HALO_NVFP4_FROZEN_BWD=all``) collapse to ``'off'`` everywhere rather than splitting raw vs effective checks.
+    When any flag is ``'auto'``, activation is restricted to qualified single-GPU runs with ``tokens >= fp8_min_m`` so
+    non-Muse models, multi-GPU runs, and small-token parity/VLM paths remain exact BF16.
     """
     sm_cap = frozen_fp8.device_sm_capability(device)
     req_fp8 = frozen_fp8.frozen_fp8_mode()
@@ -293,17 +301,23 @@ def resolve_precision_plan(
             int4_gu=False,
         )
 
+    auto_eligible = single_gpu and (tokens is None or tokens >= min_m)
+    proj_fp8 = ("all" if auto_eligible else "off") if req_fp8 == "auto" else req_fp8
     if fp8_backend_override is not None:
-        fp8_be = fp8_backend_override if req_fp8 != "off" else None
+        fp8_be = fp8_backend_override if proj_fp8 != "off" else None
     else:
-        fp8_be = frozen_fp8.frozen_fp8_backend(device) if req_fp8 != "off" else None
-    eff_fp8 = req_fp8 if fp8_be is not None else "off"
+        fp8_be = frozen_fp8.frozen_fp8_backend(device) if proj_fp8 != "off" else None
+    eff_fp8 = proj_fp8 if fp8_be is not None else "off"
+
     nvfp4_supported = nvfp4_adjoint.supports_nvfp4_adjoint(device)
-    has_nvfp4 = req_nvfp4 != "off" and nvfp4_supported
-    eff_nvfp4 = req_nvfp4 if has_nvfp4 else "off"
+    proj_nvfp4 = ("all" if auto_eligible else "off") if req_nvfp4 == "auto" else req_nvfp4
+    has_nvfp4 = proj_nvfp4 != "off" and nvfp4_supported
+    eff_nvfp4 = proj_nvfp4 if has_nvfp4 else "off"
     nvfp4_roles = nvfp4_adjoint.nvfp4_roles_for_mode(eff_nvfp4) if has_nvfp4 else frozenset()
+
+    proj_nvfp4_fwd = ("mlp_prefix" if auto_eligible else "off") if req_nvfp4_fwd == "auto" else req_nvfp4_fwd
     eff_nvfp4_fwd = resolve_effective_nvfp4_fwd_mode(
-        requested_mode=req_nvfp4_fwd,
+        requested_mode=proj_nvfp4_fwd,
         fp8_mode=eff_fp8,
         nvfp4_supported=nvfp4_supported,
         tokens=tokens,
@@ -312,9 +326,8 @@ def resolve_precision_plan(
     )
     mxfp8_w_aug = bool(fp8_be == "mxfp8" and eff_fp8 == "all" and frozen_fp8.frozen_fp8_mxfp8_w_aug_enabled())
     nvfp4_w_aug = bool(eff_nvfp4_fwd != "off" and nvfp4_adjoint.nvfp4_w_aug_enabled())
-    nvfp4_bwd_w_aug = bool("gu" in nvfp4_roles and nvfp4_adjoint.nvfp4_bwd_w_aug_enabled())
-    fused_swiglu_lora_bwd = bool("gu" in nvfp4_roles and nvfp4_adjoint.fused_swiglu_lora_bwd_enabled())
-    fused_o_gate_nvfp4_bwd = bool("qkvg" in nvfp4_roles and nvfp4_adjoint.fused_o_gate_nvfp4_bwd_enabled())
+    nvfp4_w_bwd_aug = bool(has_nvfp4 and nvfp4_adjoint.nvfp4_w_bwd_aug_enabled())
+    fp8_w_bwd_aug = bool(fp8_be == "scaled_mm" and eff_fp8 != "off" and frozen_fp8.frozen_fp8_w_bwd_aug_enabled())
     int4_gu = resolve_int4_gu_enabled(fp8_mode=eff_fp8, nvfp4_enabled=has_nvfp4)
 
     sticky_mxfp8 = has_existing_mxfp8_pack or (
@@ -354,8 +367,7 @@ def resolve_precision_plan(
         nvfp4_fwd_mode=eff_nvfp4_fwd,
         mxfp8_w_aug=mxfp8_w_aug,
         nvfp4_w_aug=nvfp4_w_aug,
-        nvfp4_bwd_w_aug=nvfp4_bwd_w_aug,
-        fused_swiglu_lora_bwd=fused_swiglu_lora_bwd,
-        fused_o_gate_nvfp4_bwd=fused_o_gate_nvfp4_bwd,
+        nvfp4_w_bwd_aug=nvfp4_w_bwd_aug,
+        fp8_w_bwd_aug=fp8_w_bwd_aug,
         int4_gu=int4_gu,
     )

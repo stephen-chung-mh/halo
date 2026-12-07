@@ -26,6 +26,8 @@ from halo.models.lora_cache import _sync_lora_caches
 from halo.models.remat_planner import (
     TIER_ATTN_KEPT_DOWN_EXEMPT,
     TIER_FULL_SAVE,
+    mlp_tile_tokens_pref,
+    resolve_adaptive_mlp_tile_tokens,
     resolve_layer_tiers,
     resolve_mixed_int8_tier0_cap,
     resolve_partial_resident_tiles,
@@ -964,6 +966,187 @@ def test_b32_int4_planner_eliminates_b200_32k_and_h200_16k_pcie():
         **base_kw,
     )
     assert cap_16k == 24 and off_16k == 0
+
+
+def test_adaptive_mlp_tile_16k_b200_32k_h200_16k_and_fail_closed_fallbacks(monkeypatch):
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_MLP_TILE_TOKENS", raising=False)
+    assert mlp_tile_tokens_pref() == 8192
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_MLP_TILE_TOKENS", "16384")
+    assert mlp_tile_tokens_pref() == 16384
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_MLP_TILE_TOKENS", "invalid")
+    with pytest.raises(ValueError, match="HALO_MUSE_GLIMMER_MLP_TILE_TOKENS"):
+        mlp_tile_tokens_pref()
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_MLP_TILE_TOKENS", raising=False)
+
+    layer_types = ["full_attention" if i % 4 == 3 else "sliding_attention" for i in range(52)]
+    inv = frozenset(range(51))
+    base_kw = {
+        "hidden_size": 6656,
+        "q_dim": 4096,
+        "kv_dim": 512,
+        "inter_dim": 19968,
+        "n_q_heads": 32,
+        "element_size": 2,
+        "lora_rank": 64,
+        "invertible_post_mlp": inv,
+    }
+    b32_16k = b32_int4_packed_tile_bytes(16384, 19968)
+    raw_16k = 16384 * 2 * 19968 * 2
+
+    # 1) B200 32768x1 (~124.4 GiB post-arena): promotes to 16384 -> 104 tiles (2/layer), 0 offload.
+    avail_b200_32k = int(124.4 * 1024**3)
+    assert (
+        resolve_adaptive_mlp_tile_tokens(
+            16384,
+            n_layers=52,
+            layer_types=layer_types,
+            tokens=32768,
+            available_bytes_for_tile=avail_b200_32k,
+            packed_tile_bytes=b32_16k,
+            use_int4_gu=True,
+            **base_kw,
+        )
+        == 16384
+    )
+    tiers_32k = resolve_layer_tiers(52, layer_types, tokens=32768, available_bytes=avail_b200_32k, **base_kw)
+    cap_32k, off_32k = resolve_mixed_int8_tier0_cap(
+        tiers_32k,
+        layer_types,
+        tokens=32768,
+        tile_rows=16384,
+        available_bytes=avail_b200_32k,
+        raw_tile_bytes=raw_16k,
+        int8_tile_bytes=b32_16k,
+        stage_deduct_bytes=2 * b32_16k,
+        allow_single_tile=True,
+        **base_kw,
+    )
+    assert cap_32k == 0 and off_32k == 0
+    tiers_t1 = resolve_layer_tiers(
+        52, layer_types, tokens=32768, available_bytes=avail_b200_32k, max_tier0=cap_32k, **base_kw
+    )
+    used_32k = used_tier_bytes(tiers_t1, layer_types, tokens=32768, **base_kw)
+    assigned_32k = resolve_partial_resident_tiles(
+        tiers_t1,
+        tokens=32768,
+        tile_rows=16384,
+        tile_bytes=b32_16k,
+        spare_bytes=avail_b200_32k - used_32k - raw_16k,
+        offload_session=None,
+        allow_single_tile=True,
+    )
+    assert sum(len(ts) for ts in assigned_32k) == 104
+
+    # 2) H200 16384x1 (98.0 GiB): promotes to single-tile 16384 -> 40 BF16 Tier-0 + 12 B32 Tier-1, 0 offload.
+    avail_h200_16k = int(98.0 * 1024**3)
+    assert (
+        resolve_adaptive_mlp_tile_tokens(
+            16384,
+            n_layers=52,
+            layer_types=layer_types,
+            tokens=16384,
+            available_bytes_for_tile=avail_h200_16k,
+            packed_tile_bytes=b32_16k,
+            use_int4_gu=True,
+            **base_kw,
+        )
+        == 16384
+    )
+    tiers_16k = resolve_layer_tiers(52, layer_types, tokens=16384, available_bytes=avail_h200_16k, **base_kw)
+    cap_16k, off_16k = resolve_mixed_int8_tier0_cap(
+        tiers_16k,
+        layer_types,
+        tokens=16384,
+        tile_rows=16384,
+        available_bytes=avail_h200_16k,
+        raw_tile_bytes=raw_16k,
+        int8_tile_bytes=b32_16k,
+        stage_deduct_bytes=2 * b32_16k,
+        allow_single_tile=True,
+        **base_kw,
+    )
+    assert cap_16k == 40 and off_16k == 0
+    tiers_h200 = resolve_layer_tiers(
+        52, layer_types, tokens=16384, available_bytes=avail_h200_16k, max_tier0=cap_16k, **base_kw
+    )
+    used_h200 = used_tier_bytes(tiers_h200, layer_types, tokens=16384, **base_kw)
+    assigned_h200 = resolve_partial_resident_tiles(
+        tiers_h200,
+        tokens=16384,
+        tile_rows=16384,
+        tile_bytes=b32_16k,
+        spare_bytes=avail_h200_16k - used_h200 - raw_16k,
+        offload_session=None,
+        allow_single_tile=True,
+    )
+    assert sum(len(ts) for ts in assigned_h200) == 12
+
+    # 3) Fail-closed fallbacks: H200 32768x1 (insufficient VRAM) and uneven 24576 stay on 8192.
+    assert (
+        resolve_adaptive_mlp_tile_tokens(
+            16384,
+            n_layers=52,
+            layer_types=layer_types,
+            tokens=32768,
+            available_bytes_for_tile=avail_h200_16k,
+            packed_tile_bytes=b32_16k,
+            use_int4_gu=True,
+            **base_kw,
+        )
+        == 8192
+    )
+    assert (
+        resolve_adaptive_mlp_tile_tokens(
+            16384,
+            n_layers=52,
+            layer_types=layer_types,
+            tokens=24576,
+            available_bytes_for_tile=avail_b200_32k,
+            packed_tile_bytes=b32_16k,
+            use_int4_gu=True,
+            **base_kw,
+        )
+        == 8192
+    )
+
+
+def test_single_tile_resident_tier1_matches_full_save_gradients_on_cpu():
+    model = _build_peft_tiny_model(lora_dropout=0.1)
+    layer = model.base_model.model.model.language_model.layers[3]
+    hidden = model.config.text_config.hidden_size
+    torch.manual_seed(41)
+    x = torch.randn(1, 24, hidden, requires_grad=True)
+    cotangent = torch.randn_like(x)
+    seeds = (11, 11, 11, 22, 33, 33, 44)
+    binding = _bind_layer(layer, x.dtype)
+    assert binding is not None
+    _sync_lora_caches((binding.lora_cache,))
+
+    def _run(tier: int, tile: int, res_tiles: tuple[int, ...]):
+        layer.zero_grad(set_to_none=True)
+        x_in = x.detach().clone().requires_grad_(True)
+        out = _MuseGlimmerFusedLayerFn.apply(
+            x_in,
+            binding.lora_q.a, binding.lora_q.b,
+            binding.lora_k.a, binding.lora_k.b,
+            binding.lora_v.a, binding.lora_v.b,
+            binding.lora_o.a, binding.lora_o.b,
+            binding.lora_g.a, binding.lora_g.b,
+            binding.lora_u.a, binding.lora_u.b,
+            binding.lora_d.a, binding.lora_d.b,
+            None, None, binding, _reference_attn_callable,
+            tier, tile, seeds, None, 3, False, False, None, False, res_tiles,
+        )
+        out.backward(cotangent)
+        grads = {n: p.grad.clone() for n, p in layer.named_parameters() if p.requires_grad}
+        return out.detach().clone(), x_in.grad.clone(), grads
+
+    out_ref, dx_ref, g_ref = _run(TIER_FULL_SAVE, 24, ())
+    out_single, dx_single, g_single = _run(TIER_ATTN_KEPT_DOWN_EXEMPT, 24, (0,))
+    torch.testing.assert_close(out_single, out_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(dx_single, dx_ref, atol=1e-4, rtol=1e-4)
+    for name in g_ref:
+        torch.testing.assert_close(g_single[name], g_ref[name], atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":

@@ -21,9 +21,11 @@ from halo.kernels.lowp.frozen_fp8 import (
     frozen_fp8_mode,
     frozen_fp8_mxfp8_w_aug_enabled,
     frozen_fp8_reconstruct_bwd_mode,
+    frozen_fp8_w_bwd_aug_enabled,
     frozen_weight_version_key,
     fused_swiglu_fwd_nvfp4_drop,
     pack_frozen_weight_fp8,
+    pack_hopper_fp8_bwd_lora_b_slice_ref,
     release_frozen_fp8_scratch,
 )
 from halo.kernels.muse_glimmer import fused_attn_sigmoid_gate_bwd, fused_o_dx_sigmoid_gate_dao
@@ -300,6 +302,75 @@ def test_fused_swiglu_fwd_nvfp4_drop_b32_int4_contract() -> None:
     assert tuple(sw0.shape) == (0, inter)
     assert pk0 is not None and pk0.dtype == torch.uint8
     assert tuple(pk0.shape) == (0, b32_int4_packed_row_bytes(inter))
+
+
+def test_hopper_fp8_w_bwd_aug_ref_packing_and_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Hopper per-column-exact FP8 W_bwd_aug toggle, zero/extreme-scaling stability, and base bit-invariance."""
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_FP8_W_BWD_AUG", raising=False)
+    assert frozen_fp8_w_bwd_aug_enabled() is False
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FP8_W_BWD_AUG", "1")
+    assert frozen_fp8_w_bwd_aug_enabled() is True
+
+    gen = torch.Generator().manual_seed(42)
+    m, k_base, q_cols, k_cols = 32, 64, 48, 16
+    n_total = q_cols + 2 * k_cols + q_cols  # Q + K + V + attn_gate layout
+    r_q, r_k, r_v = 12, 8, 8  # non-16-aligned total = 28 -> tail = 32
+    tail = 32
+    base_q = (torch.randn((k_base, n_total), generator=gen) * 10.0).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    base_sf = torch.rand((1, k_base), generator=gen) + 0.1
+    dst_q = torch.zeros((k_base + tail, n_total), dtype=torch.float8_e4m3fn)
+    dst_sf = torch.ones((1, k_base + tail), dtype=torch.float32)
+    dst_q[:k_base].copy_(base_q)
+    dst_sf[:, :k_base].copy_(base_sf)
+
+    # Mix extreme scalings (1e-4, 100.0) and an exact all-zero Step-1 LoRA-B matrix.
+    b_q = torch.randn((q_cols, r_q), generator=gen, dtype=torch.bfloat16) * 0.05
+    b_k = torch.zeros((k_cols, r_k), dtype=torch.bfloat16)
+    b_v = torch.randn((k_cols, r_v), generator=gen, dtype=torch.bfloat16) * 0.02
+    pack_hopper_fp8_bwd_lora_b_slice_ref(b_q, dst_q, dst_sf, row_off=k_base, sf_off=k_base, col_off=0, scaling=100.0)
+    pack_hopper_fp8_bwd_lora_b_slice_ref(
+        b_k, dst_q, dst_sf, row_off=k_base + r_q, sf_off=k_base + r_q, col_off=q_cols, scaling=2.0
+    )
+    pack_hopper_fp8_bwd_lora_b_slice_ref(
+        b_v, dst_q, dst_sf, row_off=k_base + r_q + r_k, sf_off=k_base + r_q + r_k, col_off=q_cols + k_cols, scaling=1e-4
+    )
+
+    # Frozen base rows/scales and zero-padded trailing rows must remain bit-exact.
+    assert torch.equal(dst_q[:k_base], base_q)
+    assert torch.equal(dst_sf[:, :k_base], base_sf)
+    assert torch.isfinite(dst_sf).all() and (dst_sf > 0).all()
+    assert torch.equal(dst_sf[0, k_base + r_q : k_base + r_q + r_k], torch.ones(r_k))
+    assert (dst_q[k_base + r_q + r_k + r_v :].float() == 0).all()
+
+    dy = torch.randn((m, n_total), generator=gen, dtype=torch.bfloat16)
+    w_aug = dst_q.float() * dst_sf.t()
+    out = dy.float() @ w_aug.t()
+    ref_base = dy.float() @ (base_q.float() * base_sf.t()).t()
+    ref_q = dy[:, :q_cols].float() @ (b_q.float() * 100.0)
+    ref_k = torch.zeros((m, r_k), dtype=torch.float32)
+    ref_v = dy[:, q_cols + k_cols : q_cols + 2 * k_cols].float() @ (b_v.float() * 1e-4)
+
+    assert torch.equal(out[:, :k_base], ref_base)
+    assert (out[:, k_base : k_base + r_q] - ref_q).norm() / ref_q.norm() < 0.04
+    assert torch.equal(out[:, k_base + r_q : k_base + r_q + r_k], ref_k)
+    assert (out[:, k_base + r_q + r_k : k_base + r_q + r_k + r_v] - ref_v).norm() / ref_v.norm() < 0.04
+    assert (out[:, k_base + r_q + r_k + r_v :] == 0).all()
+
+    # Verify FrozenFP8Weight carries n_bwd_aug_tail + bwd_aug_q cleanly under reconstruct_bwd.
+    recon_aug = FrozenFP8Weight(
+        backend="scaled_mm",
+        data_nt=torch.zeros((n_total, k_base), dtype=torch.float8_e4m3fn),
+        sf_nt=torch.ones((1, n_total), dtype=torch.float32),
+        data_nn=None,
+        sf_nn=dst_sf,
+        n=n_total,
+        k=k_base,
+        version_key=(),
+        inv_sf_nn=torch.ones((k_base,), dtype=torch.float32),
+        n_bwd_aug_tail=tail,
+        bwd_aug_q=dst_q[k_base:].contiguous(),
+    )
+    assert recon_aug.has_bwd() and recon_aug.bwd_aug_q is not None and recon_aug.bwd_aug_q.shape == (tail, n_total)
 
 
 if __name__ == "__main__":
