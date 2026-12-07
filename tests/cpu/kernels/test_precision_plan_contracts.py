@@ -500,13 +500,25 @@ def test_auto_mode_isolates_small_tokens_multi_gpu_non_muse_and_standalone_calle
     pnm = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, model_qualified=False, single_gpu=True)
     assert pnm.fp8_mode == "off" and pnm.nvfp4_mode == "off" and pnm.nvfp4_fwd_mode == "off" and pnm.ce_mode == "off"
 
-    # Hopper SM90 under ``auto`` activates rowwise scaled_mm FP8 at 4096 while collapsing NVFP4 to off.
+    # Hopper SM90 under ``auto`` activates rowwise scaled_mm FP8 at >= 2048, uses tolerance-safe
+    # bwd + BF16 CE on standalone short shapes <= 1536 (sticky-preserved when an ``all`` pack exists),
+    # and collapses NVFP4 to off everywhere.
     monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
     monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (9, 0))
     ph4k = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, model_qualified=True, single_gpu=True)
     assert ph4k.fp8_mode == "all" and ph4k.fp8_backend == "scaled_mm"
     assert ph4k.nvfp4_mode == "off" and ph4k.nvfp4_fwd_mode == "off" and ph4k.ce_mode == "fp8"
+    ph2k = resolve_precision_plan(dev, tokens=2048, auto_min_m=1024, model_qualified=True, single_gpu=True)
+    assert ph2k.fp8_mode == "all" and ph2k.ce_mode == "fp8"
+    for short_tok in (1024, 1536):
+        phs = resolve_precision_plan(dev, tokens=short_tok, auto_min_m=1024, model_qualified=True, single_gpu=True)
+        assert phs.fp8_mode == "bwd" and phs.fp8_backend == "scaled_mm" and phs.ce_mode == "off"
+    # Sticky R19: existing 'all' pack from a wider microbatch must not thrash back to 'bwd' on a 1024 tail.
+    ph1k_sticky = resolve_precision_plan(
+        dev, tokens=1024, auto_min_m=1024, model_qualified=True, single_gpu=True, existing_fp8_pack_mode="all"
+    )
+    assert ph1k_sticky.fp8_mode == "all" and ph1k_sticky.ce_mode == "fp8"
     ph512 = resolve_precision_plan(dev, tokens=512, auto_min_m=1024, model_qualified=True, single_gpu=True)
     assert ph512.fp8_mode == "off" and ph512.ce_mode == "off"
 

@@ -248,6 +248,7 @@ def resolve_precision_plan(
     auto_min_m: int = 2048,
     has_existing_mxfp8_pack: bool = False,
     existing_mxfp8_pack_mode: str | None = None,
+    existing_fp8_pack_mode: str | None = None,
     existing_nvfp4_fwd_mode: str | None = None,
     tile_rows: int = 8192,
     ce_pref: str = "auto",
@@ -293,7 +294,17 @@ def resolve_precision_plan(
         )
 
     auto_eligible = single_gpu and (tokens is None or tokens >= min_m)
-    proj_fp8 = ("all" if auto_eligible else "off") if req_fp8 == "auto" else req_fp8
+    sm90_short_auto = bool(
+        sm_cap[0] == 9
+        and req_fp8 == "auto"
+        and auto_eligible
+        and tokens is not None
+        and tokens <= NVFP4_FWD_MIN_TOKENS
+        and existing_fp8_pack_mode != "all"
+        and existing_mxfp8_pack_mode != "all"
+        and not has_existing_mxfp8_pack
+    )
+    proj_fp8 = ("bwd" if sm90_short_auto else ("all" if auto_eligible else "off")) if req_fp8 == "auto" else req_fp8
     if fp8_backend_override is not None:
         fp8_be = fp8_backend_override if proj_fp8 != "off" else None
     else:
@@ -332,8 +343,9 @@ def resolve_precision_plan(
     )
 
     ce_fp8_be = fp8_be if eff_fp8 != "off" else (frozen_fp8.frozen_fp8_backend(device) if has_nvfp4 else None)
+    eff_ce_pref = "off" if (sm90_short_auto and ce_pref == "auto") else ce_pref
     ce_mode = resolve_ce_mode(
-        ce_pref,
+        eff_ce_pref,
         fp8_mode=eff_fp8,
         fp8_backend=ce_fp8_be,
         nvfp4_enabled=has_nvfp4,

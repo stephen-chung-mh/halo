@@ -1209,6 +1209,15 @@ def _layer_base_sources(layer: nn.Module) -> tuple[tuple[torch.Tensor, ...], ...
     )
 
 
+def _existing_fp8_pack_mode(layers) -> str | None:
+    """Return cached FP8 pack mode on layer 0 regardless of backend (Rule 3(b) R19 sticky guard)."""
+    for lyr in layers[:1]:
+        cached = getattr(lyr, _FP8_PACK_ATTR, None)
+        if cached is not None and cached[1].mode != "off":
+            return cached[1].mode
+    return None
+
+
 def _existing_mxfp8_pack_mode(layers) -> str | None:
     """Return cached pack mode when layers already hold full-MXFP8 packs (Rule 3(b) R19 sticky guard)."""
     for lyr in layers[:1]:
@@ -1289,6 +1298,7 @@ def _attach_frozen_fp8_packs(
             tokens=tokens,
             auto_min_m=auto_min_m,
             existing_mxfp8_pack_mode=_existing_mxfp8_pack_mode(layers),
+            existing_fp8_pack_mode=_existing_fp8_pack_mode(layers),
             existing_nvfp4_fwd_mode=_existing_nvfp4_fwd_mode(layers),
             tile_rows=_MLP_TILE_TOKENS,
             ce_pref=fused_ce_lowp_mode(),
@@ -6328,6 +6338,7 @@ def _build_text_model_forward(original):
             tokens=tokens,
             auto_min_m=auto_min_m,
             existing_mxfp8_pack_mode=_existing_mxfp8_pack_mode(layers),
+            existing_fp8_pack_mode=_existing_fp8_pack_mode(layers),
             existing_nvfp4_fwd_mode=_existing_nvfp4_fwd_mode(layers),
             tile_rows=_MLP_TILE_TOKENS,
             ce_pref=fused_ce_lowp_mode(),
