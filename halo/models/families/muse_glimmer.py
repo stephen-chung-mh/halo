@@ -2459,7 +2459,7 @@ def _accum_db_gu_tile(
 
 
 def _mlp_tiled_backward(
-    h2: torch.Tensor,
+    h2: torch.Tensor | None,
     d_y_down: torch.Tensor,
     binding: _LayerBinding,
     inter: int,
@@ -2486,10 +2486,12 @@ def _mlp_tiled_backward(
 ):
     """Stream MLP backward + gate/up replay (or async-prefetched / resident HBM tiles) in token tiles, accumulating
     LoRA gradients in fp32 with exact tile-invariant Philox dropout masks via global ``base_row`` offsets."""
-    tokens = h2.shape[0]
+    # With all gate tiles and both ranks saved, dropped h2 can be emitted after the final tile.
+    like = d_y_down if h2 is None else h2
+    tokens = like.shape[0]
     lc = binding.lora_cache
-    dt = h2.dtype
-    shared_gu = (binding.drop_gu <= 0.0) or (seeds_gu[0] == seeds_gu[1])
+    dt = like.dtype
+    shared_gu = h2 is None or (binding.drop_gu <= 0.0) or (seeds_gu[0] == seeds_gu[1])
     r_g = lc.a_g.shape[0]
     r_u = lc.a_u.shape[0]
     s_g = binding.lora_g.scaling
@@ -2502,12 +2504,12 @@ def _mlp_tiled_backward(
         d_y_down
         if (
             reuse_d_y_down
-            and d_y_down.shape == h2.shape
-            and d_y_down.dtype == h2.dtype
+            and d_y_down.shape == like.shape
+            and d_y_down.dtype == dt
             and d_y_down.is_contiguous()
-            and d_y_down.data_ptr() != h2.data_ptr()
+            and (h2 is None or d_y_down.data_ptr() != h2.data_ptr())
         )
-        else torch.empty_like(h2)
+        else torch.empty_like(like)
     )
     d_a_d = torch.zeros_like(binding.lora_d.a, dtype=torch.float32)
     if saved_h_d is not None:
@@ -2516,8 +2518,8 @@ def _mlp_tiled_backward(
     else:
         d_b_d_out = None
         d_b_d = torch.zeros_like(binding.lora_d.b, dtype=torch.float32)
-    if h2.is_cuda and r_g == r_u:
-        d_b_gu = torch.zeros((2, inter, r_g), device=h2.device, dtype=torch.float32)
+    if like.is_cuda and r_g == r_u:
+        d_b_gu = torch.zeros((2, inter, r_g), device=like.device, dtype=torch.float32)
         d_b_g, d_b_u = d_b_gu[0], d_b_gu[1]
     else:
         d_b_gu = None
@@ -2525,7 +2527,7 @@ def _mlp_tiled_backward(
         d_b_u = torch.zeros_like(binding.lora_u.b, dtype=torch.float32)
     d_hd_all = _scaled_mm_grad(d_y_down, lc.b_d, s_d, dt)
     if shared_gu:
-        dh_gu_all: torch.Tensor | None = torch.empty((tokens, r_g + r_u), device=h2.device, dtype=dt)
+        dh_gu_all: torch.Tensor | None = torch.empty((tokens, r_g + r_u), device=like.device, dtype=dt)
         d_a_gu: torch.Tensor | None = None
         d_a_g = d_a_u = None
     else:
@@ -2539,7 +2541,7 @@ def _mlp_tiled_backward(
     for ti, t0 in enumerate(range(0, tokens, tile)):
         t1 = min(t0 + tile, tokens)
         rows = t1 - t0
-        h2_t = h2[t0:t1]
+        h2_t = None if h2 is None else h2[t0:t1]
         dyd_t = d_y_down[t0:t1]
         res_t = resident_tiles.pop(ti, None) if resident_tiles else None
         is_resident = res_t is not None
@@ -2555,6 +2557,7 @@ def _mlp_tiled_backward(
             gu_t = offload_session.acquire_bwd_tile(layer_idx, ti, rows)
             hg_t = hu_t = None
         else:
+            assert h2_t is not None
             dest = offload_session.acquire_replay_slot(layer_idx, ti, rows) if (offload and not offload_int8) else None
             gu_t, hg_t, hu_t = _gu_lora_forward(
                 h2_t, binding, inter, seeds_gu=seeds_gu, base_row=t0, out=dest, inplace_h2=shared_gu
@@ -2575,11 +2578,11 @@ def _mlp_tiled_backward(
         dgu_amax_t: torch.Tensor | None = None
         gu_nvfp4_entry = binding.fp8.nvfp4_gu if binding.fp8 is not None else None
         gu_nvfp4_plan = None
-        if h2.is_cuda and inter >= 4096 and inter % 64 == 0:
-            gu_nvfp4_plan = prepare_nvfp4_delayed_prequant(gu_nvfp4_entry, rows, role="gu", device=h2.device)
+        if like.is_cuda and inter >= 4096 and inter % 64 == 0:
+            gu_nvfp4_plan = prepare_nvfp4_delayed_prequant(gu_nvfp4_entry, rows, role="gu", device=like.device)
         if gu_t.dtype == torch.uint8:
-            if gu_nvfp4_plan is None and _can_hopper_regime3_swiglu_bwd(binding, rows, 2 * inter, h2.device, dt):
-                dgu_amax_t = torch.empty((rows,), device=h2.device, dtype=torch.int32)
+            if gu_nvfp4_plan is None and _can_hopper_regime3_swiglu_bwd(binding, rows, 2 * inter, like.device, dt):
+                dgu_amax_t = torch.empty((rows,), device=like.device, dtype=torch.int32)
             bwd_packed_fn = (
                 fused_b32_int4_swiglu_packed_bwd_with_out
                 if (inter % 128 == 0 and gu_t.shape[1] == b32_int4_packed_row_bytes(inter))
@@ -2596,8 +2599,8 @@ def _mlp_tiled_backward(
                 nvfp4_plan=gu_nvfp4_plan,
             )
         else:
-            if gu_nvfp4_plan is None and _can_hopper_regime3_swiglu_bwd(binding, rows, 2 * inter, h2.device, dt):
-                dgu_amax_t = torch.empty((rows,), device=h2.device, dtype=torch.int32)
+            if gu_nvfp4_plan is None and _can_hopper_regime3_swiglu_bwd(binding, rows, 2 * inter, like.device, dt):
+                dgu_amax_t = torch.empty((rows,), device=like.device, dtype=torch.int32)
             d_gu_t = fused_swiglu_packed_bwd_with_out(
                 gu_t,
                 d_sw_t,
@@ -2656,7 +2659,7 @@ def _mlp_tiled_backward(
                     torch.bmm(dy_n, lc.b_gu_scaled_view, out=dh_view)
                 elif s_g == s_u:
                     torch.baddbmm(
-                        _zero_1x1x1(h2.device, dt),
+                        _zero_1x1x1(like.device, dt),
                         dy_n,
                         torch.stack((lc.b_g, lc.b_u), dim=0),
                         beta=0.0,
@@ -2675,10 +2678,12 @@ def _mlp_tiled_backward(
                 _scaled_mm_into(d_gu_t[:, inter:], lc.b_u, s_u, dh_gu_t[:, r_g:])
             if has_saved_gu:
                 if not h2_already_dropped:
+                    assert h2_t is not None
                     stateless_dropout_(h2_t, binding.drop_gu, seeds_gu[0], base_row=t0)
                 if has_saved_h_gu:
                     hg_t, hu_t = saved_h_g[t0:t1], saved_h_u[t0:t1]
                 else:
+                    assert h2_t is not None
                     h_gu_t = torch.mm(h2_t, lc.a_gu_cat.t())
                     hg_t, hu_t = h_gu_t[:, :r_g], h_gu_t[:, r_g:]
             elif has_saved_h_gu:
@@ -2686,6 +2691,7 @@ def _mlp_tiled_backward(
             _accum_db_gu_tile(d_gu_t, hg_t, hu_t, inter, r_g, dt, d_b_gu, d_b_g, d_b_u)
             del d_gu_t, dh_gu_t, hg_t, hu_t
         else:
+            assert h2_t is not None
             d_hg_t = torch.mm(d_gu_t[:, :inter], lc.b_g)
             d_hu_t = torch.mm(d_gu_t[:, inter:], lc.b_u)
             fused_masked_lora_dx_add_(
@@ -2712,10 +2718,14 @@ def _mlp_tiled_backward(
             del d_gu_t, d_hg_t, d_hu_t, hg_t, hu_t, dag_t, dau_t
 
     del d_hd_all
+    deferred_dh_gu = None
     if shared_gu:
         assert dh_gu_all is not None
         _add_dropped_mm_(d_h2, dh_gu_all, lc.a_gu_cat, binding.drop_gu, seeds_gu[0])
-        d_a_gu = mm_fp32(dh_gu_all.t(), h2)
+        if h2 is None:
+            deferred_dh_gu = (dh_gu_all, r_g)
+        else:
+            d_a_gu = mm_fp32(dh_gu_all.t(), h2)
         del dh_gu_all
 
     if offload:
@@ -2729,7 +2739,9 @@ def _mlp_tiled_backward(
         if s_d != 1.0:
             d_b_d.mul_(s_d)
         d_b_d_out = d_b_d.to(b_d_dtype)
-    if shared_gu:
+    if deferred_dh_gu is not None:
+        d_a_g_out = d_a_u_out = None
+    elif shared_gu:
         d_a_g_out = d_a_gu[:r_g].to(a_g_dtype)
         d_a_u_out = d_a_gu[r_g:].to(a_u_dtype)
     else:
@@ -2743,6 +2755,7 @@ def _mlp_tiled_backward(
         d_b_u.to(b_u_dtype),
         d_a_d.to(a_d_dtype),
         d_b_d_out,
+        deferred_dh_gu,
     )
 
 
@@ -3624,6 +3637,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 resident_tile_map = dict(zip(ctx.resident_tile_indices, saved[33 : 33 + n_res], strict=True))
             q_leaf, k_leaf, v_leaf, attn_out, attn_lse = saved[33 + n_res :]
             has_off = ctx.offload_session is not None and ctx.offload_session.has_layer(ctx.layer_idx)
+            n_tiles = (tokens + mlp_tile - 1) // mlp_tile
             h2_already_dropped = (
                 use_tiled_mlp
                 and binding.drop_gu > 0.0
@@ -3631,21 +3645,18 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 and all(
                     (resident_tile_map is not None and ti in resident_tile_map)
                     or (has_off and not ctx.offload_session.replays_tile(ti, ctx.layer_idx))
-                    for ti in range((tokens + mlp_tile - 1) // mlp_tile)
+                    for ti in range(n_tiles)
                 )
             )
-            x_mid, h2 = fused_post_norm_res_pre_norm_recompute(
-                x_2d,
-                y_o,
-                binding.w_post_attn,
-                rstd_post_attn,
-                binding.w_pre_ff,
-                rstd_pre_ff,
-                write_x_mid=not defer_x_mid,
-                write_h_next=True,
-                drop_p=(binding.drop_gu if h2_already_dropped else 0.0),
-                drop_seed=(seeds_gu[0] if h2_already_dropped else 0),
-            )
+            defer_h2 = h2_already_dropped and n_res == n_tiles and h_g is not None and h_u is not None
+            x_mid = None
+            if not (defer_x_mid and defer_h2):
+                x_mid, h2 = fused_post_norm_res_pre_norm_recompute(
+                    x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff,
+                    write_x_mid=not defer_x_mid, write_h_next=not defer_h2,
+                    drop_p=(binding.drop_gu if h2_already_dropped else 0.0),
+                    drop_seed=(seeds_gu[0] if h2_already_dropped else 0),
+                )
             if not use_tiled_mlp:
                 gate_up, _, _ = _gu_lora_forward(h2, binding, inter, seeds_gu=seeds_gu, need_h=False)
         else:
@@ -3737,7 +3748,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                     dx_out, down_state, post_ff_weight, rstd_post_ff, residual=x_mid if ctx.invert_post_ff else None
                 )
             del down_state, rstd_post_ff, grad_out
-            d_h2, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d = _mlp_tiled_backward(
+            d_h2, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d, deferred_dh_gu = _mlp_tiled_backward(
                 h2, d_y_down, binding, inter, mlp_tile,
                 a_g.dtype, b_g.dtype, a_u.dtype, b_u.dtype, a_d.dtype, b_d.dtype,
                 seeds_gu=seeds_gu, seed_d=seed_d,
@@ -3973,7 +3984,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 drop_seed=seed_g,
             )
             da_gu_dt = a_g.dtype if a_g.dtype == a_u.dtype else torch.float32
-            d_a_gu = _mm_to_dtype(dh_gu_def.t(), d_h2, da_gu_dt)
+            d_a_gu = mm_fp32(dh_gu_def.t(), d_h2) if use_tiled_mlp else _mm_to_dtype(dh_gu_def.t(), d_h2, da_gu_dt)
             d_a_g = d_a_gu[:r_g_def] if d_a_gu.dtype == a_g.dtype else d_a_gu[:r_g_def].to(a_g.dtype)
             d_a_u = d_a_gu[r_g_def:] if d_a_gu.dtype == a_u.dtype else d_a_gu[r_g_def:].to(a_u.dtype)
             del dh_gu_def, deferred_dh_gu
