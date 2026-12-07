@@ -2053,7 +2053,7 @@ def _attn_sigmoid_gate_fp8_fwd_kernel(
             sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
             g_tile = g * 4 + j
             sf_idx = (m_tile * sf_stride_m + g_tile) * 128 + m_in32 * 4 + m_sub
-            tl.store(sf_ptr + sf_idx, sf_word, mask=rmask & (g_tile < sf_stride_m))
+            tl.store(sf_ptr + sf_idx, sf_word, mask=rmask & (g_tile < sf_stride_m) & (c0 < width))
         else:
             exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(gated_f32), axis=1), FLOOR, FMAX)
             q = (gated_f32 * inv[:, None]).to(tl.float8e4nv)

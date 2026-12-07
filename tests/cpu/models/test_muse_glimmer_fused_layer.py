@@ -1306,6 +1306,85 @@ def test_nvfp4_smoothquant_pack_tracks_norm_and_projection(monkeypatch, offload,
     nvfp4_adjoint.clear_nvfp4_bwd_cache()
 
 
+@pytest.mark.parametrize(
+    "state_key",
+    [
+        "self_attn.k_proj.base_layer.weight",
+        "self_attn.v_proj.base_layer.weight",
+        "self_attn.gate_proj.weight",
+        "input_layernorm.weight",
+        "post_attention_layernorm.weight",
+    ],
+)
+@torch.no_grad()
+def test_bind_layer_invalidates_on_qkvg_subprojection_and_norm_assign(state_key):
+    layer = _build_peft_tiny_model().bfloat16().base_model.model.model.language_model.layers[0]
+    first = muse_glimmer._bind_layer(layer, torch.bfloat16)
+    assert first is not None
+    assert muse_glimmer._bind_layer(layer, torch.bfloat16) is first
+
+    cur = layer.state_dict()[state_key]
+    replacement = cur.mul(-2).clone()
+    layer.load_state_dict({state_key: replacement}, strict=False, assign=True)
+    refreshed = muse_glimmer._bind_layer(layer, torch.bfloat16)
+    assert refreshed is not None and refreshed is not first
+    if state_key == "input_layernorm.weight":
+        assert refreshed.w_in is layer.input_layernorm.weight
+    elif state_key == "post_attention_layernorm.weight":
+        assert refreshed.w_post_attn is layer.post_attention_layernorm.weight
+    else:
+        assert muse_glimmer._packed_views_match(
+            refreshed.w_qkvg,
+            layer.self_attn.q_proj.base_layer.weight,
+            layer.self_attn.k_proj.base_layer.weight,
+            layer.self_attn.v_proj.base_layer.weight,
+            layer.self_attn.gate_proj.weight,
+        )
+
+
+def test_sync_mxfp8_w_aug_fast_cache_rebuilds_on_scaling_change(monkeypatch):
+    """Mutating LoRA scaling invalidates _mxfp8_w_aug_fast_cache and passes updated scaling into batched pack."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    muse_glimmer._mxfp8_w_aug_plan_cache.clear()
+    muse_glimmer._mxfp8_w_aug_sync_stamp.clear()
+    muse_glimmer._mxfp8_w_aug_fast_cache.clear()
+    packed_scalings: list[list[float]] = []
+
+    def _fake_pack(sp, qp, sfp, ro, co, rl, sc, *, sub_rows, k_base, r_pad):
+        packed_scalings.append([float(x) for x in sc.tolist()])
+
+    monkeypatch.setattr(muse_glimmer, "batched_pack_mxfp8_lora_b", _fake_pack)
+    layer = _build_peft_tiny_model().bfloat16().base_model.model.model.language_model.layers[0]
+    binding = muse_glimmer._bind_layer(layer, torch.bfloat16)
+    assert binding is not None
+    dummy_wf = SimpleNamespace(
+        k=binding.w_gu.shape[1],
+        k_aug_tail=128,
+        data_nt=torch.empty((8, 8), dtype=torch.uint8),
+        sf_nt=torch.empty((8, 8), dtype=torch.uint8),
+    )
+    fp8_pack = muse_glimmer._FrozenFP8Pack(mode="all", gu=dummy_wf, mxfp8_w_aug=True)
+    b1 = muse_glimmer._LayerBinding(**{**binding.__dict__, "fp8": fp8_pack})
+
+    muse_glimmer._sync_mxfp8_w_aug_packs([b1])
+    assert len(packed_scalings) == 1
+    assert packed_scalings[-1] == [float(b1.lora_g.scaling), float(b1.lora_u.scaling)]
+
+    # Unchanged state hits fast cache with zero extra launches.
+    muse_glimmer._sync_mxfp8_w_aug_packs([b1])
+    assert len(packed_scalings) == 1
+
+    # Scaling mutation misses fast cache and rebuilds plan with the updated scaling.
+    new_lora_g = muse_glimmer._LoraSlot(
+        a=b1.lora_g.a, b=b1.lora_g.b, scaling=float(b1.lora_g.scaling) * 3.0, dropout_p=b1.lora_g.dropout_p
+    )
+    b2 = muse_glimmer._LayerBinding(**{**b1.__dict__, "lora_g": new_lora_g})
+    muse_glimmer._sync_mxfp8_w_aug_packs([b2])
+    assert len(packed_scalings) == 2
+    assert packed_scalings[-1] == [float(new_lora_g.scaling), float(b2.lora_u.scaling)]
+
+
 def test_cpu_shadow_offload_serves_state_dict_zero_restore_and_lifecycle():
     layer = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
     w_orig = layer.weight.detach().clone()

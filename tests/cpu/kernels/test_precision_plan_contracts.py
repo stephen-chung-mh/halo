@@ -14,6 +14,7 @@ from halo.kernels.lora_epilogues import (
 )
 from halo.kernels.lowp import frozen_fp8, fused_linear_ce_lowp, nvfp4_adjoint
 from halo.kernels.lowp.precision_plan import (
+    PrecisionGraphKey,
     ResolvedPrecisionPlan,
     resolve_ce_mode,
     resolve_precision_plan,
@@ -227,9 +228,12 @@ def test_dead_ho_fwd_kernel_removed_and_device_sm_cpu() -> None:
 
 
 def test_nvfp4_cache_key_disjoint_after_zero_byte_shadowing() -> None:
-    """Two distinct weights whose storages are resized to 0 bytes (data_ptr()==0) must not collide on _cache_key."""
+    """Two distinct weights whose storages are resized to 0 bytes (data_ptr()==0) must keep identity and not collide."""
+    from torch.multiprocessing.reductions import StorageWeakRef  # noqa: PLC0415
+
     w1 = torch.randn((64, 32), dtype=torch.bfloat16)
     w2 = torch.randn((64, 32), dtype=torch.bfloat16)
+    k1_before = nvfp4_adjoint._cache_key(w1)
     w1.untyped_storage().resize_(0)
     w2.untyped_storage().resize_(0)
     assert w1.untyped_storage().data_ptr() == 0
@@ -237,8 +241,8 @@ def test_nvfp4_cache_key_disjoint_after_zero_byte_shadowing() -> None:
     k1_a = nvfp4_adjoint._cache_key(w1)
     k1_b = nvfp4_adjoint._cache_key(w1)
     k2 = nvfp4_adjoint._cache_key(w2)
-    assert k1_a == k1_b
-    assert k1_a[0] < 0 and k2[0] < 0
+    assert k1_before == k1_a == k1_b
+    assert isinstance(k1_a[0], StorageWeakRef) and isinstance(k2[0], StorageWeakRef)
     assert k1_a != k2
 
 
@@ -303,6 +307,78 @@ def test_pre_backbone_warm_plan_tracks_mid_run_env_toggle(monkeypatch: pytest.Mo
         dev, ce_pref=fused_linear_ce_lowp.fused_ce_lowp_mode(), model_qualified=False
     )
     assert unqual_warm.ce_mode == "off"
+
+
+def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Named PrecisionGraphKey invalidates cleanly across merged features and projects nvfp4_fwd/mxfp8_w_aug/int4_gu."""
+    dev = _fake_cuda_device(0)
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "all")
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_BACKEND", "auto")
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_MXFP8_W_AUG", "1")
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_INT4_GU", "auto")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "all")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_FWD", "mlp_prefix")
+    monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
+    monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
+    monkeypatch.setattr(frozen_fp8, "_mxfp8_available", lambda: True)
+    monkeypatch.setattr(frozen_fp8, "_deep_gemm_dense", lambda: object())
+    monkeypatch.setattr(torch, "_scaled_mm", object(), raising=False)
+    monkeypatch.setattr(torch, "float4_e2m1fn_x2", object(), raising=False)
+    monkeypatch.setattr(nvfp4_adjoint.F, "scaled_mm", object(), raising=False)
+    monkeypatch.setattr(
+        nvfp4_adjoint.F, "ScalingType", SimpleNamespace(BlockWise1x16="b16", TensorWise="tw"), raising=False
+    )
+    monkeypatch.setattr(
+        nvfp4_adjoint.F, "SwizzleType", SimpleNamespace(SWIZZLE_32_4_4="s32", NO_SWIZZLE="ns"), raising=False
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
+
+    # Standalone 1024x1 keeps nvfp4_fwd='off' while 4096x1 enables 'mlp_prefix'; sticky R19 preserves pack on 1024x1.
+    plan_1k = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024)
+    assert plan_1k.nvfp4_fwd_mode == "off"
+    assert plan_1k.mxfp8_w_aug is True
+    assert plan_1k.int4_gu is True
+
+    plan_4k = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
+    assert plan_4k.nvfp4_fwd_mode == "mlp_prefix"
+    assert plan_4k.nvfp4_fwd_enabled is True
+
+    plan_1k_sticky = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, existing_nvfp4_fwd_mode="mlp_prefix")
+    assert plan_1k_sticky.nvfp4_fwd_mode == "mlp_prefix"
+    assert resolve_precision_plan(dev, tokens=1000, auto_min_m=1024, existing_nvfp4_fwd_mode="mlp_prefix").nvfp4_fwd_mode == "off"
+
+    # Pure exact BF16 (off/off/off) disables auto INT4 gate_up, MXFP8 W_aug, and NVFP4 forward cleanly.
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "off")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "off")
+    plan_exact = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
+    assert not plan_exact.int4_gu and not plan_exact.mxfp8_w_aug and plan_exact.nvfp4_fwd_mode == "off"
+
+    # Named PrecisionGraphKey catches single-axis flips and does not thrash tiny models (w_aug_active=False).
+    k = PrecisionGraphKey(
+        fp8_mode="all",
+        fp8_backend="mxfp8",
+        sub_backends=("mxfp8", "mxfp8", "mxfp8", "mxfp8"),
+        nvfp4_bwd_mode="all",
+        nvfp4_fwd_mode="mlp_prefix",
+        mxfp8_w_aug_requested=True,
+        mxfp8_w_aug_active=False,
+    )
+    assert not k.needs_pre_pack_clear(
+        fp8_mode="all", fp8_backend="mxfp8", nvfp4_bwd_mode="all", nvfp4_fwd_mode="mlp_prefix", mxfp8_w_aug_requested=True
+    )
+    assert k.needs_pre_pack_clear(
+        fp8_mode="all", fp8_backend="mxfp8", nvfp4_bwd_mode="all", nvfp4_fwd_mode="off", mxfp8_w_aug_requested=True
+    )
+    assert k.needs_pre_pack_clear(
+        fp8_mode="all", fp8_backend="mxfp8", nvfp4_bwd_mode="all", nvfp4_fwd_mode="mlp_prefix", mxfp8_w_aug_requested=False
+    )
+    assert k.needs_pre_pack_clear(
+        fp8_mode="all", fp8_backend="deepgemm", nvfp4_bwd_mode="all", nvfp4_fwd_mode="mlp_prefix", mxfp8_w_aug_requested=True
+    )
+    k_bf16 = PrecisionGraphKey(fp8_mode="off", fp8_backend="", nvfp4_bwd_mode="off")
+    assert k_bf16.needs_pre_pack_clear(
+        fp8_mode="off", fp8_backend="", nvfp4_bwd_mode="all", nvfp4_fwd_mode="off", mxfp8_w_aug_requested=False
+    )
 
 
 if __name__ == "__main__":
