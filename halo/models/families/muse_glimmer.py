@@ -2757,6 +2757,7 @@ def _mlp_tiled_backward(
     saved_h_d: torch.Tensor | None = None,
     reuse_d_y_down: bool = False,
     h2_already_dropped: bool = False,
+    retain_graph: bool = False,
     dyd_row_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     """Stream MLP backward + gate/up replay (or async-prefetched / resident HBM tiles) in token tiles, accumulating
@@ -2811,6 +2812,8 @@ def _mlp_tiled_backward(
         d_a_g = torch.zeros_like(binding.lora_g.a, dtype=torch.float32)
         d_a_u = torch.zeros_like(binding.lora_u.a, dtype=torch.float32)
     offload = offload_session is not None and offload_session.has_layer(layer_idx)
+    if offload and retain_graph:
+        offload_session.preserve_terminal_tiles()
     offload_int8 = offload and offload_session.dtype == torch.uint8
     res_indices = frozenset(resident_tiles) if resident_tiles else frozenset()
     for ti, t0 in enumerate(range(0, tokens, tile)):
@@ -3003,7 +3006,7 @@ def _mlp_tiled_backward(
             d_a_gu = mm_fp32(dh_gu_all.t(), h2)
         del dh_gu_all
 
-    if offload:
+    if offload and not retain_graph:
         offload_session.release_layer(layer_idx)
 
     if s_g != 1.0:
@@ -3976,7 +3979,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                     for ti in range(n_tiles)
                 )
             )
-            defer_h2 = h2_already_dropped and n_res == n_tiles and h_g is not None and h_u is not None
+            defer_h2 = h2_already_dropped and h_g is not None and h_u is not None
             x_mid = None
             if not (defer_x_mid and defer_h2):
                 x_mid, h2 = fused_post_norm_res_pre_norm_recompute(
@@ -4086,6 +4089,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 saved_h_g=h_g, saved_h_u=h_u, saved_h_d=h_d,
                 reuse_d_y_down=True,
                 h2_already_dropped=h2_already_dropped,
+                retain_graph=keep_graph,
                 dyd_row_fp8=dyd_row_fp8,
             )
             del d_y_down, dyd_row_fp8, h2, resident_tile_map, h_g, h_u, h_d

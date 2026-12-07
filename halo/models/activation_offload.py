@@ -7,6 +7,7 @@ import math
 import threading
 from bisect import bisect_right
 from collections.abc import Iterable
+from contextlib import nullcontext
 from itertools import chain
 
 import torch
@@ -311,6 +312,7 @@ class TileOffloadSession:
         all_host = len(self._host_tiles) == self.n_tiles
         self._resident_count = min(2, self.n_tiles) if keep_terminal_tiles and all_host else 0
         self._resident_layer: int | None = None
+        self._saved_stage_tiles: tuple[torch.Tensor, ...] = ()
         self._layer_slabs: dict[int, list[torch.Tensor]] = {}
         self._d2h_events: dict[tuple[int, int], torch.cuda.Event] = {}
         self._h2d_events: dict[tuple[int, int], torch.cuda.Event] = {}
@@ -503,11 +505,14 @@ class TileOffloadSession:
         if self._slot_keys[slot] == key or layer_idx not in self._layer_slabs:
             return
         rows = self._tile_rows_for(tile_idx)
-        host_src = self._host_slab(layer_idx, tile_idx)[:rows]
+        if layer_idx == self._resident_layer and tile_idx < self._resident_count and self._saved_stage_tiles:
+            source = self._saved_stage_tiles[tile_idx]
+        else:
+            source = self._host_slab(layer_idx, tile_idx)[:rows]
         self._slot_keys[slot] = key
         gpu_dst = self._gpu_stage[slot][:rows]
         if self.device.type != "cuda":
-            gpu_dst.copy_(host_src)
+            gpu_dst.copy_(source)
             return
         copy_stream = self.pool.copy_stream
         d2h_done = self._d2h_events.get(key)
@@ -518,15 +523,31 @@ class TileOffloadSession:
                 copy_stream.wait_event(d2h_done)
             if consumed is not None:
                 copy_stream.wait_event(consumed)
-            gpu_dst.copy_(host_src, non_blocking=True)
+            gpu_dst.copy_(source, non_blocking=True)
             h2d_ready.record(copy_stream)
         self._h2d_events[key] = h2d_ready
         self._last_restore[slot] = h2d_ready
 
+    def preserve_terminal_tiles(self) -> None:
+        """Give the stage-only tiles backing storage before a traversal can displace them."""
+        layer = self._resident_layer
+        if layer is None or self._saved_stage_tiles:
+            return
+        slots = range(self._resident_count)
+        stream = self.pool.copy_stream
+        with torch.cuda.stream(stream) if stream is not None else nullcontext():
+            if stream is not None:
+                for slot in slots:
+                    stream.wait_event(self._h2d_events[layer, slot])
+            self._saved_stage_tiles = tuple(self._gpu_stage[slot][: self._tile_rows_for(slot)].clone() for slot in slots)
+            if stream is not None:
+                # Restores share the copy stream. Replay writers on the compute stream wait on _last_restore.
+                self._last_restore[: self._resident_count] = [stream.record_event()] * self._resident_count
+
     def acquire_replay_slot(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
         """Take a slot for backward recomputation after any outstanding copy using it."""
         if self._resident_layer is not None and layer_idx < self._resident_layer:
-            self.release_layer(self._resident_layer)
+            self.preserve_terminal_tiles()
         slot = tile_idx & 1
         ready = self._last_restore[slot]
         if self.device.type == "cuda":
@@ -569,8 +590,7 @@ class TileOffloadSession:
     def prefetch_bwd_tile(self, layer_idx: int, tile_idx: int) -> None:
         """Queue the requested tile, including a first read after a partial backward."""
         if self._resident_layer is not None and layer_idx < self._resident_layer:
-            # A partial backward can start below the resident layer. A later traversal recomputes it.
-            self.release_layer(self._resident_layer)
+            self.preserve_terminal_tiles()
         self._enqueue_h2d(layer_idx, tile_idx)
 
     def acquire_bwd_tile(self, layer_idx: int, tile_idx: int, rows: int) -> torch.Tensor:
@@ -597,7 +617,7 @@ class TileOffloadSession:
     def prefetch_after_resident_tile(self, layer_idx: int, tile_idx: int) -> None:
         """Prefetch the next host-backed tile for ``tile_idx & 1`` after a device-resident partial tile."""
         if self._resident_layer is not None and layer_idx < self._resident_layer:
-            self.release_layer(self._resident_layer)
+            self.preserve_terminal_tiles()
         self._prefetch_next_for_slot(layer_idx, tile_idx)
 
     def _prefetch_next_for_slot(self, layer_idx: int, tile_idx: int, *, skip_same_layer: bool = False) -> None:
@@ -621,6 +641,7 @@ class TileOffloadSession:
         slabs = self._layer_slabs.pop(layer_idx, None)
         if layer_idx == self._resident_layer:
             self._resident_layer = None
+            self._saved_stage_tiles = ()
         if slabs is not None:
             for ti in range(self.n_tiles):
                 self._h2d_events.pop((layer_idx, ti), None)

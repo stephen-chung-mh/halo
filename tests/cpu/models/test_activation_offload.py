@@ -143,7 +143,7 @@ def test_terminal_tiles_preserve_backward_order_with_a_bounded_host_pool(tokens,
 
 
 @pytest.mark.parametrize("produce_last_layer", [False, True])
-def test_partial_backward_drops_the_skipped_resident_layer(produce_last_layer) -> None:
+def test_partial_backward_preserves_the_skipped_resident_layer_if_produced(produce_last_layer) -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     spec = {"tokens": 7, "tile_rows": 4, "cols": 3, "dtype": torch.float32, "max_host_bytes": 96}
     session = TileOffloadSession(pool, [0, 1], keep_terminal_tiles=True, **spec)
@@ -158,8 +158,15 @@ def test_partial_backward_drops_the_skipped_resident_layer(produce_last_layer) -
         tile = session.acquire_bwd_tile(0, index, min(7 - index * 4, 4))
         assert torch.all(tile == index)
         session.release_bwd_tile(0, index)
-    assert not session.has_layer(1)
     session.release_layer(0)
+    assert session.has_layer(1) == produce_last_layer
+    if produce_last_layer:
+        assert pool._stage_in_use
+        for index, rows in enumerate((4, 3)):
+            tile = session.acquire_bwd_tile(1, index, rows)
+            assert torch.all(tile == 10 + index)
+            session.release_bwd_tile(1, index)
+        session.release_layer(1)
     assert not pool._stage_in_use
 
 
@@ -355,11 +362,15 @@ def test_adjacent_layers_can_complete_a_chain_at_the_host_limit() -> None:
     for layer in (2, 3):
         assert session.replays_tile(0, layer) and not session.replays_tile(1, layer)
         session.acquire_replay_slot(layer, 0, 4).fill_(10 * layer)
-        assert not session.has_layer(4)
+        assert session.has_layer(4)
         session.release_bwd_tile(layer, 0)
         assert torch.all(session.acquire_bwd_tile(layer, 1, 3) == 10 * layer + 1)
         session.release_bwd_tile(layer, 1)
         session.release_layer(layer)
+    for tile, rows in enumerate((4, 3)):
+        assert torch.all(session.acquire_bwd_tile(4, tile, rows) == 40 + tile)
+        session.release_bwd_tile(4, tile)
+    session.release_layer(4)
     assert not pool._stage_in_use
 
 
