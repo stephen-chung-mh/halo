@@ -29,6 +29,7 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     Nvfp4DelayedPrequantPlan,
     nvfp4_bwd_enabled,
     nvfp4_emit_1d_block,
+    nvfp4_emit_1d_block_vec4,
     supports_nvfp4_adjoint,
 )
 from halo.kernels.lowp.quantization import E4M3_MAX
@@ -672,11 +673,6 @@ def _sandwich_bwd_1pass(
     dy_o_out_ptr,
     h_pre_drop_ptr,
     seed_ptr,
-    out_q_ptr,
-    out_sf_ptr,
-    ring_ptr,
-    out_s_glob_ptr,
-    step_ptr,
     stride_dh2,
     stride_row,
     stride_h_pre,
@@ -692,31 +688,9 @@ def _sandwich_bwd_1pass(
     EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
     RECOMPUTE_X_MID: tl.constexpr = False,
-    EMIT_NVFP4: tl.constexpr = False,
-    HEADROOM: tl.constexpr = 16.0,
-    K_SF_PAD: tl.constexpr = 4,
 ):
-    """Fused backward for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` (optional producer NVFP4)."""
+    """Fused backward for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` (supports inverted/recomputed residual)."""
     row = tl.program_id(0).to(tl.int64)
-    if EMIT_NVFP4:
-        step = tl.load(step_ptr) & 0x7FFFFFFF
-        read_idx = step % 3
-        write_idx = (step + 1) % 3
-        clear_idx = (step + 2) % 3
-        prev_amax_i32 = tl.load(ring_ptr + read_idx)
-        prev_amax = prev_amax_i32.to(tl.float32, bitcast=True)
-        is_valid = (prev_amax > 1e-9) & (prev_amax < 1e30)
-        # Grid-uniform predicated load/store on slot 3: 0 readers when valid, 0 writers when invalid.
-        fb_i32 = tl.load(ring_ptr + 3, mask=~is_valid, other=0)
-        fb_amax = fb_i32.to(tl.float32, bitcast=True)
-        fb_valid = (fb_amax > 1e-9) & (fb_amax < 1e30)
-        safe_amax = tl.where(is_valid, prev_amax, tl.where(fb_valid, fb_amax, 1.0))
-        s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
-        inv_s_glob = 1.0 / s_glob
-        if row == 0:
-            tl.store(out_s_glob_ptr, s_glob)
-            tl.store(ring_ptr + clear_idx, prev_amax_i32 & 0)
-            tl.store(ring_ptr + 3, prev_amax_i32, mask=is_valid)
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden
     off = row * stride_row + cols
@@ -767,17 +741,7 @@ def _sandwich_bwd_1pass(
     else:
         coeff_post = rstd_post * rstd_post * rstd_post * (tl.sum(dx_mid_w * y_o, axis=0) / hidden)
         dy_o = dx_mid_w * rstd_post - y_o * coeff_post
-    dy_o_dt = dy_o.to(dy_o_out_ptr.dtype.element_ty)
-    tl.store(dy_o_out_ptr + off, dy_o_dt, mask=mask)
-    if EMIT_NVFP4:
-        dy_q = tl.where(mask, dy_o_dt.to(tl.float32), 0.0)
-        row_max = nvfp4_emit_1d_block(
-            dy_q, row, 0, hidden, hidden, out_q_ptr, out_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, BLOCK
-        )
-        row_max_safe = tl.where((row_max == row_max) & (row_max < 1e30), row_max, 0.0)
-        row_max_i32 = row_max_safe.to(tl.int32, bitcast=True)
-        if row_max_i32 > tl.load(ring_ptr + write_idx, cache_modifier=".cg"):
-            tl.atomic_max(ring_ptr + write_idx, row_max_i32)
+    tl.store(dy_o_out_ptr + off, dy_o.to(dy_o_out_ptr.dtype.element_ty), mask=mask)
 
 
 def centered_rmsnorm_fwd(
@@ -1335,7 +1299,6 @@ def fused_sandwich_bwd(
     drop_p: float = 0.0,
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
-    nvfp4_plan: Nvfp4DelayedPrequantPlan | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(dx_mid, dy_o)`` for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` in one pass.
 
@@ -1343,17 +1306,13 @@ def fused_sandwich_bwd(
     derivative is recovered from ``(x_mid - x_in) / (1 + w_post)`` without storing ``y_o``.
     When ``recompute_x_mid=True``, ``x_mid`` carries ``x_in`` and ``x_mid`` is recomputed bit-identically in-register.
     When ``h_pre_drop_out`` is given (may alias ``dh2`` in place), also emits dropped ``pre_norm(x_mid)``.
-    When ``nvfp4_plan`` is given on Blackwell CUDA, also emits SWIZZLE_32_4_4 NVFP4 ``dy_o`` directly from registers.
     """
     if recompute_x_mid and from_residual:
         raise ValueError("recompute_x_mid and from_residual cannot both be True")
     rows, hidden = y_o.shape
     write_h_pre = h_pre_drop_out is not None
     has_drop_pre = write_h_pre and drop_p > 0.0
-    emit_nvfp4 = nvfp4_plan is not None
     if y_o.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
-        if emit_nvfp4 and hidden % 16 != 0:
-            raise ValueError("nvfp4_plan requires hidden % 16 == 0")
         dh2_c = dh2 if dh2.stride(1) == 1 else dh2.contiguous()
         dx_res_c = dx_res.contiguous()
         x_mid_c = x_mid.contiguous()
@@ -1362,16 +1321,6 @@ def fused_sandwich_bwd(
         dy_o = torch.empty_like(y_o_c)
         h_pre_arg = h_pre_drop_out if write_h_pre else y_o_c
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y_o.device)
-        if emit_nvfp4:
-            assert nvfp4_plan is not None
-            out_q_arg, out_sf_arg = nvfp4_plan.out_q, nvfp4_plan.out_sf
-            ring_arg, s_glob_arg, step_arg = nvfp4_plan.ring, nvfp4_plan.s_glob_buf, nvfp4_plan.step_ptr
-            headroom_v, k_sf_pad_v = float(nvfp4_plan.headroom), int(nvfp4_plan.k_sf_pad)
-        else:
-            out_q_arg = out_sf_arg = dy_o
-            ring_arg = step_arg = seed_ptr
-            s_glob_arg = rstd_post
-            headroom_v, k_sf_pad_v = 16.0, 4
         _sandwich_bwd_1pass[(rows,)](
             dh2_c,
             dx_res_c,
@@ -1385,11 +1334,6 @@ def fused_sandwich_bwd(
             dy_o,
             h_pre_arg,
             seed_ptr,
-            out_q_arg,
-            out_sf_arg,
-            ring_arg,
-            s_glob_arg,
-            step_arg,
             dh2_c.stride(0),
             y_o_c.stride(0),
             h_pre_arg.stride(0),
@@ -1405,14 +1349,9 @@ def fused_sandwich_bwd(
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             RECOMPUTE_X_MID=recompute_x_mid,
-            EMIT_NVFP4=emit_nvfp4,
-            HEADROOM=headroom_v,
-            K_SF_PAD=k_sf_pad_v,
             num_warps=(16 if hidden > 4096 else 8),
         )
         return dx_mid, dy_o
-    if emit_nvfp4:
-        raise ValueError("nvfp4_plan requires CUDA with hidden <= 8192")
     if recompute_x_mid:
         x_mid, _ = fused_post_norm_res_pre_norm_recompute(
             x_mid, y_o, w_post, rstd_post, w_pre, rstd_pre, write_h_next=False
@@ -2706,6 +2645,11 @@ def _swiglu_packed_bwd_colmajor_kernel(
     dgate_up_ptr,
     row_amax_ptr,
     seed_ptr,
+    out_q_ptr,
+    out_sf_ptr,
+    ring_ptr,
+    out_s_glob_ptr,
+    step_ptr,
     rows,
     stride_gu,
     stride_dy,
@@ -2722,12 +2666,35 @@ def _swiglu_packed_bwd_colmajor_kernel(
     EVEN_WIDTH: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    EMIT_NVFP4: tl.constexpr = False,
+    HEADROOM: tl.constexpr = 16.0,
+    K_SF_PAD: tl.constexpr = 4,
 ):
     col_blk = tl.program_id(0).to(tl.int64)
     row_blk = tl.program_id(1).to(tl.int64)
     col0 = col_blk * BLOCK_N
     cols = col0 + tl.arange(0, BLOCK_N)
     cmask = cols < inter_dim
+    if EMIT_NVFP4:
+        step = tl.load(step_ptr) & 0x7FFFFFFF
+        read_idx = step % 3
+        write_idx = (step + 1) % 3
+        clear_idx = (step + 2) % 3
+        prev_amax_i32 = tl.load(ring_ptr + read_idx)
+        prev_amax = prev_amax_i32.to(tl.float32, bitcast=True)
+        is_valid = (prev_amax > 1e-9) & (prev_amax < 1e30)
+        fb_i32 = tl.load(ring_ptr + 3, mask=~is_valid, other=0)
+        fb_amax = fb_i32.to(tl.float32, bitcast=True)
+        fb_valid = (fb_amax > 1e-9) & (fb_amax < 1e30)
+        safe_amax = tl.where(is_valid, prev_amax, tl.where(fb_valid, fb_amax, 1.0))
+        s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
+        inv_s_glob = 1.0 / s_glob
+        if col_blk == 0 and row_blk == 0:
+            tl.store(out_s_glob_ptr, s_glob)
+            tl.store(ring_ptr + clear_idx, prev_amax_i32 & 0)
+            tl.store(ring_ptr + 3, prev_amax_i32, mask=is_valid)
+        cta_max = tl.full((), 0.0, dtype=tl.float32)
+        total_k = 2 * inter_dim
     seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if (WRITE_SWIGLU_INPLACE and HAS_DROPOUT) else tl.full((), 0, tl.uint32)
     out_dt = dgate_up_ptr.dtype.element_ty
     for r_i in tl.static_range(0, BLOCK_M):
@@ -2742,6 +2709,26 @@ def _swiglu_packed_bwd_colmajor_kernel(
             dg_dt = (dy * u * sig * (1.0 + g * (1.0 - sig))).to(out_dt)
             tl.store(dgate_up_ptr + row * stride_dgu + cols, dg_dt, mask=cmask)
             tl.store(dgate_up_ptr + row * stride_dgu + inter_dim + cols, du_dt, mask=cmask)
+            if EMIT_NVFP4:
+                dg_q = tl.where(cmask, dg_dt.to(tl.float32), 0.0)
+                du_q = tl.where(cmask, du_dt.to(tl.float32), 0.0)
+                mg = nvfp4_emit_1d_block_vec4(
+                    dg_q, row, col0, inter_dim, total_k, out_q_ptr, out_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, BLOCK_N
+                )
+                mu = nvfp4_emit_1d_block_vec4(
+                    du_q,
+                    row,
+                    inter_dim + col0,
+                    total_k,
+                    total_k,
+                    out_q_ptr,
+                    out_sf_ptr,
+                    s_glob,
+                    inv_s_glob,
+                    K_SF_PAD,
+                    BLOCK_N,
+                )
+                cta_max = tl.maximum(cta_max, tl.maximum(mg, mu))
             if EMIT_AMAX:
                 rmax = tl.maximum(
                     tl.max(tl.where(cmask, tl.abs(dg_dt.to(tl.float32)), 0.0), axis=0),
@@ -2765,6 +2752,11 @@ def _swiglu_packed_bwd_colmajor_kernel(
                     )
                     sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
                 tl.store(dy_ptr + row * stride_dy + cols, sw, mask=cmask)
+    if EMIT_NVFP4:
+        cta_max_safe = tl.where((cta_max == cta_max) & (cta_max < 1e30), cta_max, 0.0)
+        cta_max_i32 = cta_max_safe.to(tl.int32, bitcast=True)
+        if cta_max_i32 > tl.load(ring_ptr + write_idx, cache_modifier=".cg"):
+            tl.atomic_max(ring_ptr + write_idx, cta_max_i32)
 
 
 def fused_swiglu_packed_bwd_with_out(
@@ -2777,10 +2769,12 @@ def fused_swiglu_packed_bwd_with_out(
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
     row_amax_out: torch.Tensor | None = None,
+    nvfp4_plan: Nvfp4DelayedPrequantPlan | None = None,
 ) -> torch.Tensor:
     """Computes ``d_gate_up [T, 2*I]`` from packed ``gate_up`` (optionally overwriting ``gate_up`` in place) and
     optionally overwrites ``d_swiglu`` in place with recomputed ``silu(gate) * up`` (optionally ``fmix32``-dropped).
-    When ``row_amax_out`` (``int32[T]``) is provided, populates per-row ``absmax(d_gate_up)`` bit-cast to int32."""
+    When ``row_amax_out`` (``int32[T]``) is provided, populates per-row ``absmax(d_gate_up)`` bit-cast to int32.
+    When ``nvfp4_plan`` is provided on Blackwell CUDA, emits ``SWIZZLE_32_4_4`` NVFP4 ``d_gate_up`` from registers."""
     rows, two_i = gate_up.shape
     inter = two_i // 2
     d_gate_up = gate_up if inplace_gate_up else torch.empty_like(gate_up)
@@ -2788,6 +2782,9 @@ def fused_swiglu_packed_bwd_with_out(
         if row_amax_out is not None:
             row_amax_out.zero_()
         return d_gate_up
+    emit_nvfp4 = nvfp4_plan is not None
+    if emit_nvfp4 and not (gate_up.is_cuda and rows >= 16 and rows % 16 == 0 and inter >= 4096 and inter % 64 == 0):
+        raise ValueError("nvfp4_plan requires CUDA with 16-aligned rows >= 16 and 64-aligned inter >= 4096")
     has_drop = write_swiglu_inplace and drop_p > 0.0
     if gate_up.is_cuda:
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, gate_up.device)
@@ -2798,12 +2795,27 @@ def fused_swiglu_packed_bwd_with_out(
                 amax_arg = row_amax_out
             else:
                 amax_arg = seed_ptr
+            if emit_nvfp4:
+                assert nvfp4_plan is not None
+                out_q_arg, out_sf_arg = nvfp4_plan.out_q, nvfp4_plan.out_sf
+                ring_arg, s_glob_arg, step_arg = nvfp4_plan.ring, nvfp4_plan.s_glob_buf, nvfp4_plan.step_ptr
+                headroom_v, k_sf_pad_v = float(nvfp4_plan.headroom), int(nvfp4_plan.k_sf_pad)
+            else:
+                out_q_arg = out_sf_arg = d_gate_up
+                ring_arg = step_arg = seed_ptr
+                s_glob_arg = d_gate_up
+                headroom_v, k_sf_pad_v = 16.0, 4
             _swiglu_packed_bwd_colmajor_kernel[(triton.cdiv(inter, 1024), triton.cdiv(rows, 4))](
                 gate_up,
                 d_swiglu,
                 d_gate_up,
                 amax_arg,
                 seed_ptr,
+                out_q_arg,
+                out_sf_arg,
+                ring_arg,
+                s_glob_arg,
+                step_arg,
                 rows,
                 gate_up.stride(0),
                 d_swiglu.stride(0),
@@ -2820,6 +2832,9 @@ def fused_swiglu_packed_bwd_with_out(
                 EVEN_WIDTH=(inter % 2 == 0),
                 BLOCK_N=1024,
                 BLOCK_M=4,
+                EMIT_NVFP4=emit_nvfp4,
+                HEADROOM=headroom_v,
+                K_SF_PAD=k_sf_pad_v,
                 num_warps=4,
             )
             return d_gate_up
@@ -3001,13 +3016,23 @@ def warm_muse_glimmer_kernels(
         )
         centered_rmsnorm_bwd_dx(x, x, w, rstd16, nvfp4_plan=plan16)
         centered_rmsnorm_bwd_dx(x, x, w, rstd16, residual=x, nvfp4_plan=plan16)
-        seed_dev_nv = torch.ones((), device=device, dtype=torch.int32)
-        fused_sandwich_bwd(x, x, x, x, w, rstd16, w, rstd16, nvfp4_plan=plan16)
-        for sd in (1, seed_dev_nv):
-            fused_sandwich_bwd(
-                x, x, x, x, w, rstd16, w, rstd16,
-                h_pre_drop_out=torch.empty_like(x), drop_p=0.05, drop_seed=sd, nvfp4_plan=plan16,
+        if inter >= 4096 and inter % 64 == 0:
+            k_sf_gu = ((2 * inter // 16 + 3) // 4) * 4
+            plan_gu16 = Nvfp4DelayedPrequantPlan(
+                out_q=torch.empty((16, inter), device=device, dtype=torch.uint8),
+                out_sf=torch.zeros((128, k_sf_gu), device=device, dtype=torch.float8_e4m3fn),
+                ring=torch.zeros((4,), device=device, dtype=torch.int32),
+                s_glob_buf=torch.empty((), device=device, dtype=torch.float32),
+                step_ptr=torch.zeros((1,), device=device, dtype=torch.int32),
+                k_sf_pad=k_sf_gu,
+                headroom=16.0,
+                advance_step=False,
             )
+            seed_dev_nv = torch.ones((), device=device, dtype=torch.int32)
+            for sd in (1, seed_dev_nv):
+                fused_swiglu_packed_bwd_with_out(
+                    gu, dy, write_swiglu_inplace=True, drop_p=0.05, drop_seed=sd, nvfp4_plan=plan_gu16
+                )
     fp8_active = frozen_fp8_mode() != "off"
     fp8_be = frozen_fp8_backend(device) if fp8_active else None
     if fp8_be in ("deepgemm", "mxfp8") and hidden_size <= _MAX_SINGLE_PASS_HIDDEN and hidden_size % 128 == 0:
@@ -3015,7 +3040,7 @@ def warm_muse_glimmer_kernels(
         q16 = torch.empty((16, hidden_size), device=device, dtype=torch.float8_e4m3fn)
         x_drop16 = torch.empty_like(x)
         if fp8_be == "mxfp8":
-            for nw in (2, 4):
+            for nw in (2, 16):
                 for sd in (1, seed_dev):
                     fused_post_norm_res_pre_norm_fp8_fwd(
                         x, y, w, 1e-6, w, 1e-6, write_x_mid=True, q_out=q16,

@@ -1875,6 +1875,8 @@ def _mlp_tiled_backward(
         d_hd_t = d_hd_all[t0:t1]
         _add_dropped_mm_(d_sw_t, d_hd_t, lc.a_d, binding.drop_d, seed_d, base_row=t0)
         dgu_amax_t: torch.Tensor | None = None
+        gu_nvfp4_entry = binding.fp8.nvfp4_gu if binding.fp8 is not None else None
+        gu_nvfp4_plan = None
         if gu_t.dtype == torch.uint8:
             if _can_hopper_regime3_swiglu_bwd(binding, rows, 2 * inter, h2.device, dt):
                 dgu_amax_t = torch.empty((rows,), device=h2.device, dtype=torch.int32)
@@ -1888,7 +1890,9 @@ def _mlp_tiled_backward(
                 row_amax_out=dgu_amax_t,
             )
         else:
-            if _can_hopper_regime3_swiglu_bwd(binding, rows, 2 * inter, h2.device, dt):
+            if h2.is_cuda and inter >= 4096 and inter % 64 == 0:
+                gu_nvfp4_plan = prepare_nvfp4_delayed_prequant(gu_nvfp4_entry, rows, role="gu", device=h2.device)
+            if gu_nvfp4_plan is None and _can_hopper_regime3_swiglu_bwd(binding, rows, 2 * inter, h2.device, dt):
                 dgu_amax_t = torch.empty((rows,), device=h2.device, dtype=torch.int32)
             d_gu_t = fused_swiglu_packed_bwd_with_out(
                 gu_t,
@@ -1899,6 +1903,7 @@ def _mlp_tiled_backward(
                 drop_seed=seed_d,
                 base_row=t0,
                 row_amax_out=dgu_amax_t,
+                nvfp4_plan=gu_nvfp4_plan,
             )
         sw_t = d_sw_t
         del d_sw_t
@@ -1921,7 +1926,10 @@ def _mlp_tiled_backward(
         del d_hd_t, sw_t
 
         dh2_t = d_h2[t0:t1]
-        if dgu_amax_t is not None:
+        if gu_nvfp4_plan is not None and gu_nvfp4_entry is not None:
+            nvfp4_frozen_bwd_mm_prequant(gu_nvfp4_plan, gu_nvfp4_entry, dtype=dt, out=dh2_t)
+            del gu_nvfp4_plan
+        elif dgu_amax_t is not None:
             _hopper_regime3_gu_bwd(d_gu_t, dgu_amax_t, binding, out=dh2_t)
             del dgu_amax_t
         else:
@@ -2998,6 +3006,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 or torch.cuda.get_device_properties(gate_up.device).total_memory < _LARGE_VRAM_BYTES
             )
             dgu_amax: torch.Tensor | None = None
+            gu_nvfp4_entry = binding.fp8.nvfp4_gu if binding.fp8 is not None else None
+            gu_nvfp4_plan = None
             if pack_derivatives:
                 d_y_down = centered_rmsnorm_bwd_dx(
                     dx_out, down_state, post_ff_weight, rstd_post_ff, residual=x_mid if ctx.invert_post_ff else None
@@ -3026,7 +3036,13 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 del down_state, rstd_post_ff, grad_out
                 d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
                 _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
-                if _can_hopper_regime3_swiglu_bwd(binding, tokens, 2 * inter, d_swiglu.device, dt):
+                if d_swiglu.is_cuda and inter >= 4096 and inter % 64 == 0:
+                    gu_nvfp4_plan = prepare_nvfp4_delayed_prequant(
+                        gu_nvfp4_entry, tokens, role="gu", device=d_swiglu.device
+                    )
+                if gu_nvfp4_plan is None and _can_hopper_regime3_swiglu_bwd(
+                    binding, tokens, 2 * inter, d_swiglu.device, dt
+                ):
                     dgu_amax = torch.empty((tokens,), device=d_swiglu.device, dtype=torch.int32)
                 d_gate_up = fused_swiglu_packed_bwd_with_out(
                     gate_up,
@@ -3036,6 +3052,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                     drop_p=binding.drop_d,
                     drop_seed=seed_d,
                     row_amax_out=dgu_amax,
+                    nvfp4_plan=gu_nvfp4_plan,
                 )
                 if h_d is None:
                     h_d = torch.mm(d_swiglu, lc.a_d.t())
@@ -3058,6 +3075,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 d_h2 = d_h2_aug[:, :hidden]
                 dh_gu = d_h2_aug[:, hidden:]
                 del d_h2_aug
+            elif gu_nvfp4_plan is not None and gu_nvfp4_entry is not None:
+                d_h2 = nvfp4_frozen_bwd_mm_prequant(gu_nvfp4_plan, gu_nvfp4_entry, dtype=dt)
+                del gu_nvfp4_plan
+                dh_gu = None
             elif dgu_amax is not None:
                 d_h2 = _hopper_regime3_gu_bwd(d_gate_up, dgu_amax, binding)
                 del dgu_amax
@@ -3183,12 +3204,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff, write_h_next=False
             )
         x_mid_arg = x_2d if recomp_xmid_fused else x_mid
-        o_nvfp4_entry = binding.fp8.nvfp4_o if binding.fp8 is not None else None
-        o_nvfp4_plan = (
-            prepare_nvfp4_delayed_prequant(o_nvfp4_entry, tokens, role="o", device=d_h2.device)
-            if (hidden <= 8192 and d_h2.is_cuda)
-            else None
-        )
         if deferred_dh_gu is not None:
             dh_gu_def, r_g_def = deferred_dh_gu
             d_x_mid, d_y_o = fused_sandwich_bwd(
@@ -3204,7 +3219,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 h_pre_drop_out=d_h2,
                 drop_p=binding.drop_gu,
                 drop_seed=seed_g,
-                nvfp4_plan=o_nvfp4_plan,
             )
             da_gu_dt = a_g.dtype if a_g.dtype == a_u.dtype else torch.float32
             d_a_gu = _mm_to_dtype(dh_gu_def.t(), d_h2, da_gu_dt)
@@ -3222,7 +3236,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 binding.w_post_attn,
                 rstd_post_attn,
                 recompute_x_mid=recomp_xmid_fused,
-                nvfp4_plan=o_nvfp4_plan,
             )
         del d_h2, x_mid, y_o, rstd_pre_ff, rstd_post_attn
 
@@ -3243,10 +3256,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             d_gated = d_gated_aug[:, :q_cols]
             d_h_o = d_gated_aug[:, q_cols:]
             del d_gated_aug
-        elif o_nvfp4_plan is not None and o_nvfp4_entry is not None:
-            d_gated = nvfp4_frozen_bwd_mm_prequant(o_nvfp4_plan, o_nvfp4_entry, dtype=dt)
-            del o_nvfp4_plan
-            d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
         else:
             d_gated = _base_mm_nn(d_y_o, binding.w_o, binding.fp8, "o")
             d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
@@ -3990,9 +3999,15 @@ def _static_bwd_layer(
     )
     d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
     _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
+    gu_nvfp4_entry = binding.fp8.nvfp4_gu if binding.fp8 is not None else None
+    gu_nvfp4_plan = (
+        prepare_nvfp4_delayed_prequant(gu_nvfp4_entry, tokens, role="gu", device=grad_out.device)
+        if (inter >= 4096 and inter % 64 == 0 and grad_out.is_cuda)
+        else None
+    )
     dgu_amax: torch.Tensor | None = (
         torch.empty((tokens,), device=grad_out.device, dtype=torch.int32)
-        if _can_hopper_regime3_swiglu_bwd(binding, tokens, 2 * inter, grad_out.device, dt)
+        if (gu_nvfp4_plan is None and _can_hopper_regime3_swiglu_bwd(binding, tokens, 2 * inter, grad_out.device, dt))
         else None
     )
     d_gate_up = fused_swiglu_packed_bwd_with_out(
@@ -4003,6 +4018,7 @@ def _static_bwd_layer(
         drop_p=binding.drop_d,
         drop_seed=seed_d,
         row_amax_out=dgu_amax,
+        nvfp4_plan=gu_nvfp4_plan,
     )
 
     keep_until_join: list[torch.Tensor] = []
@@ -4048,7 +4064,10 @@ def _static_bwd_layer(
         d_h2 = d_h2_aug[:, :hidden]
         dh_gu = d_h2_aug[:, hidden:]
     else:
-        if dgu_amax is not None:
+        if gu_nvfp4_plan is not None and gu_nvfp4_entry is not None:
+            d_h2 = nvfp4_frozen_bwd_mm_prequant(gu_nvfp4_plan, gu_nvfp4_entry, dtype=dt)
+            del gu_nvfp4_plan
+        elif dgu_amax is not None:
             d_h2 = _hopper_regime3_gu_bwd(d_gate_up, dgu_amax, binding)
             del dgu_amax
         else:
@@ -4084,13 +4103,7 @@ def _static_bwd_layer(
     _dispatch_dw(_run_db_gu, d_gate_up)
     _add_dropped_mm_(d_h2, dh_gu, lc.a_gu_cat, binding.drop_gu, seed_gu)
 
-    # 2. Sandwich backward with in-place h2_drop + optional producer NVFP4 for o_proj
-    o_nvfp4_entry = binding.fp8.nvfp4_o if binding.fp8 is not None else None
-    o_nvfp4_plan = (
-        prepare_nvfp4_delayed_prequant(o_nvfp4_entry, tokens, role="o", device=d_h2.device)
-        if (hidden <= 8192 and d_h2.is_cuda)
-        else None
-    )
+    # 2. Sandwich backward with in-place h2_drop
     d_x_mid, d_y_o = fused_sandwich_bwd(
         d_h2,
         dx_out,
@@ -4103,7 +4116,6 @@ def _static_bwd_layer(
         h_pre_drop_out=d_h2,
         drop_p=binding.drop_gu,
         drop_seed=seed_gu,
-        nvfp4_plan=o_nvfp4_plan,
     )
 
     def _run_da_gu() -> None:
@@ -4128,10 +4140,6 @@ def _static_bwd_layer(
         d_gated_aug = torch.mm(d_y_o, lc.w_o_aug)
         d_gated = d_gated_aug[:, :q_cols]
         d_h_o = d_gated_aug[:, q_cols:]
-    elif o_nvfp4_plan is not None and o_nvfp4_entry is not None:
-        d_gated = nvfp4_frozen_bwd_mm_prequant(o_nvfp4_plan, o_nvfp4_entry, dtype=dt)
-        del o_nvfp4_plan
-        d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
     else:
         d_gated = _base_mm_nn(d_y_o, binding.w_o, binding.fp8, "o")
         d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
@@ -4431,14 +4439,22 @@ def _build_text_model_forward(original):
         tokens = batch * seq_len
         graph_cache: StaticDecoderGraphCache | None = getattr(self, "_halo_static_graph_cache", None)
         # Free any mismatched graph pool before regrowing shadowed BF16 weights on shape/mode changes.
+        has_fp8_shadows = any(getattr(lyr, _FP8_SHADOW_ATTR, None) is not None for lyr in layers)
         if (
             graph_cache is not None
             and graph_cache._graph is not None
             and graph_cache._key is not None
-            and (graph_cache._key[0] != batch or graph_cache._key[1] != seq_len or fp8_mode == "off")
+            and (
+                graph_cache._key[0] != batch
+                or graph_cache._key[1] != seq_len
+                or (
+                    fp8_mode == "off"
+                    and (has_fp8_shadows or (len(graph_cache._key) > 8 and graph_cache._key[8][0] != "off"))
+                )
+            )
         ):
             graph_cache.clear()
-        if fp8_mode != "off" or any(getattr(lyr, _FP8_SHADOW_ATTR, None) is not None for lyr in layers):
+        if fp8_mode != "off" or has_fp8_shadows:
             bindings = _attach_frozen_fp8_packs(
                 layers, bindings, mode=fp8_mode, tokens=tokens, device=hidden_states.device
             )

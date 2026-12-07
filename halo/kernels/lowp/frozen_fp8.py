@@ -1149,6 +1149,7 @@ def fused_post_norm_res_pre_norm_fp8_fwd(
     if (
         is_mx
         and write_x_mid
+        and (rows >= 2048 or _num_warps == 2)
         and hidden >= 1024
         and hidden % 512 == 0
         and residual.stride(0) == y.stride(0) == x_mid.stride(0)
@@ -1183,10 +1184,11 @@ def fused_post_norm_res_pre_norm_fp8_fwd(
             HIDDEN=hidden,
             FLOOR=floor,
             FMAX=E4M3_MAX,
-            num_warps=(_num_warps if _num_warps is not None else (4 if rows <= 1024 else 2)),
+            num_warps=(_num_warps if _num_warps is not None else 2),
         )
         return x_mid, q, sf_ret, rstd_post, rstd_pre
     n_blks = max(4, triton.next_power_of_2(triton.cdiv(hidden, 128)))
+    one_pass_warps = _num_warps if _num_warps is not None else (16 if (is_mx and hidden > 4096) else 8)
     _post_norm_res_pre_norm_fp8_fwd_1pass[(rows,)](
         residual,
         y,
@@ -1220,7 +1222,7 @@ def fused_post_norm_res_pre_norm_fp8_fwd(
         N_BLKS=n_blks,
         FLOOR=floor,
         FMAX=E4M3_MAX,
-        num_warps=8,
+        num_warps=one_pass_warps,
     )
     return (x_mid if write_x_mid else None), q, sf_ret, rstd_post, rstd_pre
 

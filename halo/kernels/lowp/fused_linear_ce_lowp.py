@@ -19,6 +19,7 @@ from halo.env import env_str
 from halo.kernels.lowp.frozen_fp8 import (
     FrozenFP8Weight,
     _deep_gemm_dense,
+    _mxfp8_mm_nt,
     _ue8m0_exp_and_inv,
     frozen_fp8_backend,
     frozen_fp8_mm_nt,
@@ -299,12 +300,16 @@ def resolve_lowp_head_plan(
         else:
             return None
 
-    # Use unpadded MXFP8 forward on SM100 when active, keeping shared DeepGEMM backward (2-spike 1x128).
+    # Use native unpadded MXFP8 1x32 for both forward and 2-spike backward on SM100 when vocab % 32 == 0.
     fwd_fp8_backend = fp8_backend
-    bwd_fp8_backend = "deepgemm" if (fp8_backend == "mxfp8" and _deep_gemm_dense() is not None) else fp8_backend
-    if bwd_fp8_backend == "mxfp8":
-        # 2-spike CE backward kernel emits 1x128 (deepgemm) or rowwise (scaled_mm).
-        bwd_fp8_backend = "scaled_mm" if hasattr(torch, "_scaled_mm") else None
+    if fp8_backend == "mxfp8" and vocab_size >= 32 and vocab_size % 32 == 0:
+        bwd_fp8_backend: str | None = "mxfp8"
+    elif fp8_backend == "mxfp8":
+        bwd_fp8_backend = "deepgemm" if _deep_gemm_dense() is not None else (
+            "scaled_mm" if hasattr(torch, "_scaled_mm") else None
+        )
+    else:
+        bwd_fp8_backend = fp8_backend
 
     def _can_shape(be: str | None) -> bool:
         if be is None:
@@ -768,6 +773,170 @@ def _ce_2spike_fp8_1x128_kernel(
 
 
 @triton.jit(do_not_specialize=["inv_denom_scalar"])
+def _ce_2spike_mxfp8_1x32_kernel(
+    logits_ptr,
+    bias_ptr,
+    targets_ptr,
+    losses_ptr,
+    correct_ptr,
+    inv_denom_ptr,
+    inv_denom_scalar,
+    out_q_ptr,
+    out_sf_i32_ptr,
+    c_target_ptr,
+    argmax_idx_ptr,
+    c_argmax_ptr,
+    stride_row,
+    vocab_size,
+    k_sf_pad_q,
+    logit_scale,
+    softcap,
+    inv_softcap,
+    HAS_BIAS: tl.constexpr,
+    HAS_LOGIT_SCALE: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
+    HAS_INV_DENOM_PTR: tl.constexpr,
+    USE_FAST_PTX: tl.constexpr,
+    RETURN_ACC: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Online softmax + 2-spike excision + fused Pass-2 Blackwell MXFP8 1x32 SWIZZLE_32_4_4 emission."""
+    row = tl.program_id(0).to(tl.int64)
+    row_offset = row * stride_row
+    target_idx = tl.load(targets_ptr + row).to(tl.int64)
+    valid_t = (target_idx >= 0) & (target_idx < vocab_size)
+
+    raw_t = tl.load(logits_ptr + row_offset + target_idx, mask=valid_t, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        raw_t += tl.load(bias_ptr + target_idx, mask=valid_t, other=0.0).to(tl.float32)
+    if HAS_LOGIT_SCALE:
+        raw_t = raw_t * logit_scale
+    if HAS_SOFTCAP:
+        t_t = libdevice.tanh(raw_t * inv_softcap)
+        z_t = softcap * t_t
+    else:
+        t_t = 0.0
+        z_t = raw_t
+
+    row_max = -float("inf")
+    row_sum = 0.0
+    best_val = -float("inf")
+    best_idx = tl.full((), 0, dtype=tl.int64)
+
+    for v_start in range(0, vocab_size, BLOCK_V):
+        cols = v_start + tl.arange(0, BLOCK_V)
+        mask = cols < vocab_size
+        raw = tl.load(logits_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_BIAS:
+            raw += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_LOGIT_SCALE:
+            raw = raw * logit_scale
+        if HAS_SOFTCAP:
+            arg = raw * inv_softcap
+            if USE_FAST_PTX:
+                tv = tl.inline_asm_elementwise(
+                    "tanh.approx.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
+                )
+            else:
+                tv = libdevice.tanh(arg)
+            z = softcap * tv
+        else:
+            z = raw
+        z_masked = tl.where(mask, z, -float("inf"))
+        b_max = tl.max(z_masked, axis=0)
+        new_max = tl.maximum(row_max, b_max)
+        if USE_FAST_PTX:
+            row_sum = row_sum * tl.math.exp2((row_max - new_max) * 1.4426950408889634) + tl.sum(
+                tl.where(mask, tl.math.exp2((z_masked - new_max) * 1.4426950408889634), 0.0), axis=0
+            )
+        else:
+            row_sum = row_sum * tl.exp(row_max - new_max) + tl.sum(
+                tl.where(mask, tl.exp(z_masked - new_max), 0.0), axis=0
+            )
+        row_max = new_max
+        block_argmax = v_start + tl.argmax(z_masked, axis=0).to(tl.int64)
+        take = b_max > best_val
+        best_val = tl.where(take, b_max, best_val)
+        best_idx = tl.where(take, block_argmax, best_idx)
+
+    lse = row_max + tl.log(row_sum)
+    tl.store(losses_ptr + row, tl.where(valid_t, lse - z_t, 0.0))
+    if RETURN_ACC:
+        tl.store(correct_ptr + row, (valid_t & (best_idx == target_idx)).to(tl.int32))
+
+    inv_denom = tl.load(inv_denom_ptr).to(tl.float32) if HAS_INV_DENOM_PTR else inv_denom_scalar
+    eff_scale = tl.where(valid_t, inv_denom, 0.0)
+    p_t = tl.exp(z_t - lse)
+    g_t = eff_scale * (1.0 - t_t * t_t if HAS_SOFTCAP else 1.0) * (logit_scale if HAS_LOGIT_SCALE else 1.0)
+    tl.store(c_target_ptr + row, tl.where(valid_t, -(1.0 - p_t) * g_t, 0.0))
+
+    is_wrong = valid_t & (best_idx != target_idx)
+    raw_a = tl.load(logits_ptr + row_offset + best_idx, mask=is_wrong, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        raw_a += tl.load(bias_ptr + best_idx, mask=is_wrong, other=0.0).to(tl.float32)
+    if HAS_LOGIT_SCALE:
+        raw_a = raw_a * logit_scale
+    if HAS_SOFTCAP:
+        t_a = libdevice.tanh(raw_a * inv_softcap)
+        z_a = softcap * t_a
+    else:
+        t_a = 0.0
+        z_a = raw_a
+    p_a = tl.exp(z_a - lse)
+    g_a = eff_scale * (1.0 - t_a * t_a if HAS_SOFTCAP else 1.0) * (logit_scale if HAS_LOGIT_SCALE else 1.0)
+    tl.store(argmax_idx_ptr + row, best_idx)
+    tl.store(c_argmax_ptr + row, tl.where(is_wrong, p_a * g_a, 0.0))
+
+    m_tile = row // 128
+    m_sub = (row % 128) // 32
+    m_in32 = row % 32
+    sf_row_base = (m_tile * k_sf_pad_q) * 128 + m_in32 * 4 + m_sub
+    N_Q128: tl.constexpr = BLOCK_V // 128
+    n_blk_total = vocab_size // 32
+    for v_start in range(0, vocab_size, BLOCK_V):
+        cols = v_start + tl.arange(0, BLOCK_V)
+        in_v = cols < vocab_size
+        raw = tl.load(logits_ptr + row_offset + cols, mask=in_v, other=0.0).to(tl.float32)
+        if HAS_BIAS:
+            raw += tl.load(bias_ptr + cols, mask=in_v, other=0.0).to(tl.float32)
+        if HAS_LOGIT_SCALE:
+            raw = raw * logit_scale
+        if HAS_SOFTCAP:
+            arg = raw * inv_softcap
+            if USE_FAST_PTX:
+                tv = tl.inline_asm_elementwise(
+                    "tanh.approx.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
+                )
+            else:
+                tv = libdevice.tanh(arg)
+            z = softcap * tv
+        else:
+            tv = 0.0
+            z = raw
+        p = tl.math.exp2((z - lse) * 1.4426950408889634) if USE_FAST_PTX else tl.exp(z - lse)
+        c64 = cols.to(tl.int64)
+        is_spike = (c64 == target_idx) | (c64 == best_idx)
+        dz = tl.where(in_v & (~is_spike), p * eff_scale, 0.0)
+        if HAS_SOFTCAP:
+            dz = dz * (1.0 - tv * tv)
+        if HAS_LOGIT_SCALE:
+            dz = dz * logit_scale
+
+        dz_3d = tl.reshape(dz, (N_Q128, 4, 32))
+        exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(dz_3d), axis=2), 0.0, 448.0)
+        q_1d = tl.reshape((dz_3d * inv[:, :, None]).to(tl.float8e4nv), (BLOCK_V,))
+        tl.store(out_q_ptr + row * vocab_size + cols, q_1d, mask=in_v)
+
+        g_tiles = (v_start // 128) + tl.arange(0, N_Q128)
+        blk_idx = g_tiles[:, None] * 4 + tl.arange(0, 4)[None, :]
+        exp_u32 = tl.where(blk_idx < n_blk_total, (exp & 0xFF).to(tl.uint32), 0)
+        even, odd = tl.split(tl.reshape(exp_u32, (N_Q128, 2, 2)))
+        lo16, hi16 = tl.split(even | (odd << 8))
+        sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
+        tl.store(out_sf_i32_ptr + sf_row_base + g_tiles.to(tl.int64) * 128, sf_word, mask=g_tiles < k_sf_pad_q)
+
+
+@triton.jit(do_not_specialize=["inv_denom_scalar"])
 def _ce_2spike_fp8_rowwise_kernel(
     logits_ptr,
     bias_ptr,
@@ -1075,6 +1244,44 @@ def lowp_head_ce_and_bwd_chunk(
             dx_c = dx_out
         else:
             dx_c = dx_res
+    elif plan.bwd_backend == "mxfp8" and plan.fp8_bwd is not None:
+        assert plan.fp8_bwd.data_nn is not None and plan.fp8_bwd.sf_nn is not None
+        m_pad = _round_up(m, 128)
+        k_sf_pad = _round_up(vocab_size // 32, 4)
+        q_mx = torch.empty((m, vocab_size), device=device, dtype=torch.float8_e4m3fn)
+        sf_mx = torch.zeros((m_pad, k_sf_pad), device=device, dtype=torch.uint8)
+        _ce_2spike_mxfp8_1x32_kernel[(m,)](
+            logits_c,
+            bias_arg,
+            y_c,
+            losses_c,
+            correct_c,
+            inv_denom_arg,
+            inv_denom_scalar,
+            q_mx,
+            sf_mx.view(torch.int32),
+            c_target,
+            argmax_idx,
+            c_argmax,
+            logits_c.stride(0),
+            vocab_size,
+            k_sf_pad // 4,
+            l_scale,
+            s_cap,
+            inv_cap,
+            HAS_BIAS=has_bias,
+            HAS_LOGIT_SCALE=has_scale,
+            HAS_SOFTCAP=has_cap,
+            HAS_INV_DENOM_PTR=has_inv_denom_ptr,
+            USE_FAST_PTX=use_fast_ptx,
+            RETURN_ACC=return_acc,
+            BLOCK_V=block_v,
+            num_warps=8,
+        )
+        dx_c = _mxfp8_mm_nt(
+            q_mx, sf_mx.view(torch.float8_e8m0fnu), plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn, out=dx_out
+        )
+        del q_mx, sf_mx
     elif plan.bwd_backend == "deepgemm" and plan.fp8_bwd is not None:
         dg = _deep_gemm_dense()
         v_pad = plan.vocab_pad128

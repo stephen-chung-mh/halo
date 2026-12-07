@@ -586,6 +586,56 @@ def nvfp4_emit_1d_block(
     return blk_max
 
 
+@triton.jit
+def nvfp4_emit_1d_block_vec4(
+    vals_f32,
+    row,
+    col_start,
+    col_end,
+    total_k,
+    out_q_ptr,
+    out_sf_ptr,
+    s_glob,
+    inv_s_glob,
+    K_SF_PAD: tl.constexpr,
+    N_ELEM: tl.constexpr,
+):
+    """Quantize a 1D ``[N_ELEM]`` float32 block (``N_ELEM % 64 == 0``, ``col_start % 64 == 0``) to NVFP4 nibbles +
+    vectorized 4-byte ``SWIZZLE_32_4_4`` FP8 scale quads."""
+    N_GRP: tl.constexpr = N_ELEM // 16
+    N_QUAD: tl.constexpr = N_ELEM // 64
+    x_e, x_o = tl.split(tl.reshape(vals_f32, (N_GRP, 8, 2)))
+    g_max_raw = tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1))
+    blk_max = tl.max(g_max_raw, axis=0)
+    g_max = tl.maximum(g_max_raw, 1e-12)
+    s_f8 = tl.minimum((g_max * (1.0 / 6.0)) * inv_s_glob, 448.0).to(tl.float8e4nv)
+    inv_eff_s = (1.0 / tl.maximum(s_f8.to(tl.float32) * s_glob, 1e-12))[:, None]
+
+    packed_u32 = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; cvt.u32.u8 $0, tmp; }",
+        constraints="=r,f,f",
+        args=[x_e * inv_eff_s, x_o * inv_eff_s],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    packed_1d = tl.reshape(packed_u32.to(tl.uint8), (N_GRP * 8,))
+    qk_offs = (col_start // 2) + tl.arange(0, N_GRP * 8)
+    tl.store(out_q_ptr + row * (total_k // 2) + qk_offs, packed_1d, mask=qk_offs < (col_end // 2))
+
+    m_tile = row // 128
+    m_quad = (row % 128) // 32
+    m_in32 = row % 32
+    sf_row_base = m_tile * (K_SF_PAD // 4) * 512 + m_in32 * 16 + m_quad * 4
+    q_idx = (col_start // 64) + tl.arange(0, N_QUAD)
+    g_idx = tl.arange(0, 4)
+    sf_2d = tl.reshape(s_f8, (N_QUAD, 4))
+    sf_offs = sf_row_base + q_idx[:, None].to(tl.int64) * 512 + g_idx[None, :]
+    sf_mask = (q_idx[:, None] * 4 + g_idx[None, :]) < (col_end // 16)
+    tl.store(out_sf_ptr + sf_offs, sf_2d, mask=sf_mask)
+    return blk_max
+
+
 @dataclass
 class _WeightSlotState:
     """Tiny (< 32 B) per-weight metadata surviving bounded-LRU payload eviction across steps."""
