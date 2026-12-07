@@ -51,6 +51,7 @@ __all__ = [
     "PACK_ATTR",
     "LayerLowpPack",
     "attach_frozen_lowp_packs",
+    "existing_bf16_fwd_roles",
     "existing_fp8_pack_mode",
     "existing_mxfp8_pack_mode",
     "existing_nvfp4_fwd_mode",
@@ -104,6 +105,7 @@ class LayerLowpPack:
     mxfp8_w_aug: bool = False
     nvfp4_w_aug: bool = False
     nvfp4_w_bwd_aug: bool = False
+    bf16_fwd_roles: frozenset[str] = frozenset()
     pack_gen: int = field(default_factory=next_pack_gen)
     # A graph key can outlive this pack; keep a unique token without pinning its weights.
     graph_token: object = field(default_factory=object, init=False, compare=False, repr=False)
@@ -237,6 +239,12 @@ def existing_nvfp4_w_bwd_aug(layers: Sequence[nn.Module]) -> bool:
     """Return True if layer 0 already holds an active NVFP4 backward W_bwd_aug pack (Rule 3(b) R19 sticky guard)."""
     first_cached = getattr(layers[0], PACK_ATTR, None) if layers else None
     return bool(first_cached is not None and first_cached[1].nvfp4_w_bwd_aug)
+
+
+def existing_bf16_fwd_roles(layers: Sequence[nn.Module]) -> frozenset[str]:
+    """Return cached forward-BF16-exempt role set on layer 0 (Rule 3(b) sticky guard)."""
+    first_cached = getattr(layers[0], PACK_ATTR, None) if layers else None
+    return first_cached[1].bf16_fwd_roles if first_cached is not None else frozenset()
 
 
 def use_1k_deepgemm_sub_backend(
@@ -589,6 +597,7 @@ def attach_frozen_lowp_packs(
             existing_fp8_pack_mode=existing_fp8_pack_mode(layers),
             existing_nvfp4_fwd_mode=existing_nvfp4_fwd_mode(layers),
             existing_nvfp4_w_bwd_aug=existing_nvfp4_w_bwd_aug(layers),
+            existing_bf16_fwd_roles=existing_bf16_fwd_roles(layers),
             tile_rows=tile_rows,
             ce_pref=fused_ce_lowp_mode(),
             model_qualified=True,
@@ -620,6 +629,8 @@ def attach_frozen_lowp_packs(
     if not offload_base and restore_all_fn(layers):
         torch.cuda.empty_cache()
     need_fwd = eff_mode == "all"
+    bf16_fwd_roles = plan.bf16_fwd_roles if eff_mode == "all" else frozenset()
+    bf16_fwd_roles_key = tuple(sorted(bf16_fwd_roles))
     nvfp4_qkvg_on = plan.nvfp4_uses("qkvg")
     nvfp4_o_on = plan.nvfp4_uses("o")
     nvfp4_gu_on = plan.nvfp4_uses("gu")
@@ -719,6 +730,7 @@ def attach_frozen_lowp_packs(
             and cached[1].mxfp8_w_aug == layer_w_aug
             and cached[1].nvfp4_w_aug == layer_nvfp4_w_aug
             and cached[1].nvfp4_w_bwd_aug == layer_nvfp4_w_bwd_aug
+            and cached[1].bf16_fwd_roles == bf16_fwd_roles
             and (
                 getattr(cached[1].qkvg, "k_aug_tail", 0),
                 getattr(cached[1].o, "k_aug_tail", 0),
@@ -757,6 +769,7 @@ def attach_frozen_lowp_packs(
             nvfp4_aug_tails,
             layer_nvfp4_w_bwd_aug,
             nvfp4_bwd_aug_tails,
+            bf16_fwd_roles_key,
         )
         vkey: Any = None
         if not use_cached:
@@ -792,6 +805,7 @@ def attach_frozen_lowp_packs(
                     mxfp8_w_aug=old_p.mxfp8_w_aug,
                     nvfp4_w_aug=old_p.nvfp4_w_aug,
                     nvfp4_w_bwd_aug=old_p.nvfp4_w_bwd_aug,
+                    bf16_fwd_roles=old_p.bf16_fwd_roles,
                 )
                 setattr(layer, PACK_ATTR, (cached[0], pack))
                 setattr(layer, BOUND_ATTR, None)
@@ -835,6 +849,7 @@ def attach_frozen_lowp_packs(
                 nvfp4_aug_tails,
                 layer_nvfp4_w_bwd_aug,
                 nvfp4_bwd_aug_tails,
+                bf16_fwd_roles_key,
                 projection_keys,
                 sq_norm_key,
             )
@@ -874,27 +889,37 @@ def attach_frozen_lowp_packs(
                     if fwd_nvfp4_down_on
                     else None
                 )
-                need_fp8_gu_fwd = need_fwd and (nvfp4_fwd_gu is None)
-                need_fp8_down_fwd = need_fwd and (nvfp4_fwd_down is None)
+                need_fp8_qkvg_fwd = need_fwd and ("qkvg" not in bf16_fwd_roles)
+                need_fp8_o_fwd = need_fwd and ("o" not in bf16_fwd_roles)
+                need_fp8_gu_fwd = need_fwd and (nvfp4_fwd_gu is None) and ("gu" not in bf16_fwd_roles)
+                need_fp8_down_fwd = need_fwd and (nvfp4_fwd_down is None) and ("down" not in bf16_fwd_roles)
                 pack = LayerLowpPack(
                     mode=mode,
-                    qkvg=pack_fp8_fn(
-                        binding.w_qkvg,
-                        sources=qkvg_s,
-                        need_fwd=need_fwd,
-                        need_bwd=(not nvfp4_qkvg_on),
-                        backend=backend,
-                        reconstruct_bwd=reconstruct_bwd,
-                        k_aug_tail=aug_tails[0],
+                    qkvg=(
+                        pack_fp8_fn(
+                            binding.w_qkvg,
+                            sources=qkvg_s,
+                            need_fwd=need_fp8_qkvg_fwd,
+                            need_bwd=(not nvfp4_qkvg_on),
+                            backend=backend,
+                            reconstruct_bwd=reconstruct_bwd,
+                            k_aug_tail=(aug_tails[0] if need_fp8_qkvg_fwd else 0),
+                        )
+                        if (need_fp8_qkvg_fwd or not nvfp4_qkvg_on)
+                        else None
                     ),
-                    o=pack_fp8_fn(
-                        binding.w_o,
-                        sources=o_s,
-                        need_fwd=need_fwd,
-                        need_bwd=(not nvfp4_o_on),
-                        backend=o_be,
-                        reconstruct_bwd=reconstruct_bwd,
-                        k_aug_tail=aug_tails[1],
+                    o=(
+                        pack_fp8_fn(
+                            binding.w_o,
+                            sources=o_s,
+                            need_fwd=need_fp8_o_fwd,
+                            need_bwd=(not nvfp4_o_on),
+                            backend=o_be,
+                            reconstruct_bwd=reconstruct_bwd,
+                            k_aug_tail=(aug_tails[1] if need_fp8_o_fwd else 0),
+                        )
+                        if (need_fp8_o_fwd or not nvfp4_o_on)
+                        else None
                     ),
                     gu=(
                         pack_fp8_fn(
@@ -953,6 +978,7 @@ def attach_frozen_lowp_packs(
                     mxfp8_w_aug=layer_w_aug,
                     nvfp4_w_aug=layer_nvfp4_w_aug,
                     nvfp4_w_bwd_aug=layer_nvfp4_w_bwd_aug,
+                    bf16_fwd_roles=bf16_fwd_roles,
                 )
                 setattr(layer, PACK_ATTR, (vkey, pack))
                 setattr(layer, BOUND_ATTR, None)
@@ -971,12 +997,17 @@ def attach_frozen_lowp_packs(
             if (
                 offload_base
                 and nvfp4_ready
-                and pack.qkvg is not None
-                and pack.o is not None
-                and (pack.gu is not None or pack.nvfp4_fwd_gu is not None)
-                and (pack.down is not None or pack.nvfp4_fwd_down is not None)
+                and (pack.qkvg is not None or "qkvg" in bf16_fwd_roles)
+                and (pack.o is not None or "o" in bf16_fwd_roles)
+                and (pack.gu is not None or pack.nvfp4_fwd_gu is not None or "gu" in bf16_fwd_roles)
+                and (pack.down is not None or pack.nvfp4_fwd_down is not None or "down" in bf16_fwd_roles)
             ):
-                if offload_layer_fn(layer, binding):
+                offloaded = (
+                    offload_layer_fn(layer, binding, skip_roles=bf16_fwd_roles)
+                    if bf16_fwd_roles
+                    else offload_layer_fn(layer, binding)
+                )
+                if offloaded:
                     any_offloaded = True
                 shadow_active = True
 

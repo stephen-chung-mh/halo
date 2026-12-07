@@ -186,5 +186,62 @@ def test_attach_frozen_lowp_packs_cross_family_off_mode_restores_shadows():
     assert restored == [2]
 
 
+def test_sm90_short_oproj_bf16_role_contract_and_sticky_guard(monkeypatch):
+    """SM90 o_proj-only BF16 forward stays sticky across Step 1->2 and yields to wider full-FP8 packs."""
+    from halo.kernels.lowp import frozen_fp8, nvfp4_adjoint  # noqa: PLC0415
+    from halo.kernels.lowp.precision_plan import PrecisionGraphKey, resolve_precision_plan  # noqa: PLC0415
+
+    dev = SimpleNamespace(type="cuda", index=0)
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "auto")
+    monkeypatch.setenv("HALO_SM90_OPROJ_BF16_MAX_TOKENS", "2048")
+    monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
+    monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (9, 0))
+    monkeypatch.setattr(torch, "_scaled_mm", object(), raising=False)
+
+    # Step 1 @ 1024: fp8_mode='all', bf16_fwd_roles={'o'}, ce_mode='off'
+    p1k = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, ce_pref="auto")
+    assert p1k.fp8_mode == "all"
+    assert p1k.bf16_fwd_roles == frozenset({"o"})
+    assert p1k.ce_mode == "off"
+
+    # Step 2 @ 1024 (existing_fp8_pack_mode='all' with existing_bf16_fwd_roles={'o'}) stays identical!
+    p1k_s2 = resolve_precision_plan(
+        dev,
+        tokens=1024,
+        auto_min_m=1024,
+        ce_pref="auto",
+        existing_fp8_pack_mode="all",
+        existing_bf16_fwd_roles=frozenset({"o"}),
+    )
+    assert p1k_s2.fp8_mode == "all"
+    assert p1k_s2.bf16_fwd_roles == frozenset({"o"})
+    assert p1k_s2.ce_mode == "off"
+
+    # 2048 gets bf16_fwd_roles={'o'} with ce_mode='fp8'
+    p2k = resolve_precision_plan(dev, tokens=2048, auto_min_m=1024, ce_pref="auto")
+    assert p2k.fp8_mode == "all"
+    assert p2k.bf16_fwd_roles == frozenset({"o"})
+    assert p2k.ce_mode == "fp8"
+
+    # Sticky R19: wider 4k full-FP8 pack (existing_bf16_fwd_roles=empty) does not thrash back on 1k tail.
+    p1k_after_4k = resolve_precision_plan(
+        dev, tokens=1024, auto_min_m=1024, ce_pref="auto", existing_fp8_pack_mode="all"
+    )
+    assert p1k_after_4k.bf16_fwd_roles == frozenset()
+    assert p1k_after_4k.ce_mode == "fp8"
+
+    # PrecisionGraphKey detects bf16_fwd_roles change before repacking
+    k_o = PrecisionGraphKey(fp8_mode="all", fp8_backend="scaled_mm", bf16_fwd_roles=("o",))
+    assert k_o.needs_pre_pack_clear(
+        fp8_mode="all",
+        fp8_backend="scaled_mm",
+        nvfp4_bwd_mode="off",
+        nvfp4_fwd_mode="off",
+        mxfp8_w_aug_requested=False,
+        bf16_fwd_roles=(),
+    )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

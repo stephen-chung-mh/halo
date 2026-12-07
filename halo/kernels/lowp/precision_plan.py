@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 import torch
 
-from halo.env import env_flag, env_str
+from halo.env import env_flag, env_int, env_str
 from halo.kernels.lowp import frozen_fp8, nvfp4_adjoint
 
 __all__ = [
@@ -46,6 +46,7 @@ class PrecisionGraphKey:
     nvfp4_w_aug_active: bool = False
     nvfp4_w_bwd_aug_requested: bool = False
     nvfp4_w_bwd_aug_active: bool = False
+    bf16_fwd_roles: tuple[str, ...] = ()
     reconstruct_bwd: bool = False
     qkvg_nt_ptr: int = 0
     qkvg_nn_ptr: int = 0
@@ -63,12 +64,14 @@ class PrecisionGraphKey:
         mxfp8_w_aug_requested: bool,
         nvfp4_w_aug_requested: bool = False,
         nvfp4_w_bwd_aug_requested: bool = False,
+        bf16_fwd_roles: tuple[str, ...] = (),
     ) -> bool:
         """Return True when the captured precision mode diverges from the upcoming step before repacking."""
         if (
             self.fp8_mode != fp8_mode
             or self.nvfp4_bwd_mode != nvfp4_bwd_mode
             or self.nvfp4_w_bwd_aug_requested != nvfp4_w_bwd_aug_requested
+            or self.bf16_fwd_roles != bf16_fwd_roles
         ):
             return True
         if fp8_mode != "off":
@@ -103,6 +106,7 @@ class ResolvedPrecisionPlan:
     nvfp4_w_aug: bool = False
     nvfp4_w_bwd_aug: bool = False
     int4_gu: bool = False
+    bf16_fwd_roles: frozenset[str] = frozenset()
 
     @property
     def fp8_enabled(self) -> bool:
@@ -251,6 +255,7 @@ def resolve_precision_plan(
     existing_fp8_pack_mode: str | None = None,
     existing_nvfp4_fwd_mode: str | None = None,
     existing_nvfp4_w_bwd_aug: bool = False,
+    existing_bf16_fwd_roles: frozenset[str] = frozenset(),
     tile_rows: int = 8192,
     ce_pref: str = "auto",
     model_qualified: bool = True,
@@ -295,17 +300,40 @@ def resolve_precision_plan(
         )
 
     auto_eligible = single_gpu and (tokens is None or tokens >= min_m)
+    sm90_oproj_max_tok = env_int("HALO_SM90_OPROJ_BF16_MAX_TOKENS", 0)
+    sticky_full_fp8_no_bf16 = (
+        existing_fp8_pack_mode == "all" and not existing_bf16_fwd_roles
+    ) or existing_mxfp8_pack_mode == "all" or has_existing_mxfp8_pack
+    sm90_oproj_bf16_active = bool(
+        sm_cap[0] == 9
+        and req_fp8 == "auto"
+        and auto_eligible
+        and sm90_oproj_max_tok > 0
+        and tokens is not None
+        and tokens <= sm90_oproj_max_tok
+        and not sticky_full_fp8_no_bf16
+    )
     sm90_short_auto = bool(
         sm_cap[0] == 9
         and req_fp8 == "auto"
         and auto_eligible
         and tokens is not None
         and tokens <= NVFP4_FWD_MIN_TOKENS
-        and existing_fp8_pack_mode != "all"
-        and existing_mxfp8_pack_mode != "all"
-        and not has_existing_mxfp8_pack
+        and not sticky_full_fp8_no_bf16
     )
-    proj_fp8 = ("bwd" if sm90_short_auto else ("all" if auto_eligible else "off")) if req_fp8 == "auto" else req_fp8
+    if req_fp8 == "auto":
+        if sm90_oproj_bf16_active:
+            proj_fp8 = "all"
+            bf16_fwd_roles: frozenset[str] = frozenset({"o"})
+        elif sm90_short_auto:
+            proj_fp8 = "bwd"
+            bf16_fwd_roles = frozenset()
+        else:
+            proj_fp8 = "all" if auto_eligible else "off"
+            bf16_fwd_roles = frozenset()
+    else:
+        proj_fp8 = req_fp8
+        bf16_fwd_roles = frozenset()
     if fp8_backend_override is not None:
         fp8_be = fp8_backend_override if proj_fp8 != "off" else None
     else:
@@ -373,4 +401,5 @@ def resolve_precision_plan(
         nvfp4_w_aug=nvfp4_w_aug,
         nvfp4_w_bwd_aug=nvfp4_w_bwd_aug,
         int4_gu=int4_gu,
+        bf16_fwd_roles=(bf16_fwd_roles if eff_fp8 == "all" else frozenset()),
     )

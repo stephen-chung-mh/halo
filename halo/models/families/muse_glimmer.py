@@ -155,6 +155,7 @@ from halo.models.lowp_weight_packs import (
     PACK_ATTR,
     LayerLowpPack,
     attach_frozen_lowp_packs,
+    existing_bf16_fwd_roles,
     existing_fp8_pack_mode,
     existing_mxfp8_pack_mode,
     existing_nvfp4_fwd_mode,
@@ -417,7 +418,7 @@ def _base_mm_nt(
     *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if fp8 is not None and fp8.mode == "all":
+    if fp8 is not None and fp8.mode == "all" and slot not in fp8.bf16_fwd_roles:
         if slot == "gu" and fp8.nvfp4_fwd_gu is not None:
             if x.shape[0] >= fp8.min_m or w.numel() == 0:
                 return nvfp4_frozen_fwd_mm(x, fp8.nvfp4_fwd_gu, out=out)
@@ -537,11 +538,23 @@ def _layer_merge_targets(layer: nn.Module) -> list[nn.Module]:
     return projs
 
 
-def _offload_layer_bf16_shadow(layer: nn.Module, binding: _LayerBinding) -> bool:
-    """Back up the 4 frozen BF16 base storages to CPU once and release GPU bytes while cached FP8 weights serve."""
+def _offload_layer_bf16_shadow(
+    layer: nn.Module, binding: _LayerBinding, *, skip_roles: frozenset[str] = frozenset()
+) -> bool:
+    """Back up eligible frozen BF16 base storages to CPU once and release GPU bytes while cached FP8 weights serve."""
+    weights = tuple(
+        w
+        for role, w in (
+            ("qkvg", binding.w_qkvg),
+            ("o", binding.w_o),
+            ("gu", binding.w_gu),
+            ("down", binding.w_down),
+        )
+        if role not in skip_roles
+    )
     return offload_module_bf16_shadow(
         layer,
-        (binding.w_qkvg, binding.w_o, binding.w_gu, binding.w_down),
+        weights,
         release_packs_fn=_release_layer_lowp_packs,
         post_restore_fn=_clear_layer_binding_cache,
         merge_targets=_layer_merge_targets(layer),
@@ -1260,7 +1273,7 @@ def _can_hopper_rowfp8(
         or rows % 16 != 0
         or fp8 is None
         or rows < fp8.min_m
-        or (not is_bwd and fp8.mode != "all")
+        or (not is_bwd and (fp8.mode != "all" or slot in fp8.bf16_fwd_roles))
     ):
         return False
     w_fp8 = getattr(fp8, slot, None)
@@ -5271,6 +5284,7 @@ def _build_text_model_forward(original):
             existing_fp8_pack_mode=_existing_fp8_pack_mode(layers),
             existing_nvfp4_fwd_mode=_existing_nvfp4_fwd_mode(layers),
             existing_nvfp4_w_bwd_aug=_existing_nvfp4_w_bwd_aug(layers),
+            existing_bf16_fwd_roles=existing_bf16_fwd_roles(layers),
             tile_rows=_MLP_TILE_TOKENS,
             ce_pref=fused_ce_lowp_mode(),
             model_qualified=True,
@@ -5342,6 +5356,7 @@ def _build_text_model_forward(original):
         cur_nvfp4_w_aug = precision_plan.nvfp4_w_aug_for_tokens(tokens)
         cur_nvfp4_w_bwd_aug = precision_plan.nvfp4_w_bwd_aug_for_tokens(tokens)
         cur_nvfp4_fwd = precision_plan.nvfp4_fwd_mode if cur_fp8_be != "" else "off"
+        cur_bf16_fwd_roles = tuple(sorted(precision_plan.bf16_fwd_roles)) if cur_fp8_be != "" else ()
         prev_fp8_key = (
             graph_cache._key[8]
             if (graph_cache is not None and graph_cache._key is not None and len(graph_cache._key) > 8)
@@ -5364,6 +5379,7 @@ def _build_text_model_forward(original):
                         mxfp8_w_aug_requested=cur_w_aug,
                         nvfp4_w_aug_requested=cur_nvfp4_w_aug,
                         nvfp4_w_bwd_aug_requested=cur_nvfp4_w_bwd_aug,
+                        bf16_fwd_roles=cur_bf16_fwd_roles,
                     )
                 )
                 or (cur_fp8_mode == "off" and has_fp8_shadows)
@@ -5414,6 +5430,7 @@ def _build_text_model_forward(original):
                 nvfp4_w_aug_active=any(b.fp8 is not None and b.fp8.nvfp4_w_aug for b in bindings),
                 nvfp4_w_bwd_aug_requested=cur_nvfp4_w_bwd_aug,
                 nvfp4_w_bwd_aug_active=any(b.fp8 is not None and b.fp8.nvfp4_w_bwd_aug for b in bindings),
+                bf16_fwd_roles=tuple(sorted(b0.fp8.bf16_fwd_roles)),
                 reconstruct_bwd=b0.fp8.reconstruct_bwd,
                 qkvg_nt_ptr=b0.fp8.qkvg.data_nt.data_ptr() if (b0.fp8.qkvg and b0.fp8.qkvg.data_nt is not None) else 0,
                 qkvg_nn_ptr=b0.fp8.qkvg.data_nn.data_ptr() if (b0.fp8.qkvg and b0.fp8.qkvg.data_nn is not None) else 0,
@@ -5433,6 +5450,7 @@ def _build_text_model_forward(original):
                 nvfp4_w_aug_active=False,
                 nvfp4_w_bwd_aug_requested=cur_nvfp4_w_bwd_aug,
                 nvfp4_w_bwd_aug_active=False,
+                bf16_fwd_roles=cur_bf16_fwd_roles,
             )
         )
         shared_drop_on = _shared_lora_dropout_enabled()
