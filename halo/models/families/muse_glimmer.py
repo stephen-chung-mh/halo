@@ -71,6 +71,7 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     NVFP4_FWD_DELAYED_HEADROOM,
     NVFP4_W_AUG_GAUGE,
     PackedNvfp4Weight,
+    batched_pack_nvfp4_bwd_lora_b,
     batched_pack_nvfp4_lora_b,
     clear_nvfp4_bwd_cache,
     discard_nvfp4_weights,
@@ -373,12 +374,13 @@ class _FrozenFP8Pack:
     reconstruct_bwd: bool = False
     mxfp8_w_aug: bool = False
     nvfp4_w_aug: bool = False
+    nvfp4_w_bwd_aug: bool = False
     pack_gen: int = field(default_factory=_next_fp8_pack_gen)
     # A graph key can outlive this pack; keep a unique token without pinning its weights.
     graph_token: object = field(default_factory=object, init=False, compare=False, repr=False)
 
 
-_mxfp8_w_aug_plan_cache: dict[tuple, tuple[list, list]] = {}
+_mxfp8_w_aug_plan_cache: dict[tuple, tuple[list, list, list]] = {}
 _mxfp8_w_aug_sync_stamp: dict[tuple, tuple] = {}
 _mxfp8_w_aug_fast_cache: dict[tuple[int, int, int], tuple] = {}
 
@@ -427,6 +429,37 @@ def _nvfp4_w_aug_slot_tail(
     if r_total <= 0:
         return 0
     r_pad = ((r_total + 63) // 64) * 64
+    return r_pad if r_pad <= 256 else 0
+
+
+def _nvfp4_bwd_aug_slot_tail(
+    w_kn: torch.Tensor,
+    b_mats: tuple[torch.Tensor, ...],
+    *,
+    enabled: bool,
+) -> int:
+    """Return 128-aligned NVFP4 backward W_bwd_aug N-tail (``128`` or ``256``) for ``w_kn`` + ``b_mats``, else ``0``."""
+    if not enabled or not w_kn.is_cuda or w_kn.dtype != torch.bfloat16:
+        return 0
+    k_dim, n_base = w_kn.shape
+    if k_dim < 64 or n_base < 128 or (k_dim % 64 != 0) or (n_base % 128 != 0):
+        return 0
+    r_total = 0
+    for b in b_mats:
+        if (
+            b.device != w_kn.device
+            or b.dtype != torch.bfloat16
+            or b.ndim != 2
+            or b.shape[0] <= 0
+            or (b.shape[0] % 64 != 0)
+            or b.shape[1] <= 0
+            or not b.is_contiguous()
+        ):
+            return 0
+        r_total += int(b.shape[1])
+    if r_total <= 0:
+        return 0
+    r_pad = ((r_total + 127) // 128) * 128
     return r_pad if r_pad <= 256 else 0
 
 
@@ -488,10 +521,13 @@ def _concat_contiguous_h(*hs: torch.Tensor) -> torch.Tensor:
 
 
 def _sync_mxfp8_w_aug_packs(bindings: list[_LayerBinding] | tuple[_LayerBinding, ...]) -> None:
-    """Refresh disjoint MXFP8 and NVFP4 LoRA-B border columns across all augmented layers in batched Triton launches."""
+    """Refresh disjoint MXFP8/NVFP4 forward and NVFP4 backward LoRA-B borders in batched Triton launches."""
     if not bindings:
         return
-    if not any(b.fp8 is not None and (b.fp8.mxfp8_w_aug or b.fp8.nvfp4_w_aug) for b in bindings):
+    if not any(
+        b.fp8 is not None and (b.fp8.mxfp8_w_aug or b.fp8.nvfp4_w_aug or b.fp8.nvfp4_w_bwd_aug)
+        for b in bindings
+    ):
         return
     b0 = bindings[0]
     b_last = bindings[-1]
@@ -503,10 +539,12 @@ def _sync_mxfp8_w_aug_packs(bindings: list[_LayerBinding] | tuple[_LayerBinding,
     )
     fast_hit = _mxfp8_w_aug_fast_cache.get(fast_key)
     if fast_hit is not None:
-        fp8_lc_ids, saved_ptrs, saved_scalings, plan_pair, last_state = fast_hit
+        fp8_lc_ids, saved_ptrs, saved_scalings, plan_triple, last_state = fast_hit
         if all(
             (
-                (b.fp8.pack_gen, b.fp8.mxfp8_w_aug, b.fp8.nvfp4_w_aug) if b.fp8 is not None else (-1, False, False),
+                (b.fp8.pack_gen, b.fp8.mxfp8_w_aug, b.fp8.nvfp4_w_aug, b.fp8.nvfp4_w_bwd_aug)
+                if b.fp8 is not None
+                else (-1, False, False, False),
                 id(b.lora_cache),
             )
             == ids
@@ -555,12 +593,16 @@ def _sync_mxfp8_w_aug_packs(bindings: list[_LayerBinding] | tuple[_LayerBinding,
                 cur_state = (cur_epoch, cur_vers)
                 if cur_state == last_state[0]:
                     return
-                mxfp8_plan, nvfp4_plan = plan_pair
+                mxfp8_plan, nvfp4_plan, nvfp4_bwd_plan = plan_triple
                 for sub_rows, k_base, r_pad, sp, qp, sfp, ro, co, rl, sc in mxfp8_plan:
                     batched_pack_mxfp8_lora_b(sp, qp, sfp, ro, co, rl, sc, sub_rows=sub_rows, k_base=k_base, r_pad=r_pad)
                 for sub_rows, k_base, r_pad, sp, qp, sfp, sgp, ro, co, rl, sc in nvfp4_plan:
                     batched_pack_nvfp4_lora_b(
                         sp, qp, sfp, sgp, ro, co, rl, sc, sub_rows=sub_rows, k_base=k_base, r_pad=r_pad
+                    )
+                for k_sub, k_total, max_r, sp, qp, sfp, sgp, ro, co, rl, sc in nvfp4_bwd_plan:
+                    batched_pack_nvfp4_bwd_lora_b(
+                        sp, qp, sfp, sgp, ro, co, rl, sc, k_sub=k_sub, k_total=k_total, max_r=max_r
                     )
                 last_state[0] = cur_state
                 return
@@ -569,9 +611,10 @@ def _sync_mxfp8_w_aug_packs(bindings: list[_LayerBinding] | tuple[_LayerBinding,
     ver_parts: list = [cur_epoch]
     groups: dict[tuple[int, int, int], list[tuple[int, int, int, int, int, int, float]]] = {}
     nvfp4_groups: dict[tuple[int, int, int], list[tuple[int, int, int, int, int, int, int, float]]] = {}
+    nvfp4_bwd_groups: dict[tuple[int, int], list[tuple[int, int, int, int, int, int, int, float]]] = {}
     for b in bindings:
         fp8 = b.fp8
-        if fp8 is None or not (fp8.mxfp8_w_aug or fp8.nvfp4_w_aug):
+        if fp8 is None or not (fp8.mxfp8_w_aug or fp8.nvfp4_w_aug or fp8.nvfp4_w_bwd_aug):
             continue
         pack_key_parts.append(fp8.pack_gen)
         lc = b.lora_cache
@@ -703,7 +746,71 @@ def _sync_mxfp8_w_aug_packs(bindings: list[_LayerBinding] | tuple[_LayerBinding,
             grp_kv = groups.setdefault((k_cols, wf.k, wf.k_aug_tail), [])
             grp_kv.append((bk_p, q_p, sf_p, q_cols, r_q, r_k, sk))
             grp_kv.append((bv_p, q_p, sf_p, q_cols + k_cols, r_q + r_k, r_v, sv))
-    if (not groups and not nvfp4_groups) or dev is None:
+        if fp8.nvfp4_w_bwd_aug:
+            if fp8.nvfp4_gu is not None and fp8.nvfp4_gu.n_aug_tail > 0:
+                nf = fp8.nvfp4_gu
+                dev = nf.q_data.device
+                r_g, r_u = int(lc.b_g.shape[1]), int(lc.b_u.shape[1])
+                inter = b.inter_dim
+                q_p, sf_p, sg_p = nf.q_data.data_ptr(), nf.scales.data_ptr(), nf.global_scale.data_ptr()
+                bg_p, bu_p = lc.b_g.data_ptr(), lc.b_u.data_ptr()
+                sg, su = float(b.lora_g.scaling), float(b.lora_u.scaling)
+                pack_key_parts.extend((q_p, sf_p, sg_p))
+                ver_parts.extend(
+                    (
+                        bg_p, _tensor_version_safe(b.lora_g.b), _tensor_version_safe(lc.b_g), sg,
+                        bu_p, _tensor_version_safe(b.lora_u.b), _tensor_version_safe(lc.b_u), su,
+                    )
+                )
+                bgrp = nvfp4_bwd_groups.setdefault((inter, nf.k_dim), [])
+                bgrp.append((bg_p, q_p, sf_p, sg_p, nf.n_base_dim, 0, r_g, sg))
+                bgrp.append((bu_p, q_p, sf_p, sg_p, nf.n_base_dim + r_g, inter, r_u, su))
+            if fp8.nvfp4_down is not None and fp8.nvfp4_down.n_aug_tail > 0:
+                nf = fp8.nvfp4_down
+                dev = nf.q_data.device
+                r_d = int(lc.b_d.shape[1])
+                q_p, sf_p, sg_p = nf.q_data.data_ptr(), nf.scales.data_ptr(), nf.global_scale.data_ptr()
+                bd_p, sd = lc.b_d.data_ptr(), float(b.lora_d.scaling)
+                pack_key_parts.extend((q_p, sf_p, sg_p))
+                ver_parts.extend((bd_p, _tensor_version_safe(b.lora_d.b), _tensor_version_safe(lc.b_d), sd))
+                nvfp4_bwd_groups.setdefault((nf.k_dim, nf.k_dim), []).append(
+                    (bd_p, q_p, sf_p, sg_p, nf.n_base_dim, 0, r_d, sd)
+                )
+            if fp8.nvfp4_o is not None and fp8.nvfp4_o.n_aug_tail > 0:
+                nf = fp8.nvfp4_o
+                dev = nf.q_data.device
+                r_o = int(lc.b_o.shape[1])
+                q_p, sf_p, sg_p = nf.q_data.data_ptr(), nf.scales.data_ptr(), nf.global_scale.data_ptr()
+                bo_p, so = lc.b_o.data_ptr(), float(b.lora_o.scaling)
+                pack_key_parts.extend((q_p, sf_p, sg_p))
+                ver_parts.extend((bo_p, _tensor_version_safe(b.lora_o.b), _tensor_version_safe(lc.b_o), so))
+                nvfp4_bwd_groups.setdefault((nf.k_dim, nf.k_dim), []).append(
+                    (bo_p, q_p, sf_p, sg_p, nf.n_base_dim, 0, r_o, so)
+                )
+            if fp8.nvfp4_qkvg is not None and fp8.nvfp4_qkvg.n_aug_tail > 0:
+                nf = fp8.nvfp4_qkvg
+                dev = nf.q_data.device
+                q_cols = b.n_q_heads * b.head_dim
+                k_cols = b.n_kv_heads * b.head_dim
+                r_q, r_k, r_v = int(lc.b_q.shape[1]), int(lc.b_k.shape[1]), int(lc.b_v.shape[1])
+                q_p, sf_p, sg_p = nf.q_data.data_ptr(), nf.scales.data_ptr(), nf.global_scale.data_ptr()
+                bq_p, bk_p, bv_p = lc.b_q.data_ptr(), lc.b_k.data_ptr(), lc.b_v.data_ptr()
+                sq, sk, sv = float(b.lora_q.scaling), float(b.lora_k.scaling), float(b.lora_v.scaling)
+                pack_key_parts.extend((q_p, sf_p, sg_p))
+                ver_parts.extend(
+                    (
+                        bq_p, _tensor_version_safe(b.lora_q.b), _tensor_version_safe(lc.b_q), sq,
+                        bk_p, _tensor_version_safe(b.lora_k.b), _tensor_version_safe(lc.b_k), sk,
+                        bv_p, _tensor_version_safe(b.lora_v.b), _tensor_version_safe(lc.b_v), sv,
+                    )
+                )
+                nvfp4_bwd_groups.setdefault((q_cols, nf.k_dim), []).append(
+                    (bq_p, q_p, sf_p, sg_p, nf.n_base_dim, 0, r_q, sq)
+                )
+                bkv = nvfp4_bwd_groups.setdefault((k_cols, nf.k_dim), [])
+                bkv.append((bk_p, q_p, sf_p, sg_p, nf.n_base_dim + r_q, q_cols, r_k, sk))
+                bkv.append((bv_p, q_p, sf_p, sg_p, nf.n_base_dim + r_q + r_k, q_cols + k_cols, r_v, sv))
+    if (not groups and not nvfp4_groups and not nvfp4_bwd_groups) or dev is None:
         return
     stamp_key = tuple(pack_key_parts)
     ver_sig = tuple(ver_parts)
@@ -711,9 +818,10 @@ def _sync_mxfp8_w_aug_packs(bindings: list[_LayerBinding] | tuple[_LayerBinding,
         dev,
         tuple((gk, tuple(items)) for gk, items in sorted(groups.items())),
         tuple((gk, tuple(items)) for gk, items in sorted(nvfp4_groups.items())),
+        tuple((gk, tuple(items)) for gk, items in sorted(nvfp4_bwd_groups.items())),
     )
-    plan_pair = _mxfp8_w_aug_plan_cache.get(plan_key)
-    if plan_pair is None:
+    plan_triple = _mxfp8_w_aug_plan_cache.get(plan_key)
+    if plan_triple is None:
         mxfp8_plan: list = []
         for (sub_rows, k_base, r_pad), items in sorted(groups.items()):
             mxfp8_plan.append(
@@ -747,17 +855,39 @@ def _sync_mxfp8_w_aug_packs(bindings: list[_LayerBinding] | tuple[_LayerBinding,
                     torch.tensor([it[7] for it in items], device=dev, dtype=torch.float32),
                 )
             )
-        plan_pair = (mxfp8_plan, nvfp4_plan)
+        nvfp4_bwd_plan: list = []
+        for (k_sub, k_total), items in sorted(nvfp4_bwd_groups.items()):
+            max_r = max(it[6] for it in items)
+            nvfp4_bwd_plan.append(
+                (
+                    k_sub,
+                    k_total,
+                    max_r,
+                    torch.tensor([it[0] for it in items], device=dev, dtype=torch.int64),
+                    torch.tensor([it[1] for it in items], device=dev, dtype=torch.int64),
+                    torch.tensor([it[2] for it in items], device=dev, dtype=torch.int64),
+                    torch.tensor([it[3] for it in items], device=dev, dtype=torch.int64),
+                    torch.tensor([it[4] for it in items], device=dev, dtype=torch.int32),
+                    torch.tensor([it[5] for it in items], device=dev, dtype=torch.int32),
+                    torch.tensor([it[6] for it in items], device=dev, dtype=torch.int32),
+                    torch.tensor([it[7] for it in items], device=dev, dtype=torch.float32),
+                )
+            )
+        plan_triple = (mxfp8_plan, nvfp4_plan, nvfp4_bwd_plan)
         if len(_mxfp8_w_aug_plan_cache) >= 8:
             _mxfp8_w_aug_plan_cache.clear()
-        _mxfp8_w_aug_plan_cache[plan_key] = plan_pair
+        _mxfp8_w_aug_plan_cache[plan_key] = plan_triple
     if _mxfp8_w_aug_sync_stamp.get(stamp_key) != ver_sig:
-        mxfp8_plan, nvfp4_plan = plan_pair
+        mxfp8_plan, nvfp4_plan, nvfp4_bwd_plan = plan_triple
         for sub_rows, k_base, r_pad, sp, qp, sfp, ro, co, rl, sc in mxfp8_plan:
             batched_pack_mxfp8_lora_b(sp, qp, sfp, ro, co, rl, sc, sub_rows=sub_rows, k_base=k_base, r_pad=r_pad)
         for sub_rows, k_base, r_pad, sp, qp, sfp, sgp, ro, co, rl, sc in nvfp4_plan:
             batched_pack_nvfp4_lora_b(
                 sp, qp, sfp, sgp, ro, co, rl, sc, sub_rows=sub_rows, k_base=k_base, r_pad=r_pad
+            )
+        for k_sub, k_total, max_r, sp, qp, sfp, sgp, ro, co, rl, sc in nvfp4_bwd_plan:
+            batched_pack_nvfp4_bwd_lora_b(
+                sp, qp, sfp, sgp, ro, co, rl, sc, k_sub=k_sub, k_total=k_total, max_r=max_r
             )
         if len(_mxfp8_w_aug_sync_stamp) >= 8:
             _mxfp8_w_aug_sync_stamp.clear()
@@ -806,14 +936,16 @@ def _sync_mxfp8_w_aug_packs(bindings: list[_LayerBinding] | tuple[_LayerBinding,
     _mxfp8_w_aug_fast_cache[fast_key] = (
         tuple(
             (
-                (b.fp8.pack_gen, b.fp8.mxfp8_w_aug, b.fp8.nvfp4_w_aug) if b.fp8 is not None else (-1, False, False),
+                (b.fp8.pack_gen, b.fp8.mxfp8_w_aug, b.fp8.nvfp4_w_aug, b.fp8.nvfp4_w_bwd_aug)
+                if b.fp8 is not None
+                else (-1, False, False, False),
                 id(b.lora_cache),
             )
             for b in bindings
         ),
         saved_ptrs_new,
         saved_scalings_new,
-        plan_pair,
+        plan_triple,
         [(cur_epoch, saved_vers_new)],
     )
 
@@ -849,10 +981,23 @@ def _base_mm_nn(
 ) -> torch.Tensor:
     if nvfp4_bwd_uses(slot, dy.device):
         packed = getattr(fp8, f"nvfp4_{slot}") if fp8 is not None else None
+        if packed is not None and packed.n_aug_tail > 0:
+            res = nvfp4_frozen_bwd_mm(dy, w, role=slot, packed=packed, out=None)[:, : packed.n_base_dim]
+            if out is not None:
+                out.copy_(res)
+                return out
+            return res
         return nvfp4_frozen_bwd_mm(dy, w, role=slot, packed=packed, out=out)
     if fp8 is not None:
         return frozen_fp8_mm_nn(dy, getattr(fp8, slot), w, out=out, min_m=fp8.min_m)
     return torch.mm(dy, w, out=out) if out is not None else torch.mm(dy, w)
+
+
+def _nvfp4_bwd_aug_entry(fp8: _FrozenFP8Pack | None, slot: str, device: torch.device) -> PackedNvfp4Weight | None:
+    if fp8 is None or not fp8.nvfp4_w_bwd_aug or not nvfp4_bwd_uses(slot, device):
+        return None
+    entry = getattr(fp8, f"nvfp4_{slot}", None)
+    return entry if (entry is not None and entry.n_aug_tail > 0) else None
 
 
 def _restore_layer_bf16_shadow(layer: nn.Module, *, keep_binding: bool = False) -> bool:
@@ -1159,6 +1304,7 @@ def _attach_frozen_fp8_packs(
     mode = eff_mode
     mxfp8_w_aug = bool(plan.mxfp8_w_aug and use_cached)
     nvfp4_w_aug = bool(plan.nvfp4_w_aug and use_cached)
+    nvfp4_w_bwd_aug = bool(plan.nvfp4_w_bwd_aug and use_cached)
     first_cached = getattr(layers[0], _FP8_PACK_ATTR, None) if layers else None
     recon_mode = frozen_fp8_reconstruct_bwd_mode()
     already_reconstruct = first_cached is not None and first_cached[1].reconstruct_bwd
@@ -1206,6 +1352,15 @@ def _attach_frozen_fp8_packs(
             _nvfp4_w_aug_slot_tail(binding.w_down, (lc.b_d,), enabled=(nvfp4_w_aug and fwd_nvfp4_down_on)),
         )
         layer_nvfp4_w_aug = any(t > 0 for t in nvfp4_aug_tails)
+        nvfp4_bwd_aug_tails = (
+            _nvfp4_bwd_aug_slot_tail(
+                binding.w_qkvg, (lc.b_q, lc.b_k, lc.b_v), enabled=(nvfp4_w_bwd_aug and nvfp4_qkvg_on)
+            ),
+            _nvfp4_bwd_aug_slot_tail(binding.w_o, (lc.b_o,), enabled=(nvfp4_w_bwd_aug and nvfp4_o_on)),
+            _nvfp4_bwd_aug_slot_tail(binding.w_gu, (lc.b_g, lc.b_u), enabled=(nvfp4_w_bwd_aug and nvfp4_gu_on)),
+            _nvfp4_bwd_aug_slot_tail(binding.w_down, (lc.b_d,), enabled=(nvfp4_w_bwd_aug and nvfp4_down_on)),
+        )
+        layer_nvfp4_w_bwd_aug = any(t > 0 for t in nvfp4_bwd_aug_tails)
         cached = getattr(layer, _FP8_PACK_ATTR, None)
         # SmoothQuant also reads this resident norm when the projection itself is shadowed.
         sq_norm_key = frozen_weight_version_key(binding.w_pre_ff) if fwd_nvfp4_gu_on else None
@@ -1222,6 +1377,7 @@ def _attach_frozen_fp8_packs(
             and cached[1].sub_backends == sub_backends
             and cached[1].mxfp8_w_aug == layer_w_aug
             and cached[1].nvfp4_w_aug == layer_nvfp4_w_aug
+            and cached[1].nvfp4_w_bwd_aug == layer_nvfp4_w_bwd_aug
             and (
                 getattr(cached[1].qkvg, "k_aug_tail", 0),
                 getattr(cached[1].o, "k_aug_tail", 0),
@@ -1234,6 +1390,13 @@ def _attach_frozen_fp8_packs(
                 getattr(cached[1].nvfp4_fwd_down, "k_aug_tail", 0),
             )
             == nvfp4_aug_tails
+            and (
+                getattr(cached[1].nvfp4_qkvg, "n_aug_tail", 0),
+                getattr(cached[1].nvfp4_o, "n_aug_tail", 0),
+                getattr(cached[1].nvfp4_gu, "n_aug_tail", 0),
+                getattr(cached[1].nvfp4_down, "n_aug_tail", 0),
+            )
+            == nvfp4_bwd_aug_tails
             and (cached[1].reconstruct_bwd == reconstruct_bwd or (reconstruct_bwd and not cached[1].reconstruct_bwd))
         )
         if shadow_active and (not offload_base or not shadow_valid):
@@ -1273,6 +1436,7 @@ def _attach_frozen_fp8_packs(
                         reconstruct_bwd=True,
                         mxfp8_w_aug=old_p.mxfp8_w_aug,
                         nvfp4_w_aug=old_p.nvfp4_w_aug,
+                        nvfp4_w_bwd_aug=old_p.nvfp4_w_bwd_aug,
                     )
                     setattr(layer, _FP8_PACK_ATTR, (cached[0], pack))
                     setattr(layer, _FP8_BOUND_ATTR, None)
@@ -1293,6 +1457,8 @@ def _attach_frozen_fp8_packs(
                             aug_tails,
                             layer_nvfp4_w_aug,
                             nvfp4_aug_tails,
+                            layer_nvfp4_w_bwd_aug,
+                            nvfp4_bwd_aug_tails,
                         )
                         and bound_hit[2] == min_m
                         and bound_hit[3] == nvfp4_mode
@@ -1325,6 +1491,8 @@ def _attach_frozen_fp8_packs(
                     aug_tails,
                     layer_nvfp4_w_aug,
                     nvfp4_aug_tails,
+                    layer_nvfp4_w_bwd_aug,
+                    nvfp4_bwd_aug_tails,
                     projection_keys,
                     sq_norm_key,
                 )
@@ -1418,15 +1586,32 @@ def _attach_frozen_fp8_packs(
                         nvfp4_fwd_mode=nvfp4_fwd,
                         backend=backend,
                         sub_backends=sub_backends,
-                        nvfp4_qkvg=pack_nvfp4_adjoint_weight(binding.w_qkvg) if nvfp4_qkvg_on else None,
-                        nvfp4_o=pack_nvfp4_adjoint_weight(binding.w_o) if nvfp4_o_on else None,
-                        nvfp4_gu=pack_nvfp4_adjoint_weight(binding.w_gu) if nvfp4_gu_on else None,
-                        nvfp4_down=pack_nvfp4_adjoint_weight(binding.w_down) if nvfp4_down_on else None,
+                        nvfp4_qkvg=(
+                            pack_nvfp4_adjoint_weight(binding.w_qkvg, n_aug_tail=nvfp4_bwd_aug_tails[0])
+                            if nvfp4_qkvg_on
+                            else None
+                        ),
+                        nvfp4_o=(
+                            pack_nvfp4_adjoint_weight(binding.w_o, n_aug_tail=nvfp4_bwd_aug_tails[1])
+                            if nvfp4_o_on
+                            else None
+                        ),
+                        nvfp4_gu=(
+                            pack_nvfp4_adjoint_weight(binding.w_gu, n_aug_tail=nvfp4_bwd_aug_tails[2])
+                            if nvfp4_gu_on
+                            else None
+                        ),
+                        nvfp4_down=(
+                            pack_nvfp4_adjoint_weight(binding.w_down, n_aug_tail=nvfp4_bwd_aug_tails[3])
+                            if nvfp4_down_on
+                            else None
+                        ),
                         nvfp4_fwd_gu=nvfp4_fwd_gu,
                         nvfp4_fwd_down=nvfp4_fwd_down,
                         reconstruct_bwd=reconstruct_bwd,
                         mxfp8_w_aug=layer_w_aug,
                         nvfp4_w_aug=layer_nvfp4_w_aug,
+                        nvfp4_w_bwd_aug=layer_nvfp4_w_bwd_aug,
                     )
                     setattr(layer, _FP8_PACK_ATTR, (vkey, pack))
                     setattr(layer, _FP8_BOUND_ATTR, None)
@@ -1503,6 +1688,8 @@ def _attach_frozen_fp8_packs(
                             aug_tails,
                             layer_nvfp4_w_aug,
                             nvfp4_aug_tails,
+                            layer_nvfp4_w_bwd_aug,
+                            nvfp4_bwd_aug_tails,
                         ),
                         min_m,
                         nvfp4_mode,
@@ -3035,18 +3222,37 @@ def _mlp_tiled_backward(
     s_d = binding.lora_d.scaling
     s_gu = (s_g, s_u)
     has_saved_h_gu = saved_h_g is not None and saved_h_u is not None
-    # Each tile finishes reading d_y_down[t0:t1] before writing d_h2[t0:t1], so reusing d_y_down saves one hidden slab.
-    d_h2 = (
-        d_y_down
-        if (
-            reuse_d_y_down
-            and d_y_down.shape == like.shape
-            and d_y_down.dtype == dt
-            and d_y_down.is_contiguous()
-            and (h2 is None or d_y_down.data_ptr() != h2.data_ptr())
-        )
-        else torch.empty_like(like)
+    hidden = like.shape[1]
+    r_d = lc.a_d.shape[0]
+    down_bwd_aug = (
+        _nvfp4_bwd_aug_entry(binding.fp8, "down", like.device)
+        if (dyd_row_fp8 is None and like.is_cuda and binding.lora_d.b.dtype == dt)
+        else None
     )
+    gu_bwd_aug = (
+        _nvfp4_bwd_aug_entry(binding.fp8, "gu", like.device)
+        if (shared_gu and like.is_cuda and lc.b_g.dtype == dt and lc.b_u.dtype == dt)
+        else None
+    )
+    if gu_bwd_aug is not None:
+        d_h2_aug: torch.Tensor | None = torch.empty((tokens, gu_bwd_aug.n_dim), device=like.device, dtype=dt)
+        d_h2 = d_h2_aug[:, :hidden]
+        dh_gu_all: torch.Tensor | None = d_h2_aug[:, hidden : hidden + r_g + r_u]
+    else:
+        d_h2_aug = None
+        # Each tile finishes reading d_y_down[t0:t1] before writing d_h2[t0:t1], so reusing d_y_down saves one hidden slab.
+        d_h2 = (
+            d_y_down
+            if (
+                reuse_d_y_down
+                and d_y_down.shape == like.shape
+                and d_y_down.dtype == dt
+                and d_y_down.is_contiguous()
+                and (h2 is None or d_y_down.data_ptr() != h2.data_ptr())
+            )
+            else torch.empty_like(like)
+        )
+        dh_gu_all = torch.empty((tokens, r_g + r_u), device=like.device, dtype=dt) if shared_gu else None
     d_a_d = torch.zeros_like(binding.lora_d.a, dtype=torch.float32)
     if saved_h_d is not None:
         d_b_d_out = _scaled_mm_grad(d_y_down.t(), saved_h_d, s_d, b_d_dtype)
@@ -3061,13 +3267,11 @@ def _mlp_tiled_backward(
         d_b_gu = None
         d_b_g = torch.zeros_like(binding.lora_g.b, dtype=torch.float32)
         d_b_u = torch.zeros_like(binding.lora_u.b, dtype=torch.float32)
-    d_hd_all = _scaled_mm_grad(d_y_down, lc.b_d, s_d, dt)
+    d_hd_all = None if down_bwd_aug is not None else _scaled_mm_grad(d_y_down, lc.b_d, s_d, dt)
     if shared_gu:
-        dh_gu_all: torch.Tensor | None = torch.empty((tokens, r_g + r_u), device=like.device, dtype=dt)
         d_a_gu: torch.Tensor | None = None
         d_a_g = d_a_u = None
     else:
-        dh_gu_all = None
         d_a_gu = None
         d_a_g = torch.zeros_like(binding.lora_g.a, dtype=torch.float32)
         d_a_u = torch.zeros_like(binding.lora_u.a, dtype=torch.float32)
@@ -3101,7 +3305,15 @@ def _mlp_tiled_backward(
                 h2_t, binding, inter, seeds_gu=seeds_gu, base_row=t0, out=dest, inplace_h2=shared_gu
             )
         fp8 = binding.fp8
-        if (
+        if down_bwd_aug is not None:
+            d_sw_raw = nvfp4_frozen_bwd_mm(dyd_t, binding.w_down, role="down", packed=down_bwd_aug)
+            if d_sw_raw.shape[1] == down_bwd_aug.n_dim:
+                d_sw_t = d_sw_raw[:, :inter]
+                d_hd_t = d_sw_raw[:, inter : inter + r_d]
+            else:
+                d_sw_t = d_sw_raw
+                d_hd_t = _scaled_mm_grad(dyd_t, lc.b_d, s_d, dt)
+        elif (
             dyd_row_fp8 is not None
             and fp8 is not None
             and fp8.down is not None
@@ -3109,9 +3321,12 @@ def _mlp_tiled_backward(
             and rows % 16 == 0
         ):
             d_sw_t = frozen_fp8_mm_nn_prequant_rowwise(dyd_row_fp8[0][t0:t1], dyd_row_fp8[1][t0:t1], fp8.down)
+            assert d_hd_all is not None
+            d_hd_t = d_hd_all[t0:t1]
         else:
             d_sw_t = _base_mm_nn(dyd_t, binding.w_down, fp8, "down")
-        d_hd_t = d_hd_all[t0:t1]
+            assert d_hd_all is not None
+            d_hd_t = d_hd_all[t0:t1]
         _add_dropped_mm_(d_sw_t, d_hd_t, lc.a_d, binding.drop_d, seed_d, base_row=t0)
         dgu_amax_t: torch.Tensor | None = None
         gu_nvfp4_entry = binding.fp8.nvfp4_gu if binding.fp8 is not None else None
@@ -3171,7 +3386,28 @@ def _mlp_tiled_backward(
         del d_hd_t, sw_t
 
         dh2_t = d_h2[t0:t1]
-        if gu_nvfp4_plan is not None and gu_nvfp4_entry is not None:
+        dh_gu_computed = False
+        if d_h2_aug is not None and gu_bwd_aug is not None:
+            dh2_aug_t = d_h2_aug[t0:t1]
+            if gu_nvfp4_plan is not None:
+                nvfp4_frozen_bwd_mm_prequant(gu_nvfp4_plan, gu_bwd_aug, dtype=dt, out=dh2_aug_t)
+                del gu_nvfp4_plan
+                dh_gu_computed = True
+            else:
+                res_aug = nvfp4_frozen_bwd_mm(
+                    d_gu_t,
+                    binding.w_gu,
+                    role="gu",
+                    packed=gu_bwd_aug,
+                    out=(dh2_aug_t if (rows >= 16 and rows % 16 == 0) else None),
+                )
+                if res_aug is dh2_aug_t or res_aug.shape[1] == gu_bwd_aug.n_dim:
+                    if res_aug is not dh2_aug_t:
+                        dh2_aug_t.copy_(res_aug)
+                    dh_gu_computed = True
+                else:
+                    dh2_t.copy_(res_aug)
+        elif gu_nvfp4_plan is not None and gu_nvfp4_entry is not None:
             nvfp4_frozen_bwd_mm_prequant(gu_nvfp4_plan, gu_nvfp4_entry, dtype=dt, out=dh2_t)
             del gu_nvfp4_plan
         elif dgu_amax_t is not None:
@@ -3182,38 +3418,39 @@ def _mlp_tiled_backward(
         if shared_gu:
             assert dh_gu_all is not None
             dh_gu_t = dh_gu_all[t0:t1]
-            if (
-                d_gu_t.is_cuda
-                and r_g == r_u
-                and d_gu_t.stride(1) == 1
-                and lc.b_g.dtype == dt
-                and lc.b_u.dtype == dt
-            ):
-                dy_n = d_gu_t.as_strided((2, rows, inter), (inter, d_gu_t.stride(0), 1))
-                dh_view = dh_gu_t.as_strided(
-                    (2, rows, r_g), (r_g, r_g + r_u, 1), storage_offset=dh_gu_t.storage_offset()
-                )
-                if lc.b_gu_scaled_view is not None:
-                    torch.bmm(dy_n, lc.b_gu_scaled_view, out=dh_view)
-                elif s_g == s_u:
-                    torch.baddbmm(
-                        _zero_1x1x1(like.device, dt),
-                        dy_n,
-                        torch.stack((lc.b_g, lc.b_u), dim=0),
-                        beta=0.0,
-                        alpha=s_g,
-                        out=dh_view,
+            if not dh_gu_computed:
+                if (
+                    d_gu_t.is_cuda
+                    and r_g == r_u
+                    and d_gu_t.stride(1) == 1
+                    and lc.b_g.dtype == dt
+                    and lc.b_u.dtype == dt
+                ):
+                    dy_n = d_gu_t.as_strided((2, rows, inter), (inter, d_gu_t.stride(0), 1))
+                    dh_view = dh_gu_t.as_strided(
+                        (2, rows, r_g), (r_g, dh_gu_t.stride(0), 1), storage_offset=dh_gu_t.storage_offset()
                     )
+                    if lc.b_gu_scaled_view is not None:
+                        torch.bmm(dy_n, lc.b_gu_scaled_view, out=dh_view)
+                    elif s_g == s_u:
+                        torch.baddbmm(
+                            _zero_1x1x1(like.device, dt),
+                            dy_n,
+                            torch.stack((lc.b_g, lc.b_u), dim=0),
+                            beta=0.0,
+                            alpha=s_g,
+                            out=dh_view,
+                        )
+                    else:
+                        torch.bmm(dy_n, torch.stack((lc.b_g, lc.b_u), dim=0), out=dh_view)
+                        if s_g != 1.0:
+                            dh_gu_t[:, :r_g].mul_(s_g)
+                        if s_u != 1.0:
+                            dh_gu_t[:, r_g:].mul_(s_u)
+                    del dh_view
                 else:
-                    torch.bmm(dy_n, torch.stack((lc.b_g, lc.b_u), dim=0), out=dh_view)
-                    if s_g != 1.0:
-                        dh_gu_t[:, :r_g].mul_(s_g)
-                    if s_u != 1.0:
-                        dh_gu_t[:, r_g:].mul_(s_u)
-                del dh_view
-            else:
-                _scaled_mm_into(d_gu_t[:, :inter], lc.b_g, s_g, dh_gu_t[:, :r_g])
-                _scaled_mm_into(d_gu_t[:, inter:], lc.b_u, s_u, dh_gu_t[:, r_g:])
+                    _scaled_mm_into(d_gu_t[:, :inter], lc.b_g, s_g, dh_gu_t[:, :r_g])
+                    _scaled_mm_into(d_gu_t[:, inter:], lc.b_u, s_u, dh_gu_t[:, r_g:])
             if has_saved_gu:
                 if not h2_already_dropped:
                     assert h2_t is not None
@@ -3728,11 +3965,14 @@ def _post_ff_norm_bwd_and_down_mm(
     binding: _LayerBinding,
     *,
     residual: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_dh: bool = False,
+):
     """Post-FF RMSNorm backward + frozen ``down_proj`` backward with Blackwell NVFP4 / Hopper RowFP8 producer fusion."""
     tokens, hidden = dx_out.shape
     fp8 = binding.fp8
     down_nvfp4_entry = fp8.nvfp4_down if fp8 is not None else None
+    down_bwd_aug = _nvfp4_bwd_aug_entry(fp8, "down", dx_out.device) if return_dh else None
+    r_d = int(binding.lora_cache.a_d.shape[0])
     down_nvfp4_plan = (
         prepare_nvfp4_delayed_prequant(down_nvfp4_entry, tokens, role="down", device=dx_out.device)
         if hidden <= 8192
@@ -3742,8 +3982,12 @@ def _post_ff_norm_bwd_and_down_mm(
         d_y_down = centered_rmsnorm_bwd_dx(
             dx_out, down_state, w_post_ff, rstd_post_ff, residual=residual, nvfp4_plan=down_nvfp4_plan
         )
-        d_swiglu = nvfp4_frozen_bwd_mm_prequant(down_nvfp4_plan, down_nvfp4_entry, dtype=dx_out.dtype)
-        return d_y_down, d_swiglu
+        d_sw_raw = nvfp4_frozen_bwd_mm_prequant(down_nvfp4_plan, down_nvfp4_entry, dtype=dx_out.dtype)
+        if down_bwd_aug is not None and d_sw_raw.shape[1] == down_bwd_aug.n_dim:
+            inter = down_bwd_aug.n_base_dim
+            return d_y_down, d_sw_raw[:, :inter], d_sw_raw[:, inter : inter + r_d]
+        d_swiglu = d_sw_raw[:, : down_nvfp4_entry.n_base_dim] if down_nvfp4_entry.n_aug_tail > 0 else d_sw_raw
+        return (d_y_down, d_swiglu, None) if return_dh else (d_y_down, d_swiglu)
     if _can_hopper_rowfp8(binding, tokens, hidden, "down", dx_out.device, dx_out.dtype, is_bwd=True) and hidden <= 8192:
         row_fp8 = _alloc_rowfp8_buf(tokens, hidden, dx_out.device)
         d_y_down = centered_rmsnorm_bwd_dx(
@@ -3751,10 +3995,16 @@ def _post_ff_norm_bwd_and_down_mm(
         )
         assert fp8 is not None and fp8.down is not None
         d_swiglu = frozen_fp8_mm_nn_prequant_rowwise(row_fp8[0], row_fp8[1], fp8.down)
-        return d_y_down, d_swiglu
+        return (d_y_down, d_swiglu, None) if return_dh else (d_y_down, d_swiglu)
     d_y_down = centered_rmsnorm_bwd_dx(dx_out, down_state, w_post_ff, rstd_post_ff, residual=residual)
+    if down_bwd_aug is not None:
+        d_sw_raw = nvfp4_frozen_bwd_mm(d_y_down, binding.w_down, role="down", packed=down_bwd_aug)
+        if d_sw_raw.shape[1] == down_bwd_aug.n_dim:
+            inter = down_bwd_aug.n_base_dim
+            return d_y_down, d_sw_raw[:, :inter], d_sw_raw[:, inter : inter + r_d]
+        return d_y_down, d_sw_raw, None
     d_swiglu = _base_mm_nn(d_y_down, binding.w_down, fp8, "down")
-    return d_y_down, d_swiglu
+    return (d_y_down, d_swiglu, None) if return_dh else (d_y_down, d_swiglu)
 
 
 def _apply_final_norm(model: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -4380,16 +4630,18 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 )
                 expand_swiglu_derivative_(gate_up, d_gate_up, mlp_tile)
             else:
-                d_y_down, d_swiglu = _post_ff_norm_bwd_and_down_mm(
+                d_y_down, d_swiglu, d_h_d = _post_ff_norm_bwd_and_down_mm(
                     dx_out,
                     down_state,
                     post_ff_weight,
                     rstd_post_ff,
                     binding,
                     residual=(x_mid if ctx.invert_post_ff else None),
+                    return_dh=True,
                 )
                 del down_state, rstd_post_ff, grad_out
-                d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
+                if d_h_d is None:
+                    d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
                 _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
                 if d_swiglu.is_cuda and inter >= 4096 and inter % 64 == 0:
                     gu_nvfp4_plan = prepare_nvfp4_delayed_prequant(
@@ -4417,6 +4669,13 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             del d_y_down, d_h_d, d_swiglu, h_d
 
             shared_gu = (binding.drop_gu <= 0.0) or (seed_g == seed_u)
+            r_g = lc.a_g.shape[0]
+            r_u = lc.a_u.shape[0]
+            gu_bwd_aug = (
+                _nvfp4_bwd_aug_entry(binding.fp8, "gu", d_gate_up.device)
+                if (shared_gu and d_gate_up.is_cuda and lc.b_g.dtype == dt and lc.b_u.dtype == dt)
+                else None
+            )
             use_gu_adjoint = (
                 shared_gu
                 and binding.fp8 is None
@@ -4430,8 +4689,22 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 d_h2 = d_h2_aug[:, :hidden]
                 dh_gu = d_h2_aug[:, hidden:]
                 del d_h2_aug
+            elif gu_bwd_aug is not None:
+                if gu_nvfp4_plan is not None:
+                    d_h2_raw = nvfp4_frozen_bwd_mm_prequant(gu_nvfp4_plan, gu_bwd_aug, dtype=dt)
+                    del gu_nvfp4_plan
+                else:
+                    d_h2_raw = nvfp4_frozen_bwd_mm(d_gate_up, binding.w_gu, role="gu", packed=gu_bwd_aug)
+                if d_h2_raw.shape[1] == gu_bwd_aug.n_dim:
+                    d_h2 = d_h2_raw[:, :hidden]
+                    dh_gu = d_h2_raw[:, hidden : hidden + r_g + r_u]
+                else:
+                    d_h2 = d_h2_raw
+                    dh_gu = None
             elif gu_nvfp4_plan is not None and gu_nvfp4_entry is not None:
                 d_h2 = nvfp4_frozen_bwd_mm_prequant(gu_nvfp4_plan, gu_nvfp4_entry, dtype=dt)
+                if gu_nvfp4_entry.n_aug_tail > 0:
+                    d_h2 = d_h2[:, :hidden]
                 del gu_nvfp4_plan
                 dh_gu = None
             elif dgu_amax is not None:
@@ -4441,8 +4714,6 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             else:
                 d_h2 = _base_mm_nn(d_gate_up, binding.w_gu, binding.fp8, "gu")
                 dh_gu = None
-            r_g = lc.a_g.shape[0]
-            r_u = lc.a_u.shape[0]
             use_bmm_gu = (
                 d_gate_up.is_cuda
                 and r_g == r_u
@@ -4606,11 +4877,24 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             and (d_y_o.is_cuda or _force_w_aug_override is True)
             and (tokens <= 4096 or not (d_y_o.is_cuda and _is_blackwell(d_y_o.device)))
         )
+        o_bwd_aug = (
+            _nvfp4_bwd_aug_entry(binding.fp8, "o", d_y_o.device)
+            if (d_y_o.is_cuda and lc.b_o.dtype == dt)
+            else None
+        )
         if use_o_adjoint:
             d_gated_aug = torch.mm(d_y_o, lc.w_o_aug)
             d_gated = d_gated_aug[:, :q_cols]
             d_h_o = d_gated_aug[:, q_cols:]
             del d_gated_aug
+        elif o_bwd_aug is not None:
+            d_gated_raw = nvfp4_frozen_bwd_mm(d_y_o, binding.w_o, role="o", packed=o_bwd_aug)
+            if d_gated_raw.shape[1] == o_bwd_aug.n_dim:
+                d_gated = d_gated_raw[:, :q_cols]
+                d_h_o = d_gated_raw[:, q_cols : q_cols + lc.a_o.shape[0]]
+            else:
+                d_gated = d_gated_raw
+                d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
         else:
             d_gated = _base_mm_nn(d_y_o, binding.w_o, binding.fp8, "o")
             d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
@@ -4755,49 +5039,75 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         )
         dx_in = None
 
+        qkvg_bwd_aug = (
+            _nvfp4_bwd_aug_entry(binding.fp8, "qkvg", d_qkvg.device)
+            if (
+                needs_dx
+                and shared_qkv
+                and d_qkvg.is_cuda
+                and lc.b_q.dtype == dt
+                and lc.b_k.dtype == dt
+                and lc.b_v.dtype == dt
+            )
+            else None
+        )
+
         def _qkvg_bwd_dx() -> torch.Tensor:
             if qkvg_nvfp4_plan is not None:
                 assert qkvg_nvfp4_entry is not None
                 quantize_nvfp4_prefix(d_qkvg, qkvg_nvfp4_plan)
-                return nvfp4_frozen_bwd_mm_prequant(qkvg_nvfp4_plan, qkvg_nvfp4_entry, dtype=dt)
+                res = nvfp4_frozen_bwd_mm_prequant(qkvg_nvfp4_plan, qkvg_nvfp4_entry, dtype=dt)
+                return res[:, :hidden] if (qkvg_nvfp4_entry.n_aug_tail > 0 and qkvg_bwd_aug is None) else res
+            if qkvg_bwd_aug is not None:
+                return nvfp4_frozen_bwd_mm(d_qkvg, binding.w_qkvg, role="qkvg", packed=qkvg_bwd_aug)
             return _base_mm_nn(d_qkvg, binding.w_qkvg, binding.fp8, "qkvg")
 
         if shared_qkv:
-            dh_qkv = torch.empty((tokens, r_q + r_k + r_v), device=x_2d.device, dtype=dt)
-            _scaled_mm_into(d_qkvg[:, :q_cols], lc.b_q, binding.lora_q.scaling, dh_qkv[:, :r_q])
-            if use_bmm_kv_dh:
-                kv_off = d_qkvg.storage_offset() + q_cols
-                kv_n = d_qkvg.as_strided((2, tokens, k_cols), (k_cols, d_qkvg.stride(0), 1), storage_offset=kv_off)
-                b_kv_b = lc.b_kv_pair if lc.b_kv_pair is not None else torch.stack((lc.b_k, lc.b_v), dim=0)
-                dh_kv_view = dh_qkv.as_strided(
-                    (2, tokens, r_k), (r_k, dh_qkv.stride(0), 1), storage_offset=dh_qkv.storage_offset() + r_q
-                )
-                if binding.lora_k.scaling == binding.lora_v.scaling:
-                    torch.baddbmm(
-                        _zero_1x1x1(d_qkvg.device, dt),
-                        kv_n,
-                        b_kv_b,
-                        beta=0.0,
-                        alpha=binding.lora_k.scaling,
-                        out=dh_kv_view,
-                    )
+            d_h1_pre: torch.Tensor | None = None
+            dh_qkv: torch.Tensor | None = None
+            if qkvg_bwd_aug is not None:
+                d_h1_raw = _qkvg_bwd_dx()
+                if d_h1_raw.shape[1] == qkvg_bwd_aug.n_dim:
+                    d_h1_pre = d_h1_raw[:, :hidden]
+                    dh_qkv = d_h1_raw[:, hidden : hidden + r_q + r_k + r_v]
                 else:
-                    torch.bmm(kv_n, b_kv_b, out=dh_kv_view)
-                    if binding.lora_k.scaling != 1.0:
-                        dh_qkv[:, r_q : r_q + r_k].mul_(binding.lora_k.scaling)
-                    if binding.lora_v.scaling != 1.0:
-                        dh_qkv[:, r_q + r_k :].mul_(binding.lora_v.scaling)
-                del dh_kv_view
-            else:
-                _scaled_mm_into(
-                    d_qkvg[:, q_cols : q_cols + k_cols], lc.b_k, binding.lora_k.scaling, dh_qkv[:, r_q : r_q + r_k]
-                )
-                _scaled_mm_into(
-                    d_qkvg[:, q_cols + k_cols : q_cols + 2 * k_cols],
-                    lc.b_v,
-                    binding.lora_v.scaling,
-                    dh_qkv[:, r_q + r_k :],
-                )
+                    d_h1_pre = d_h1_raw
+            if dh_qkv is None:
+                dh_qkv = torch.empty((tokens, r_q + r_k + r_v), device=x_2d.device, dtype=dt)
+                _scaled_mm_into(d_qkvg[:, :q_cols], lc.b_q, binding.lora_q.scaling, dh_qkv[:, :r_q])
+                if use_bmm_kv_dh:
+                    kv_off = d_qkvg.storage_offset() + q_cols
+                    kv_n = d_qkvg.as_strided((2, tokens, k_cols), (k_cols, d_qkvg.stride(0), 1), storage_offset=kv_off)
+                    b_kv_b = lc.b_kv_pair if lc.b_kv_pair is not None else torch.stack((lc.b_k, lc.b_v), dim=0)
+                    dh_kv_view = dh_qkv.as_strided(
+                        (2, tokens, r_k), (r_k, dh_qkv.stride(0), 1), storage_offset=dh_qkv.storage_offset() + r_q
+                    )
+                    if binding.lora_k.scaling == binding.lora_v.scaling:
+                        torch.baddbmm(
+                            _zero_1x1x1(d_qkvg.device, dt),
+                            kv_n,
+                            b_kv_b,
+                            beta=0.0,
+                            alpha=binding.lora_k.scaling,
+                            out=dh_kv_view,
+                        )
+                    else:
+                        torch.bmm(kv_n, b_kv_b, out=dh_kv_view)
+                        if binding.lora_k.scaling != 1.0:
+                            dh_qkv[:, r_q : r_q + r_k].mul_(binding.lora_k.scaling)
+                        if binding.lora_v.scaling != 1.0:
+                            dh_qkv[:, r_q + r_k :].mul_(binding.lora_v.scaling)
+                    del dh_kv_view
+                else:
+                    _scaled_mm_into(
+                        d_qkvg[:, q_cols : q_cols + k_cols], lc.b_k, binding.lora_k.scaling, dh_qkv[:, r_q : r_q + r_k]
+                    )
+                    _scaled_mm_into(
+                        d_qkvg[:, q_cols + k_cols : q_cols + 2 * k_cols],
+                        lc.b_v,
+                        binding.lora_v.scaling,
+                        dh_qkv[:, r_q + r_k :],
+                    )
             da_qkv_dt = a_q.dtype if (a_q.dtype == a_k.dtype == a_v.dtype) else torch.float32
             use_fused_h1_drop = (
                 needs_dx
@@ -4808,7 +5118,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
             if use_fused_h1_drop:
                 # Reuse dy_add's paired-lane dropout keep mask to emit h1_drop in-place over tmp_h1 (0 bit diffs, -51 launches).
-                d_h1 = _qkvg_bwd_dx()
+                d_h1 = d_h1_pre if d_h1_pre is not None else _qkvg_bwd_dx()
                 del d_qkvg
                 tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
                 dx_in = centered_rmsnorm_bwd_dx(
@@ -4847,7 +5157,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 d_a_v = d_a_qkv[r_q + r_k :] if d_a_qkv.dtype == a_v.dtype else d_a_qkv[r_q + r_k :].to(a_v.dtype)
                 del h1_drop
                 if needs_dx:
-                    d_h1 = _qkvg_bwd_dx()
+                    d_h1 = d_h1_pre if d_h1_pre is not None else _qkvg_bwd_dx()
                     if (
                         d_h1.is_cuda
                         and (_is_blackwell(d_h1.device) or tokens >= 2048)
@@ -5378,15 +5688,17 @@ def _static_bwd_layer(
         )
 
     # 1. Post-FF RMSNorm + MLP backward (overwrite save.gate_up in place -> 0 d_gate_up alloc!)
-    d_y_down, d_swiglu = _post_ff_norm_bwd_and_down_mm(
+    d_y_down, d_swiglu, d_h_d = _post_ff_norm_bwd_and_down_mm(
         dx_out,
         save.down_state,
         binding.w_post_ff,
         save.rstd_post_ff,
         binding,
         residual=(x_mid_val if save.invert_post_ff else None),
+        return_dh=True,
     )
-    d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
+    if d_h_d is None:
+        d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
     _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
     gu_nvfp4_entry = binding.fp8.nvfp4_gu if binding.fp8 is not None else None
     gu_nvfp4_plan = (
@@ -5448,13 +5760,41 @@ def _static_bwd_layer(
         and not nvfp4_bwd_uses("gu", grad_out.device)
         and tokens <= 4096
     )
+    gu_bwd_aug = (
+        _nvfp4_bwd_aug_entry(binding.fp8, "gu", grad_out.device)
+        if (grad_out.is_cuda and lc.b_g.dtype == dt and lc.b_u.dtype == dt)
+        else None
+    )
     if use_gu_adjoint:
         d_h2_aug = torch.mm(d_gate_up, lc.w_gu_aug)
         d_h2 = d_h2_aug[:, :hidden]
         dh_gu = d_h2_aug[:, hidden:]
+    elif gu_bwd_aug is not None:
+        if gu_nvfp4_plan is not None:
+            d_h2_raw = nvfp4_frozen_bwd_mm_prequant(gu_nvfp4_plan, gu_bwd_aug, dtype=dt)
+            del gu_nvfp4_plan
+        else:
+            d_h2_raw = nvfp4_frozen_bwd_mm(d_gate_up, binding.w_gu, role="gu", packed=gu_bwd_aug)
+        if d_h2_raw.shape[1] == gu_bwd_aug.n_dim:
+            d_h2 = d_h2_raw[:, :hidden]
+            dh_gu = d_h2_raw[:, hidden : hidden + 2 * r_g]
+        else:
+            d_h2 = d_h2_raw
+            dy_n = d_gate_up.as_strided((2, tokens, inter), (inter, d_gate_up.stride(0), 1))
+            dh_gu = torch.empty((tokens, 2 * r_g), device=grad_out.device, dtype=dt)
+            dh_view = dh_gu.as_strided((2, tokens, r_g), (r_g, 2 * r_g, 1))
+            if lc.b_gu_scaled_view is not None:
+                torch.bmm(dy_n, lc.b_gu_scaled_view, out=dh_view)
+            else:
+                b_gu_b = torch.stack((lc.b_g, lc.b_u), dim=0)
+                torch.baddbmm(
+                    _zero_1x1x1(d_gate_up.device, dt), dy_n, b_gu_b, beta=0.0, alpha=binding.lora_g.scaling, out=dh_view
+                )
     else:
         if gu_nvfp4_plan is not None and gu_nvfp4_entry is not None:
             d_h2 = nvfp4_frozen_bwd_mm_prequant(gu_nvfp4_plan, gu_nvfp4_entry, dtype=dt)
+            if gu_nvfp4_entry.n_aug_tail > 0:
+                d_h2 = d_h2[:, :hidden]
             del gu_nvfp4_plan
         elif dgu_amax is not None:
             d_h2 = _hopper_regime3_gu_bwd(d_gate_up, dgu_amax, binding)
@@ -5525,10 +5865,23 @@ def _static_bwd_layer(
         and not nvfp4_bwd_uses("o", grad_out.device)
         and (tokens <= 4096 or not is_bw)
     )
+    o_bwd_aug = (
+        _nvfp4_bwd_aug_entry(binding.fp8, "o", grad_out.device)
+        if (grad_out.is_cuda and lc.b_o.dtype == dt)
+        else None
+    )
     if use_o_adjoint:
         d_gated_aug = torch.mm(d_y_o, lc.w_o_aug)
         d_gated = d_gated_aug[:, :q_cols]
         d_h_o = d_gated_aug[:, q_cols:]
+    elif o_bwd_aug is not None:
+        d_gated_raw = nvfp4_frozen_bwd_mm(d_y_o, binding.w_o, role="o", packed=o_bwd_aug)
+        if d_gated_raw.shape[1] == o_bwd_aug.n_dim:
+            d_gated = d_gated_raw[:, :q_cols]
+            d_h_o = d_gated_raw[:, q_cols : q_cols + lc.a_o.shape[0]]
+        else:
+            d_gated = d_gated_raw
+            d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
     else:
         d_gated = _base_mm_nn(d_y_o, binding.w_o, binding.fp8, "o")
         d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
@@ -5635,13 +5988,39 @@ def _static_bwd_layer(
 
     _dispatch_dw(_run_db_qkv, d_qkvg)
 
-    dh_qkv = torch.empty((tokens, r_q + 2 * r_k), device=grad_out.device, dtype=dt)
-    _scaled_mm_into(d_qkvg[:, :q_cols], lc.b_q, binding.lora_q.scaling, dh_qkv[:, :r_q])
-    kv_n = d_qkvg.as_strided((2, tokens, k_cols), (k_cols, d_qkvg.stride(0), 1), storage_offset=q_cols)
-    dh_kv_view = dh_qkv.as_strided((2, tokens, r_k), (r_k, dh_qkv.stride(0), 1), storage_offset=r_q)
-    torch.baddbmm(
-        _zero_1x1x1(d_qkvg.device, dt), kv_n, lc.b_kv_pair, beta=0.0, alpha=binding.lora_k.scaling, out=dh_kv_view
+    qkvg_bwd_aug = (
+        _nvfp4_bwd_aug_entry(binding.fp8, "qkvg", grad_out.device)
+        if (needs_dx and grad_out.is_cuda and lc.b_q.dtype == dt and lc.b_k.dtype == dt and lc.b_v.dtype == dt)
+        else None
     )
+
+    def _qkvg_bwd_dx() -> torch.Tensor:
+        if qkvg_nvfp4_plan is not None:
+            assert qkvg_nvfp4_entry is not None
+            quantize_nvfp4_prefix(d_qkvg, qkvg_nvfp4_plan)
+            res = nvfp4_frozen_bwd_mm_prequant(qkvg_nvfp4_plan, qkvg_nvfp4_entry, dtype=dt)
+            return res[:, :hidden] if (qkvg_nvfp4_entry.n_aug_tail > 0 and qkvg_bwd_aug is None) else res
+        if qkvg_bwd_aug is not None:
+            return nvfp4_frozen_bwd_mm(d_qkvg, binding.w_qkvg, role="qkvg", packed=qkvg_bwd_aug)
+        return _base_mm_nn(d_qkvg, binding.w_qkvg, binding.fp8, "qkvg")
+
+    d_h1_pre: torch.Tensor | None = None
+    dh_qkv: torch.Tensor | None = None
+    if qkvg_bwd_aug is not None:
+        d_h1_raw = _qkvg_bwd_dx()
+        if d_h1_raw.shape[1] == qkvg_bwd_aug.n_dim:
+            d_h1_pre = d_h1_raw[:, :hidden]
+            dh_qkv = d_h1_raw[:, hidden : hidden + r_q + 2 * r_k]
+        else:
+            d_h1_pre = d_h1_raw
+    if dh_qkv is None:
+        dh_qkv = torch.empty((tokens, r_q + 2 * r_k), device=grad_out.device, dtype=dt)
+        _scaled_mm_into(d_qkvg[:, :q_cols], lc.b_q, binding.lora_q.scaling, dh_qkv[:, :r_q])
+        kv_n = d_qkvg.as_strided((2, tokens, k_cols), (k_cols, d_qkvg.stride(0), 1), storage_offset=q_cols)
+        dh_kv_view = dh_qkv.as_strided((2, tokens, r_k), (r_k, dh_qkv.stride(0), 1), storage_offset=r_q)
+        torch.baddbmm(
+            _zero_1x1x1(d_qkvg.device, dt), kv_n, lc.b_kv_pair, beta=0.0, alpha=binding.lora_k.scaling, out=dh_kv_view
+        )
 
     def _acc_da_qkv(h_src: torch.Tensor) -> None:
         da_qkv_view = _contiguous_grad_view(
@@ -5655,16 +6034,9 @@ def _static_bwd_layer(
             binding.lora_k.a.grad.add_(d_a_qkv[r_q : r_q + r_k])
             binding.lora_v.a.grad.add_(d_a_qkv[r_q + r_k :])
 
-    def _qkvg_bwd_dx() -> torch.Tensor:
-        if qkvg_nvfp4_plan is not None:
-            assert qkvg_nvfp4_entry is not None
-            quantize_nvfp4_prefix(d_qkvg, qkvg_nvfp4_plan)
-            return nvfp4_frozen_bwd_mm_prequant(qkvg_nvfp4_plan, qkvg_nvfp4_entry, dtype=dt)
-        return _base_mm_nn(d_qkvg, binding.w_qkvg, binding.fp8, "qkvg")
-
     dx_in = None
     if (is_bw or tokens >= 2048) and needs_dx and binding.drop_qkv > 0.0:
-        d_h1 = _qkvg_bwd_dx()
+        d_h1 = d_h1_pre if d_h1_pre is not None else _qkvg_bwd_dx()
         tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
         dx_in = centered_rmsnorm_bwd_dx(
             d_h1,
@@ -5684,7 +6056,7 @@ def _static_bwd_layer(
         )
         _dispatch_dw(lambda: _acc_da_qkv(h1_drop), dh_qkv, h1_drop)
         if needs_dx:
-            d_h1 = _qkvg_bwd_dx()
+            d_h1 = d_h1_pre if d_h1_pre is not None else _qkvg_bwd_dx()
             if (is_bw or tokens >= 2048) and binding.drop_qkv > 0.0:
                 tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
                 dx_in = centered_rmsnorm_bwd_dx(
@@ -5888,6 +6260,7 @@ def _build_text_model_forward(original):
         cur_fp8_mode, cur_fp8_be, cur_nvfp4 = precision_plan.graph_cache_key_for_tokens(tokens)
         cur_w_aug = precision_plan.mxfp8_w_aug_for_tokens(tokens)
         cur_nvfp4_w_aug = precision_plan.nvfp4_w_aug_for_tokens(tokens)
+        cur_nvfp4_w_bwd_aug = precision_plan.nvfp4_w_bwd_aug_for_tokens(tokens)
         cur_nvfp4_fwd = precision_plan.nvfp4_fwd_mode if cur_fp8_be != "" else "off"
         prev_fp8_key = (
             graph_cache._key[8]
@@ -5910,6 +6283,7 @@ def _build_text_model_forward(original):
                         nvfp4_fwd_mode=cur_nvfp4_fwd,
                         mxfp8_w_aug_requested=cur_w_aug,
                         nvfp4_w_aug_requested=cur_nvfp4_w_aug,
+                        nvfp4_w_bwd_aug_requested=cur_nvfp4_w_bwd_aug,
                     )
                 )
                 or (cur_fp8_mode == "off" and has_fp8_shadows)
@@ -5952,6 +6326,8 @@ def _build_text_model_forward(original):
                 mxfp8_w_aug_active=any(b.fp8 is not None and b.fp8.mxfp8_w_aug for b in bindings),
                 nvfp4_w_aug_requested=cur_nvfp4_w_aug,
                 nvfp4_w_aug_active=any(b.fp8 is not None and b.fp8.nvfp4_w_aug for b in bindings),
+                nvfp4_w_bwd_aug_requested=cur_nvfp4_w_bwd_aug,
+                nvfp4_w_bwd_aug_active=any(b.fp8 is not None and b.fp8.nvfp4_w_bwd_aug for b in bindings),
                 reconstruct_bwd=b0.fp8.reconstruct_bwd,
                 qkvg_nt_ptr=b0.fp8.qkvg.data_nt.data_ptr() if (b0.fp8.qkvg and b0.fp8.qkvg.data_nt is not None) else 0,
                 qkvg_nn_ptr=b0.fp8.qkvg.data_nn.data_ptr() if (b0.fp8.qkvg and b0.fp8.qkvg.data_nn is not None) else 0,
@@ -5969,6 +6345,8 @@ def _build_text_model_forward(original):
                 mxfp8_w_aug_active=False,
                 nvfp4_w_aug_requested=cur_nvfp4_w_aug,
                 nvfp4_w_aug_active=False,
+                nvfp4_w_bwd_aug_requested=cur_nvfp4_w_bwd_aug,
+                nvfp4_w_bwd_aug_active=False,
             )
         )
         shared_drop_on = _shared_lora_dropout_enabled()

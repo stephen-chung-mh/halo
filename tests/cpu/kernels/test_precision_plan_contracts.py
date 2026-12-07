@@ -350,6 +350,13 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     assert plan_4k_waug.nvfp4_w_aug is True
     assert plan_4k_waug.nvfp4_w_aug_for_tokens(4096) is True
     assert plan_4k_waug.nvfp4_w_aug_for_tokens(512) is False
+    assert plan_4k_waug.nvfp4_w_bwd_aug is False
+
+    monkeypatch.setenv("HALO_NVFP4_W_BWD_AUG", "1")
+    plan_4k_bwd = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
+    assert plan_4k_bwd.nvfp4_w_bwd_aug is True
+    assert plan_4k_bwd.nvfp4_w_bwd_aug_for_tokens(4096) is True
+    assert plan_4k_bwd.nvfp4_w_bwd_aug_for_tokens(512) is False
 
     plan_1k_sticky = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, existing_nvfp4_fwd_mode="mlp_prefix")
     assert plan_1k_sticky.nvfp4_fwd_mode == "mlp_prefix"
@@ -360,7 +367,13 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "off")
     monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "off")
     plan_exact = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
-    assert not plan_exact.int4_gu and not plan_exact.mxfp8_w_aug and not plan_exact.nvfp4_w_aug and plan_exact.nvfp4_fwd_mode == "off"
+    assert (
+        not plan_exact.int4_gu
+        and not plan_exact.mxfp8_w_aug
+        and not plan_exact.nvfp4_w_aug
+        and not plan_exact.nvfp4_w_bwd_aug
+        and plan_exact.nvfp4_fwd_mode == "off"
+    )
 
     # Named PrecisionGraphKey catches single-axis flips and does not thrash tiny models (w_aug_active=False).
     k = PrecisionGraphKey(
@@ -373,6 +386,8 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
         mxfp8_w_aug_active=False,
         nvfp4_w_aug_requested=True,
         nvfp4_w_aug_active=False,
+        nvfp4_w_bwd_aug_requested=True,
+        nvfp4_w_bwd_aug_active=False,
     )
     assert not k.needs_pre_pack_clear(
         fp8_mode="all",
@@ -381,6 +396,16 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
         nvfp4_fwd_mode="mlp_prefix",
         mxfp8_w_aug_requested=True,
         nvfp4_w_aug_requested=True,
+        nvfp4_w_bwd_aug_requested=True,
+    )
+    assert k.needs_pre_pack_clear(
+        fp8_mode="all",
+        fp8_backend="mxfp8",
+        nvfp4_bwd_mode="all",
+        nvfp4_fwd_mode="mlp_prefix",
+        mxfp8_w_aug_requested=True,
+        nvfp4_w_aug_requested=True,
+        nvfp4_w_bwd_aug_requested=False,
     )
     assert k.needs_pre_pack_clear(
         fp8_mode="all",

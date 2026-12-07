@@ -19,6 +19,8 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     nvfp4_bwd_uses,
     nvfp4_frozen_bwd_mm,
     nvfp4_w_aug_enabled,
+    nvfp4_w_bwd_aug_enabled,
+    pack_nvfp4_bwd_lora_b_slice_ref,
     pack_nvfp4_tail_slice,
     pack_nvfp4_weight_mse,
     set_nvfp4_bwd_cache_limit,
@@ -456,6 +458,51 @@ def test_nvfp4_w_aug_base_invariance_g_glob_cancellation_and_step1_parity() -> N
     assert NVFP4_W_AUG_GAUGE_INV * NVFP4_W_AUG_GAUGE == 1.0
     rel_lora = float((y_lora_nv - y_lora_exact).norm() / y_lora_exact.norm())
     assert rel_lora < 0.16
+
+
+def test_nvfp4_w_bwd_aug_n_disjoint_base_invariance_and_block_diag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """N-augmented NVFP4 backward ``W_bwd_aug`` keeps base rows/scales bit-exact, zeros Step 1, and packs ``B_blkdiag``."""
+    monkeypatch.delenv("HALO_NVFP4_W_BWD_AUG", raising=False)
+    assert nvfp4_w_bwd_aug_enabled() is False
+    monkeypatch.setenv("HALO_NVFP4_W_BWD_AUG", "1")
+    assert nvfp4_w_bwd_aug_enabled() is True
+
+    torch.manual_seed(13)
+    k_dim, n_base, n_tail = 256, 128, 128
+    w_kn = torch.randn((k_dim, n_base), dtype=torch.bfloat16) * 0.02
+
+    q0, sf0, sg0 = pack_nvfp4_weight_mse(w_kn)
+    qa, sfa, sga = pack_nvfp4_weight_mse(w_kn, n_aug_tail=n_tail)
+    assert torch.equal(sg0, sga)
+    assert qa.shape == (n_base + n_tail, k_dim // 2)
+    assert sfa.shape == (n_base + n_tail, k_dim // 16)
+    assert torch.equal(qa[:n_base], q0)
+    sf0_lin = _unswizzle_nvfp4_scales(sf0)
+    sfa_lin = _unswizzle_nvfp4_scales(sfa)
+    assert torch.equal(sfa_lin[:n_base], sf0_lin)
+    # Step 1 (B = 0): trailing rows and scales are exact zero.
+    assert int(qa[n_base:].sum().item()) == 0
+    assert float(sfa_lin[n_base:].float().abs().max().item()) == 0.0
+
+    # Step 25 (block-diagonal gu: B_g in cols 0..128 rows 128..192, B_u in cols 128..256 rows 192..256)
+    b_g = torch.randn((128, 64), dtype=torch.bfloat16) * 0.002
+    b_u = torch.randn((128, 64), dtype=torch.bfloat16) * 0.002
+    pack_nvfp4_bwd_lora_b_slice_ref(b_g, qa, sfa, sga, row_off=n_base, col_off=0, scaling=2.0)
+    pack_nvfp4_bwd_lora_b_slice_ref(b_u, qa, sfa, sga, row_off=n_base + 64, col_off=128, scaling=2.0)
+
+    # Frozen base rows and scales remain 100% bit-exact untouched.
+    assert torch.equal(qa[:n_base], q0)
+    assert torch.equal(_unswizzle_nvfp4_scales(sfa)[:n_base], sf0_lin)
+
+    w_deq = _dequantize_packed_nvfp4(qa, sfa, sga)
+    # Off-diagonal zero quadrants remain exact zero.
+    assert float(w_deq[n_base : n_base + 64, 128:].abs().max().item()) == 0.0
+    assert float(w_deq[n_base + 64 :, :128].abs().max().item()) == 0.0
+    dy = torch.randn((32, k_dim), dtype=torch.float32)
+    dh_got = dy @ w_deq[n_base:].t()
+    dh_ref = torch.cat([dy[:, :128] @ (2.0 * b_g.float()), dy[:, 128:] @ (2.0 * b_u.float())], dim=1)
+    cos = float(torch.nn.functional.cosine_similarity(dh_got.flatten(), dh_ref.flatten(), dim=0).item())
+    assert cos > 0.99
 
 
 if __name__ == "__main__":
