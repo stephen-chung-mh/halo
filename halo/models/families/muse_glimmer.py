@@ -23,6 +23,7 @@ from halo.kernels.lora_epilogues import (
     b32_int4_packed_tile_bytes,
     b128_int8_packed_row_bytes,
     b128_int8_packed_tile_bytes,
+    can_fused_swiglu_lora_bwd_tensors,
     fused_add_dropout_mm_,
     fused_b32_int4_swiglu_packed_bwd_with_out,
     fused_b128_swiglu_packed_bwd_with_out,
@@ -76,8 +77,6 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     batched_pack_nvfp4_lora_b,
     clear_nvfp4_bwd_cache,
     discard_nvfp4_weights,
-    fused_o_gate_nvfp4_bwd_enabled,
-    fused_swiglu_lora_bwd_enabled,
     nvfp4_bwd_uses,
     nvfp4_frozen_bwd_mm,
     nvfp4_frozen_bwd_mm_prequant,
@@ -1068,6 +1067,8 @@ class _LayerBinding:
     drop_d: float
     lora_cache: _LoraComputeCache
     fp8: _FrozenFP8Pack | None = None
+    fused_swiglu_lora_bwd: bool = False
+    fused_o_gate_nvfp4_bwd: bool = False
 
 
 def _layer_base_sources(layer: nn.Module) -> tuple[tuple[torch.Tensor, ...], ...]:
@@ -1203,6 +1204,9 @@ def _attach_frozen_fp8_packs(
     mxfp8_w_aug = bool(plan.mxfp8_w_aug and use_cached)
     nvfp4_w_aug = bool(plan.nvfp4_w_aug and use_cached)
     nvfp4_bwd_w_aug = bool(plan.nvfp4_bwd_w_aug and use_cached)
+    fused_swiglu_bwd = bool(plan.fused_swiglu_lora_bwd)
+    fused_o_gate_bwd = bool(plan.fused_o_gate_nvfp4_bwd)
+    bound_meta = (min_m, fused_swiglu_bwd, fused_o_gate_bwd)
     first_cached = getattr(layers[0], _FP8_PACK_ATTR, None) if layers else None
     recon_mode = frozen_fp8_reconstruct_bwd_mode()
     already_reconstruct = first_cached is not None and first_cached[1].reconstruct_bwd
@@ -1259,7 +1263,7 @@ def _attach_frozen_fp8_packs(
                 and binding.w_gu.dtype == torch.bfloat16
                 and binding.w_gu.shape[1] >= 128
                 and binding.w_gu.shape[1] % 128 == 0
-                and binding.w_gu.shape[0] % 64 == 0
+                and binding.w_gu.shape[0] % 128 == 0
                 and lc.b_g.dtype == torch.bfloat16
                 and lc.b_u.dtype == torch.bfloat16
                 and lc.b_g.is_contiguous()
@@ -1362,7 +1366,7 @@ def _attach_frozen_fp8_packs(
                             layer_nvfp4_bwd_w_aug,
                             nvfp4_gu_bwd_n_tail,
                         )
-                        and bound_hit[2] == min_m
+                        and bound_hit[2] == bound_meta
                         and bound_hit[3] == nvfp4_mode
                         and bound_hit[4] is True
                     ):
@@ -1402,7 +1406,13 @@ def _attach_frozen_fp8_packs(
                     pack = cached[1]
                     if not offload_base:
                         bound_hit = getattr(layer, _FP8_BOUND_ATTR, None)
-                        if bound_hit is not None and bound_hit[0] == id(binding) and bound_hit[1] == vkey and bound_hit[4] is False:
+                        if (
+                            bound_hit is not None
+                            and bound_hit[0] == id(binding)
+                            and bound_hit[1] == vkey
+                            and bound_hit[2] == bound_meta
+                            and bound_hit[4] is False
+                        ):
                             if reconstruct_bwd:
                                 for wf in (pack.qkvg, pack.o, pack.gu, pack.down):
                                     if wf is not None:
@@ -1560,6 +1570,8 @@ def _attach_frozen_fp8_packs(
             drop_d=binding.drop_d,
             lora_cache=binding.lora_cache,
             fp8=pack,
+            fused_swiglu_lora_bwd=fused_swiglu_bwd,
+            fused_o_gate_nvfp4_bwd=fused_o_gate_bwd,
         )
         if use_cached:
             if shadow_active:
@@ -1581,14 +1593,14 @@ def _attach_frozen_fp8_packs(
                             layer_nvfp4_bwd_w_aug,
                             nvfp4_gu_bwd_n_tail,
                         ),
-                        min_m,
+                        bound_meta,
                         nvfp4_mode,
                         True,
                         out_b,
                     ),
                 )
             else:
-                setattr(layer, _FP8_BOUND_ATTR, (id(binding), vkey, min_m, nvfp4_mode, False, out_b))
+                setattr(layer, _FP8_BOUND_ATTR, (id(binding), vkey, bound_meta, nvfp4_mode, False, out_b))
         out_bindings.append(out_b)
     if any_offloaded or any_dropped_bwd:
         torch.cuda.empty_cache()
@@ -1878,35 +1890,39 @@ def _can_fused_swiglu_lora_bwd(
     gu_nvfp4_plan,
     gu_nvfp4_entry: PackedNvfp4Weight | None,
     binding: _LayerBinding,
-    rows: int,
-    inter: int,
-    dt: torch.dtype,
+    gate_up: torch.Tensor,
+    d_swiglu: torch.Tensor,
+    d_h_d: torch.Tensor,
     h_d: torch.Tensor | None,
     h_g: torch.Tensor | None,
     h_u: torch.Tensor | None,
     shared_gu: bool,
+    *,
+    d_gate_up_out: torch.Tensor | None = None,
+    dad_out: torch.Tensor | None = None,
+    dbg_out: torch.Tensor | None = None,
+    dbu_out: torch.Tensor | None = None,
 ) -> tuple[bool, bool]:
     """Return ``(use_fused_swiglu, use_bwd_n_aug)`` for SwiGLU-LoRA-NVFP4 backward and Backward-N ``NVFP4-W_aug``."""
     if gu_nvfp4_plan is None or gu_nvfp4_entry is None or not shared_gu:
         return False, False
     lc = binding.lora_cache
-    r_d, r_g, r_u = int(lc.a_d.shape[0]), int(lc.a_g.shape[0]), int(lc.a_u.shape[0])
+    r_g, r_u = int(lc.a_g.shape[0]), int(lc.a_u.shape[0])
     use_bwd_n_aug = gu_nvfp4_entry.n_aug_tail >= (r_g + r_u)
-    if not fused_swiglu_lora_bwd_enabled():
+    if not binding.fused_swiglu_lora_bwd or h_d is None:
         return False, use_bwd_n_aug
-    ok = (
-        h_d is not None
-        and h_g is not None
-        and h_u is not None
-        and dt in (torch.bfloat16, torch.float16)
-        and lc.a_d.dtype == dt
-        and h_g.dtype == dt
-        and h_u.dtype == dt
-        and rows >= 16
-        and rows % 16 == 0
-        and inter >= 64
-        and inter % 64 == 0
-        and 1 <= max(r_d, r_g, r_u) <= 128
+    ok = can_fused_swiglu_lora_bwd_tensors(
+        gate_up,
+        d_swiglu,
+        d_h_d,
+        lc.a_d,
+        h_g,
+        h_u,
+        gu_nvfp4_plan,
+        d_gate_up_out=d_gate_up_out,
+        dad_out=dad_out,
+        dbg_out=dbg_out,
+        dbu_out=dbu_out,
     )
     return ok, use_bwd_n_aug
 
@@ -3293,25 +3309,25 @@ def _mlp_tiled_backward(
         gu_nvfp4_plan = None
         if like.is_cuda and inter >= 4096 and inter % 64 == 0:
             gu_nvfp4_plan = prepare_nvfp4_delayed_prequant(gu_nvfp4_entry, rows, role="gu", device=like.device)
-        gu_tile_fused_ok = (gu_t.dtype == dt) or (
-            gu_t.dtype == torch.uint8 and inter % 128 == 0 and gu_t.shape[1] == b32_int4_packed_row_bytes(inter)
-        )
+        hg_src = saved_h_g[t0:t1] if has_saved_h_gu else hg_t
+        hu_src = saved_h_u[t0:t1] if has_saved_h_gu else hu_t
         use_fused_tile, use_bwd_n_tile = _can_fused_swiglu_lora_bwd(
             gu_nvfp4_plan,
             gu_nvfp4_entry,
             binding,
-            rows,
-            inter,
-            dt,
+            gu_t,
+            d_sw_t,
+            d_hd_t,
             saved_h_d if d_b_d is None else None,
-            saved_h_g[t0:t1] if has_saved_h_gu else hg_t,
-            saved_h_u[t0:t1] if has_saved_h_gu else hu_t,
-            shared_gu and gu_tile_fused_ok,
+            hg_src,
+            hu_src,
+            shared_gu,
+            dad_out=d_a_d,
+            dbg_out=d_b_g,
+            dbu_out=d_b_u,
         )
         if use_fused_tile:
             assert gu_nvfp4_plan is not None and gu_nvfp4_entry is not None and dh_gu_all is not None
-            hg_src = saved_h_g[t0:t1] if has_saved_h_gu else hg_t
-            hu_src = saved_h_u[t0:t1] if has_saved_h_gu else hu_t
             assert hg_src is not None and hu_src is not None
             d_gu_t = (
                 None
@@ -4651,7 +4667,16 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                     )
                 shared_gu_pre = (binding.drop_gu <= 0.0) or (seed_g == seed_u)
                 use_fused_sw, use_bwd_n_aug = _can_fused_swiglu_lora_bwd(
-                    gu_nvfp4_plan, gu_nvfp4_entry, binding, tokens, inter, dt, h_d, h_g, h_u, shared_gu_pre
+                    gu_nvfp4_plan,
+                    gu_nvfp4_entry,
+                    binding,
+                    gate_up,
+                    d_swiglu,
+                    d_h_d,
+                    h_d,
+                    h_g,
+                    h_u,
+                    shared_gu_pre,
                 )
                 if use_fused_sw:
                     assert gu_nvfp4_plan is not None and gu_nvfp4_entry is not None
@@ -4944,9 +4969,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             else None
         )
         skip_bf16_dgate = (qkvg_nvfp4_plan is not None) or (not needs_dx)
+        fused_o_gate_on = (qkvg_nvfp4_plan is not None) and binding.fused_o_gate_nvfp4_bwd
         use_fused_o_bwd = (
             d_gated.is_cuda
-            and (tokens <= 1024 or (skip_bf16_dgate and fused_o_gate_nvfp4_bwd_enabled()))
+            and (tokens <= 1024 or fused_o_gate_on)
             and q_cols % (64 if qkvg_nvfp4_plan is not None else 32) == 0
             and 1 <= lc.a_o.shape[0] <= 128
             and dt in (torch.bfloat16, torch.float16)
@@ -5707,7 +5733,19 @@ def _static_bwd_layer(
         else None
     )
     use_fused_sw, use_bwd_n_aug = _can_fused_swiglu_lora_bwd(
-        gu_nvfp4_plan, gu_nvfp4_entry, binding, tokens, inter, dt, save.h_d, save.h_g, save.h_u, True
+        gu_nvfp4_plan,
+        gu_nvfp4_entry,
+        binding,
+        save.gate_up,
+        d_swiglu,
+        d_h_d,
+        save.h_d,
+        save.h_g,
+        save.h_u,
+        True,
+        dad_out=binding.lora_d.a.grad,
+        dbg_out=binding.lora_g.b.grad,
+        dbu_out=binding.lora_u.b.grad,
     )
 
     keep_until_join: list[torch.Tensor] = []
@@ -5908,9 +5946,10 @@ def _static_bwd_layer(
         else None
     )
     skip_bf16_dgate = (qkvg_nvfp4_plan is not None) or (not needs_dx)
+    fused_o_gate_on = (qkvg_nvfp4_plan is not None) and binding.fused_o_gate_nvfp4_bwd
     use_fused_o_bwd = (
         d_gated.is_cuda
-        and (tokens <= 1024 or (skip_bf16_dgate and fused_o_gate_nvfp4_bwd_enabled()))
+        and (tokens <= 1024 or fused_o_gate_on)
         and q_cols % (64 if qkvg_nvfp4_plan is not None else 32) == 0
         and 1 <= lc.a_o.shape[0] <= 128
         and dt in (torch.bfloat16, torch.float16)

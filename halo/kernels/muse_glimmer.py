@@ -2609,9 +2609,8 @@ def _fused_o_dx_sigmoid_gate_dao_kernel(
             )
             cta_max = tl.maximum(cta_max, bmax)
         if HAS_DROP:
-            g_drop = tl.where(keep, gated.to(dho_ptr.dtype.element_ty).to(tl.float32) * drop_scale, 0.0).to(
-                dho_ptr.dtype.element_ty
-            )
+            g_in = gated.to(dho_ptr.dtype.element_ty).to(tl.float32) if EMIT_NVFP4 else gated
+            g_drop = tl.where(keep, g_in * drop_scale, 0.0).to(dho_ptr.dtype.element_ty)
         else:
             g_drop = gated.to(dho_ptr.dtype.element_ty)
         acc_dao = tl.dot(tl.trans(dho), g_drop, acc=acc_dao)
@@ -2676,6 +2675,7 @@ def fused_o_dx_sigmoid_gate_dao(
             or rows < 16
             or rows % 16 != 0
             or q_dim % 64 != 0
+            or nvfp4_col_offset < 0
             or nvfp4_col_offset % 64 != 0
             or nvfp4_col_offset + q_dim > total_k
         ):

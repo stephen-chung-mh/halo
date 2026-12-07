@@ -3162,6 +3162,8 @@ def _fused_swiglu_lora_bwd_nvfp4_kernel(
             dy_tot = dy + tl.where(keep, dx_lora * drop_scale, 0.0)
         else:
             dy_tot = dy + dx_lora
+        # Match exact BF16/FP16 d_swiglu rounding boundary produced by fused_add_dropout_mm_.
+        dy_tot = dy_tot.to(elem_ty).to(tl.float32)
 
         if INPUT_B32_INT4:
             sg = tl.load(
@@ -3314,6 +3316,63 @@ def _fused_swiglu_lora_bwd_nvfp4_kernel(
         )
 
 
+def can_fused_swiglu_lora_bwd_tensors(
+    gate_up: torch.Tensor,
+    d_swiglu: torch.Tensor,
+    d_h_d: torch.Tensor,
+    a_d: torch.Tensor,
+    h_g: torch.Tensor | None,
+    h_u: torch.Tensor | None,
+    nvfp4_plan: Nvfp4DelayedPrequantPlan | None,
+    *,
+    d_gate_up_out: torch.Tensor | None = None,
+    dad_out: torch.Tensor | None = None,
+    dbg_out: torch.Tensor | None = None,
+    dbu_out: torch.Tensor | None = None,
+) -> bool:
+    """Single source of truth for ``fused_swiglu_lora_bwd_nvfp4`` CUDA kernel eligibility."""
+    if nvfp4_plan is None or h_g is None or h_u is None or not d_swiglu.is_cuda:
+        return False
+    rows, inter = d_swiglu.shape
+    r_d = int(a_d.shape[0])
+    r_g = int(h_g.shape[1])
+    r_u = int(h_u.shape[1])
+    dt = d_swiglu.dtype
+    is_b32 = gate_up.dtype == torch.uint8
+    if is_b32:
+        gu_ok = (
+            inter % 128 == 0
+            and gate_up.ndim == 2
+            and gate_up.shape[0] == rows
+            and gate_up.shape[1] == b32_int4_packed_row_bytes(inter)
+            and gate_up.stride(1) == 1
+        )
+    else:
+        gu_ok = gate_up.dtype == dt and gate_up.ndim == 2 and gate_up.shape == (rows, 2 * inter) and gate_up.stride(1) == 1
+    return (
+        gu_ok
+        and dt in (torch.bfloat16, torch.float16)
+        and d_h_d.dtype == dt
+        and a_d.dtype == dt
+        and h_g.dtype == dt
+        and h_u.dtype == dt
+        and (d_gate_up_out is None or (d_gate_up_out.dtype == dt and d_gate_up_out.stride(1) == 1))
+        and d_swiglu.stride(1) == 1
+        and d_h_d.stride(1) == 1
+        and a_d.stride(1) == 1
+        and h_g.stride(1) == 1
+        and h_u.stride(1) == 1
+        and (dad_out is None or dad_out.stride(1) == 1)
+        and (dbg_out is None or dbg_out.stride(1) == 1)
+        and (dbu_out is None or dbu_out.stride(1) == 1)
+        and rows >= 16
+        and rows % 16 == 0
+        and inter >= 64
+        and inter % 64 == 0
+        and 1 <= max(r_d, r_g, r_u) <= 128
+    )
+
+
 def fused_swiglu_lora_bwd_nvfp4(
     gate_up: torch.Tensor,
     d_swiglu: torch.Tensor,
@@ -3359,35 +3418,23 @@ def fused_swiglu_lora_bwd_nvfp4(
     is_b32 = gate_up.dtype == torch.uint8
     has_drop = drop_p > 0.0
     write_bf16_dgu = d_gate_up_out is not None
-    if (
-        d_swiglu.is_cuda
-        and nvfp4_plan is not None
-        and dt in (torch.bfloat16, torch.float16)
-        and d_h_d.dtype == dt
-        and a_d.dtype == dt
-        and h_g.dtype == dt
-        and h_u.dtype == dt
-        and (not write_bf16_dgu or (d_gate_up_out is not None and d_gate_up_out.dtype == dt and d_gate_up_out.stride(1) == 1))
-        and d_swiglu.stride(1) == 1
-        and d_h_d.stride(1) == 1
-        and a_d.stride(1) == 1
-        and h_g.stride(1) == 1
-        and h_u.stride(1) == 1
-        and dad_dst.stride(1) == 1
-        and dbg_dst.stride(1) == 1
-        and dbu_dst.stride(1) == 1
-        and rows >= 16
-        and rows % 16 == 0
-        and inter >= 64
-        and inter % 64 == 0
-        and (not is_b32 or inter % 128 == 0)
-        and 1 <= max(r_d, r_g, r_u) <= 128
+    if can_fused_swiglu_lora_bwd_tensors(
+        gate_up,
+        d_swiglu,
+        d_h_d,
+        a_d,
+        h_g,
+        h_u,
+        nvfp4_plan,
+        d_gate_up_out=d_gate_up_out,
+        dad_out=dad_dst,
+        dbg_out=dbg_dst,
+        dbu_out=dbu_dst,
     ):
+        assert nvfp4_plan is not None
         if is_b32:
             gu_q, gu_s = _b32_int4_row_views(gate_up, rows, inter, device=dev)
         else:
-            if gate_up.stride(1) != 1 or gate_up.dtype != dt:
-                raise ValueError("BF16 gate_up must be contiguous with matching dtype")
             gu_q, gu_s = gate_up, gate_up
         r_pad = max(16, triton.next_power_of_2(max(r_d, r_g, r_u)))
         bm, bn = 128, 64
@@ -3470,6 +3517,12 @@ def fused_swiglu_lora_bwd_nvfp4(
                 dbg_dst.copy_(red_dbg)
                 dbu_dst.copy_(red_dbu)
         return dad_dst, dbg_dst, dbu_dst
+
+    if nvfp4_plan is not None:
+        raise ValueError(
+            "fused_swiglu_lora_bwd_nvfp4 received a non-None nvfp4_plan with ineligible inputs; "
+            "refusing to return without populating the prequantized NVFP4 plan"
+        )
 
     # Exact CPU / fallback reference matching BF16 & B32-INT4 semantics.
     if is_b32:
