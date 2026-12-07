@@ -16,6 +16,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from triton.language.extra import libdevice
 
 from halo.env import env_flag, env_int, env_str
+from halo.kernels.lowp.nvfp4_adjoint import Nvfp4DelayedPrequantPlan, nvfp4_emit_1d_block_vec4
 from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.masked_lora import (
     drop_threshold_u16,
@@ -49,9 +50,11 @@ __all__ = [
     "frozen_weight_version_key",
     "fused_attn_sigmoid_gate_fp8_fwd",
     "fused_post_norm_res_pre_norm_fp8_fwd",
+    "fused_post_norm_res_pre_norm_nvfp4_fwd",
     "fused_swiglu_fwd_b128_fp8_drop",
     "fused_swiglu_fwd_b32_int4_fp8_drop",
     "fused_swiglu_fwd_fp8_drop",
+    "fused_swiglu_fwd_nvfp4_drop",
     "pack_frozen_weight_fp8",
     "pack_mxfp8_tail_slice",
     "prealloc_bwd_fp8_scratch",
@@ -2150,6 +2153,395 @@ def fused_attn_sigmoid_gate_fp8_fwd(
         num_warps=4,
     )
     return q, sf_ret, gate_save
+
+
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _post_norm_res_pre_norm_nvfp4_fwd_tiled(
+    res_ptr,
+    y_ptr,
+    w_post_ptr,
+    w_pre_ptr,
+    inv_sq_ptr,
+    x_mid_ptr,
+    q_ptr,
+    sf_ptr,
+    ring_ptr,
+    out_s_glob_ptr,
+    step_ptr,
+    h_drop_ptr,
+    rstd_post_ptr,
+    rstd_pre_ptr,
+    seed_ptr,
+    stride_row,
+    stride_h_drop,
+    eps_post,
+    eps_pre,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    WRITE_DROP: tl.constexpr,
+    HAS_DROP: tl.constexpr,
+    HAS_INV_SQ: tl.constexpr,
+    EVEN_WIDTH: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    K_SF_PAD: tl.constexpr,
+    HEADROOM: tl.constexpr,
+):
+    """Sub-frame 512-wide 3-pass sandwich norm emitting delayed-scale NVFP4 (with optional static ``inv_sq``)
+    and exact unscaled ``fmix32``-dropped BF16 ``h_drop`` for LoRA-A."""
+    row = tl.program_id(0).to(tl.int64)
+    row_off = row * stride_row
+    out_dt = x_mid_ptr.dtype.element_ty
+
+    step = tl.load(step_ptr) & 0x7FFFFFFF
+    read_idx = step % 3
+    write_idx = (step + 1) % 3
+    clear_idx = (step + 2) % 3
+    prev_i32 = tl.load(ring_ptr + read_idx)
+    prev_amax = prev_i32.to(tl.float32, bitcast=True)
+    is_valid = (prev_amax > 1e-9) & (prev_amax < 1e30)
+    fb_i32 = tl.load(ring_ptr + 3, mask=~is_valid, other=0)
+    fb_amax = fb_i32.to(tl.float32, bitcast=True)
+    safe_amax = tl.where(is_valid, prev_amax, tl.where((fb_amax > 1e-9) & (fb_amax < 1e30), fb_amax, 1.0))
+    s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
+    inv_s_glob = 1.0 / s_glob
+    if row == 0:
+        tl.store(out_s_glob_ptr, s_glob)
+        tl.store(ring_ptr + clear_idx, prev_i32 & 0)
+        tl.store(ring_ptr + 3, prev_i32, mask=is_valid)
+
+    acc_y2 = tl.zeros((512,), dtype=tl.float32)
+    for c0 in tl.static_range(0, HIDDEN, 512):
+        cols = c0 + tl.arange(0, 512)
+        y = tl.load(y_ptr + row_off + cols, eviction_policy="evict_last").to(tl.float32)
+        acc_y2 += y * y
+    rstd_post = tl.rsqrt(tl.sum(acc_y2, axis=0) / HIDDEN + eps_post)
+    tl.store(rstd_post_ptr + row, rstd_post)
+
+    acc_x2 = tl.zeros((512,), dtype=tl.float32)
+    for c0 in tl.static_range(0, HIDDEN, 512):
+        cols = c0 + tl.arange(0, 512)
+        y = tl.load(y_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
+        w_post = tl.load(w_post_ptr + cols, eviction_policy="evict_last").to(tl.float32)
+        res = tl.load(res_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
+        normed = ((y * rstd_post) * (1.0 + w_post)).to(out_dt).to(tl.float32)
+        x_mid_dt = (res + normed).to(out_dt)
+        tl.store(x_mid_ptr + row_off + cols, x_mid_dt, eviction_policy="evict_last")
+        xm = x_mid_dt.to(tl.float32)
+        acc_x2 += xm * xm
+    rstd_pre = tl.rsqrt(tl.sum(acc_x2, axis=0) / HIDDEN + eps_pre)
+    tl.store(rstd_pre_ptr + row, rstd_pre)
+
+    seed_u32 = (
+        resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
+        if (WRITE_DROP and HAS_DROP)
+        else tl.full((), 0, tl.uint32)
+    )
+    hd_off = row * stride_h_drop
+    row_max = tl.full((), 0.0, tl.float32)
+    for g in tl.static_range(0, HIDDEN // 512):
+        c0 = g * 512
+        cols = c0 + tl.arange(0, 512)
+        xm = tl.load(x_mid_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
+        w_pre = tl.load(w_pre_ptr + cols, eviction_policy="evict_last").to(tl.float32)
+        h_dt = ((xm * rstd_pre) * (1.0 + w_pre)).to(out_dt)
+        h_f32 = h_dt.to(tl.float32)
+        if HAS_INV_SQ:
+            inv_s = tl.load(inv_sq_ptr + cols, eviction_policy="evict_last").to(tl.float32)
+            q_in = (h_f32 * inv_s).to(out_dt).to(tl.float32)
+        else:
+            q_in = h_f32
+        bmax = nvfp4_emit_1d_block_vec4(
+            q_in, row, c0, HIDDEN, HIDDEN, q_ptr, sf_ptr, s_glob, inv_s_glob, K_SF_PAD, 512
+        )
+        row_max = tl.maximum(row_max, bmax)
+        if WRITE_DROP:
+            if HAS_DROP:
+                keep = fmix32_pair_keep_row(
+                    base_row + row, c0, HIDDEN, seed_u32, thresh_u16.to(tl.uint32), 512, EVEN_WIDTH
+                )
+                h_dt = tl.where(keep, h_f32 * drop_scale, 0.0).to(h_drop_ptr.dtype.element_ty)
+            tl.store(h_drop_ptr + hd_off + cols, h_dt, eviction_policy="evict_first")
+    row_max_safe = tl.where((row_max == row_max) & (row_max < 1e30), row_max, 0.0)
+    row_max_i32 = row_max_safe.to(tl.int32, bitcast=True)
+    if row_max_i32 > tl.load(ring_ptr + write_idx, cache_modifier=".cg"):
+        tl.atomic_max(ring_ptr + write_idx, row_max_i32)
+
+
+def fused_post_norm_res_pre_norm_nvfp4_fwd(
+    residual: torch.Tensor,
+    y: torch.Tensor,
+    w_post: torch.Tensor,
+    eps_post: float,
+    w_pre: torch.Tensor,
+    eps_pre: float,
+    *,
+    plan: Nvfp4DelayedPrequantPlan,
+    inv_sq: torch.Tensor | None = None,
+    x_mid_out: torch.Tensor | None = None,
+    h_next_drop_out: torch.Tensor | None = None,
+    drop_p: float = 0.0,
+    drop_seed: int | torch.Tensor = 0,
+    base_row: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``(x_mid, rstd_post, rstd_pre)`` while emitting delayed-scale NVFP4 into ``plan`` and optional ``h_drop``."""
+    rows, hidden = y.shape
+    if y.stride(1) != 1 or residual.stride(1) != 1 or residual.stride(0) != y.stride(0):
+        y = y.contiguous()
+        residual = residual.contiguous()
+    x_mid = torch.empty_like(y) if x_mid_out is None else x_mid_out
+    if x_mid.stride(1) != 1 or x_mid.stride(0) != y.stride(0):
+        raise ValueError(
+            f"x_mid_out stride {x_mid.stride()} must match y stride {y.stride()} with unit inner stride"
+        )
+    rstd_post = torch.empty((rows,), device=y.device, dtype=torch.float32)
+    rstd_pre = torch.empty((rows,), device=y.device, dtype=torch.float32)
+    if rows == 0:
+        return x_mid, rstd_post, rstd_pre
+    write_drop = h_next_drop_out is not None
+    has_drop = write_drop and drop_p > 0.0
+    h_drop_arg = h_next_drop_out if write_drop else x_mid
+    if h_drop_arg.stride(1) != 1:
+        raise ValueError(f"h_next_drop_out requires unit inner stride, got {h_drop_arg.stride()}")
+    inv_sq_arg = inv_sq if inv_sq is not None else w_pre
+    seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y.device)
+    _post_norm_res_pre_norm_nvfp4_fwd_tiled[(rows,)](
+        residual,
+        y,
+        w_post,
+        w_pre,
+        inv_sq_arg,
+        x_mid,
+        plan.out_q,
+        plan.out_sf,
+        plan.ring,
+        plan.s_glob_buf,
+        plan.step_ptr,
+        h_drop_arg,
+        rstd_post,
+        rstd_pre,
+        seed_ptr,
+        y.stride(0),
+        h_drop_arg.stride(0),
+        float(eps_post),
+        float(eps_pre),
+        int(base_row),
+        drop_threshold_u16(drop_p) if has_drop else 0,
+        float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+        seed_i,
+        HAS_SEED_PTR=has_seed_ptr,
+        WRITE_DROP=write_drop,
+        HAS_DROP=has_drop,
+        HAS_INV_SQ=(inv_sq is not None),
+        EVEN_WIDTH=(hidden % 2 == 0),
+        HIDDEN=hidden,
+        K_SF_PAD=int(plan.k_sf_pad),
+        HEADROOM=float(plan.headroom),
+        num_warps=4,
+    )
+    return x_mid, rstd_post, rstd_pre
+
+
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _swiglu_fwd_nvfp4_drop_kernel(
+    gu_ptr,
+    sw_drop_ptr,
+    out_q_ptr,
+    out_sf_ptr,
+    ring_ptr,
+    out_s_glob_ptr,
+    step_ptr,
+    b128_q_ptr,
+    b128_s_ptr,
+    seed_ptr,
+    rows,
+    inter_dim,
+    n_groups,
+    stride_gu,
+    stride_sw,
+    stride_bq,
+    stride_bs,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    HAS_DROP: tl.constexpr,
+    SAVE_B128: tl.constexpr,
+    ROWS: tl.constexpr,
+    K_SF_PAD: tl.constexpr,
+    HEADROOM: tl.constexpr,
+):
+    """Single-pass SwiGLU + delayed-scale NVFP4 1x16 SWIZZLE_32_4_4 + fmix32-Drop (+ optional Block-128 INT8 save)."""
+    pid_m = tl.program_id(0)
+    grp = tl.program_id(1)
+    r = pid_m * ROWS + tl.arange(0, ROWS)
+    rmask = r < rows
+    r64 = r.to(tl.int64)
+    c0 = grp * 128
+    c = c0 + tl.arange(0, 128)
+    mask = rmask[:, None] & (c < inter_dim)[None, :]
+    out_dt = sw_drop_ptr.dtype.element_ty
+
+    step = tl.load(step_ptr) & 0x7FFFFFFF
+    read_idx = step % 3
+    write_idx = (step + 1) % 3
+    clear_idx = (step + 2) % 3
+    prev_i32 = tl.load(ring_ptr + read_idx)
+    prev_amax = prev_i32.to(tl.float32, bitcast=True)
+    is_valid = (prev_amax > 1e-9) & (prev_amax < 1e30)
+    fb_i32 = tl.load(ring_ptr + 3, mask=~is_valid, other=0)
+    fb_amax = fb_i32.to(tl.float32, bitcast=True)
+    safe_amax = tl.where(is_valid, prev_amax, tl.where((fb_amax > 1e-9) & (fb_amax < 1e30), fb_amax, 1.0))
+    s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
+    inv_s_glob = 1.0 / s_glob
+    if pid_m == 0 and grp == 0:
+        tl.store(out_s_glob_ptr, s_glob)
+        tl.store(ring_ptr + clear_idx, prev_i32 & 0)
+        tl.store(ring_ptr + 3, prev_i32, mask=is_valid)
+
+    gv = tl.load(gu_ptr + r64[:, None] * stride_gu + c[None, :], mask=mask, other=0.0).to(tl.float32)
+    uv = tl.load(gu_ptr + r64[:, None] * stride_gu + inter_dim + c[None, :], mask=mask, other=0.0).to(tl.float32)
+
+    if SAVE_B128:
+        sg = tl.maximum(tl.max(tl.abs(gv), axis=1) * (1.0 / 127.0), 1e-12)
+        su = tl.maximum(tl.max(tl.abs(uv), axis=1) * (1.0 / 127.0), 1e-12)
+        qg = libdevice.rint(tl.clamp(gv * (1.0 / sg[:, None]), -127.0, 127.0)).to(tl.int8)
+        qu = libdevice.rint(tl.clamp(uv * (1.0 / su[:, None]), -127.0, 127.0)).to(tl.int8)
+        tl.store(b128_q_ptr + r64[:, None] * stride_bq + c[None, :], qg, mask=mask)
+        tl.store(b128_q_ptr + r64[:, None] * stride_bq + inter_dim + c[None, :], qu, mask=mask)
+        gmask = rmask & (grp < n_groups)
+        tl.store(b128_s_ptr + r64 * stride_bs + grp, sg, mask=gmask)
+        tl.store(b128_s_ptr + r64 * stride_bs + n_groups + grp, su, mask=gmask)
+
+    sw_bf = ((gv * tl.sigmoid(gv)) * uv).to(out_dt)
+    sw_f32 = sw_bf.to(tl.float32)
+
+    sw_e, sw_o = tl.split(tl.reshape(sw_f32, (ROWS, 8, 8, 2)))
+    g_max_raw = tl.maximum(tl.max(tl.abs(sw_e), axis=2), tl.max(tl.abs(sw_o), axis=2))
+    cta_max = tl.max(tl.where(rmask[:, None], g_max_raw, 0.0))
+    g_max = tl.maximum(g_max_raw, 1e-12)
+    s_f8 = tl.minimum((g_max * (1.0 / 6.0)) * inv_s_glob, 448.0).to(tl.float8e4nv)
+    inv_eff_s = (1.0 / tl.maximum(s_f8.to(tl.float32) * s_glob, 1e-12))[:, :, None]
+    packed_u32 = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; cvt.u32.u8 $0, tmp; }",
+        constraints="=r,f,f",
+        args=[sw_e * inv_eff_s, sw_o * inv_eff_s],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    packed_2d = tl.reshape(packed_u32.to(tl.uint8), (ROWS, 64))
+    qk_offs = (c0 // 2) + tl.arange(0, 64)
+    tl.store(
+        out_q_ptr + r64[:, None] * (inter_dim // 2) + qk_offs[None, :],
+        packed_2d,
+        mask=rmask[:, None] & (qk_offs[None, :] < (inter_dim // 2)),
+    )
+    m_tile = r64 // 128
+    m_quad = (r64 % 128) // 32
+    m_in32 = r64 % 32
+    s_3d = tl.reshape(s_f8, (ROWS, 2, 4))
+    q_idx = grp * 2 + tl.arange(0, 2)
+    g4 = tl.arange(0, 4)
+    sf_idx = (
+        (m_tile[:, None, None] * (K_SF_PAD // 4) + q_idx[None, :, None].to(tl.int64)) * 512
+        + m_in32[:, None, None] * 16
+        + m_quad[:, None, None] * 4
+        + g4[None, None, :]
+    )
+    sf_m = rmask[:, None, None] & ((q_idx[None, :, None] * 4 + g4[None, None, :]) < (inter_dim // 16))
+    tl.store(out_sf_ptr + sf_idx, s_3d, mask=sf_m)
+
+    cta_max_safe = tl.where((cta_max == cta_max) & (cta_max < 1e30), cta_max, 0.0)
+    cta_max_i32 = cta_max_safe.to(tl.int32, bitcast=True)
+    if cta_max_i32 > tl.load(ring_ptr + write_idx, cache_modifier=".cg"):
+        tl.atomic_max(ring_ptr + write_idx, cta_max_i32)
+
+    if HAS_DROP:
+        thr_u32 = thresh_u16.to(tl.uint32)
+        seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
+        keep = fmix32_pair_keep_2d((base_row + r).to(tl.uint32), c0, inter_dim, seed_u32, thr_u32, 128, True)
+        sw_out = tl.where(keep, sw_f32 * drop_scale, 0.0).to(out_dt)
+        tl.store(sw_drop_ptr + r64[:, None] * stride_sw + c[None, :], sw_out, mask=mask)
+    else:
+        tl.store(sw_drop_ptr + r64[:, None] * stride_sw + c[None, :], sw_bf, mask=mask)
+
+
+def fused_swiglu_fwd_nvfp4_drop(
+    gate_up: torch.Tensor,
+    *,
+    plan: Nvfp4DelayedPrequantPlan,
+    sw_out: torch.Tensor | None = None,
+    packed_out: torch.Tensor | None = None,
+    save_b128: bool = False,
+    drop_p: float = 0.0,
+    drop_seed: int | torch.Tensor = 0,
+    base_row: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Compute ``sw_drop`` (+ optional Block-128 INT8 packed ``gate_up``) while emitting delayed-scale NVFP4 into ``plan``."""
+    rows, two_i = gate_up.shape
+    inter = two_i // 2
+    n_groups = inter // 128
+    sw_drop = (
+        sw_out[:rows]
+        if (sw_out is not None and sw_out.shape[0] >= rows and sw_out.shape[1] == inter)
+        else torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype)
+    )
+    packed: torch.Tensor | None = None
+    if save_b128:
+        row_bytes = 2 * inter + 2 * n_groups * 4
+        packed = (
+            torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8)
+            if packed_out is None
+            else packed_out
+        )
+    if rows == 0:
+        return sw_drop, packed
+    if save_b128:
+        assert packed is not None
+        bq_view = packed.view(torch.int8)[:, : 2 * inter]
+        bs_view = packed.view(torch.float32)[:, inter // 2 :]
+        rows_blk, warps = 8, 2
+    else:
+        bq_view = gate_up
+        bs_view = plan.s_glob_buf
+        rows_blk, warps = 16, 4
+    has_drop = drop_p > 0.0
+    seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, gate_up.device)
+    _swiglu_fwd_nvfp4_drop_kernel[(triton.cdiv(rows, rows_blk), n_groups)](
+        gate_up,
+        sw_drop,
+        plan.out_q,
+        plan.out_sf,
+        plan.ring,
+        plan.s_glob_buf,
+        plan.step_ptr,
+        bq_view,
+        bs_view,
+        seed_ptr,
+        rows,
+        inter,
+        n_groups,
+        gate_up.stride(0),
+        sw_drop.stride(0),
+        bq_view.stride(0) if save_b128 else 0,
+        bs_view.stride(0) if save_b128 else 0,
+        int(base_row),
+        drop_threshold_u16(drop_p) if has_drop else 0,
+        float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+        seed_i,
+        HAS_SEED_PTR=has_seed_ptr,
+        HAS_DROP=has_drop,
+        SAVE_B128=save_b128,
+        ROWS=rows_blk,
+        K_SF_PAD=int(plan.k_sf_pad),
+        HEADROOM=float(plan.headroom),
+        num_warps=warps,
+    )
+    return sw_drop, packed
 
 
 def frozen_fp8_mm_nt(

@@ -240,6 +240,7 @@ class StaticCompiledDecoderGraph:
         self._last_cos_ver: int | None = None
         self._last_sin_ref: weakref.ReferenceType[torch.Tensor] | None = None
         self._last_sin_ver: int | None = None
+        self._nvfp4_fwd_phase_table: Nvfp4GraphPhaseTable | None = None
         self._nvfp4_phase_table: Nvfp4GraphPhaseTable | None = None
 
         self.grad_slab = StaticGradSlab(params)
@@ -322,7 +323,9 @@ class StaticCompiledDecoderGraph:
             self.grad_slab.attach_and_zero()
             g_fwd = torch.cuda.CUDAGraph()
             g_bwd = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_fwd, pool=self._pool):
+            with capture_nvfp4_graph_slots(device) as fwd_phase_table, torch.cuda.graph(
+                g_fwd, pool=self._pool
+            ):
                 h_out, saves_cap = run_fwd_layers(
                     self.static_x, self.static_cos, self.static_sin, self.static_seeds_dev
                 )
@@ -353,6 +356,7 @@ class StaticCompiledDecoderGraph:
                 p.grad = g
         self._g_fwd = g_fwd
         self._g_bwd = g_bwd
+        self._nvfp4_fwd_phase_table = fwd_phase_table
         self._nvfp4_phase_table = phase_table
         self._saves_cap = saves_cap
         self.static_h_out = h_out
@@ -399,7 +403,12 @@ class StaticCompiledDecoderGraph:
         if hidden_states.data_ptr() != self.static_x.data_ptr():
             self.static_x.copy_(hidden_states.detach())
         if self._g_fwd is not None:
+            fwd_table = self._nvfp4_fwd_phase_table
+            if fwd_table is not None:
+                fwd_table.prepare_replay()
             self._g_fwd.replay()
+            if fwd_table is not None:
+                fwd_table.commit_replay()
             assert self.static_h_out is not None
             return self.static_h_out.detach()
         assert self._cpu_fwd is not None
@@ -449,6 +458,7 @@ class StaticCompiledDecoderGraph:
         self.grad_slab.detach_params(preserve_grads=True)
         self._g_fwd = None
         self._g_bwd = None
+        self._nvfp4_fwd_phase_table = None
         self._nvfp4_phase_table = None
         self._saves_cap = []
         self.static_h_out = None
