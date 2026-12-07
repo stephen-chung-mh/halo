@@ -15,7 +15,9 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.lora_epilogues import (
     fused_add_dropout_mm_,
     fused_drop_mm_fwd,
+    fused_glu_fwd_and_quant_b128,
     fused_lora_b_add_,
+    fused_lora_b_swiglu_quant_b128,
     fused_qkv_lora_b_add_,
     stateless_dropout,
     stateless_dropout_add_,
@@ -33,6 +35,7 @@ from halo.models.families.muse_glimmer import (
     apply_muse_glimmer_patches,
     run_fused_decoder_layer,
 )
+from halo.models.lora_cache import _LoraSlot, _pack_frozen_group, _resolve_lora_cache, _sync_lora_caches
 from halo.models.remat_planner import (
     TIER_ATTN_KEPT_DOWN_EXEMPT,
     TIER_DOWN_EXEMPT_CKPT,
@@ -1404,6 +1407,82 @@ def test_producer_fp8_fallback_rejects_cpu_unsupported():
         muse_glimmer.fused_post_norm_res_pre_norm_fwd(x, y, w, 1e-6, w, 1e-6, row_fp8_out=(q, s))
     with pytest.raises(ValueError, match="row_fp8_out"):
         muse_glimmer.fused_attn_sigmoid_gate_fwd(x, y, row_fp8_out=(q, s))
+
+
+def test_fused_lora_b_swiglu_quant_b128_cpu_parity():
+    """Verify fused_lora_b_swiglu_quant_b128 matches explicit LoRA-B addition + fused_glu_fwd_and_quant_b128."""
+    torch.manual_seed(7)
+    rows, inter, rank = 20, 256, 16
+    gu = torch.randn(rows, 2 * inter, dtype=torch.bfloat16)
+    h_g = torch.randn(rows, rank, dtype=torch.bfloat16) * 0.1
+    h_u = torch.randn(rows, rank, dtype=torch.bfloat16) * 0.1
+    b_g = torch.randn(inter, rank, dtype=torch.bfloat16) * 0.05
+    b_u = torch.randn(inter, rank, dtype=torch.bfloat16) * 0.05
+    s_g, s_u = 1.5, 0.75
+
+    gu_ref = gu.clone()
+    gu_ref[:, :inter] = (gu_ref[:, :inter].float() + (h_g.float() @ b_g.float().t()) * s_g).to(torch.bfloat16)
+    gu_ref[:, inter:] = (gu_ref[:, inter:].float() + (h_u.float() @ b_u.float().t()) * s_u).to(torch.bfloat16)
+    sw_ref, packed_ref = fused_glu_fwd_and_quant_b128(gu_ref)
+
+    gu_in = gu.clone()
+    sw_got, packed_got = fused_lora_b_swiglu_quant_b128(gu_in, h_g, b_g, s_g, h_u, b_u, s_u)
+    assert torch.equal(sw_got, sw_ref)
+    assert torch.equal(packed_got, packed_ref)
+    assert torch.equal(gu_in, gu)
+
+
+def test_aug_ver_box_tracks_external_base_mutation_vs_lora_refresh():
+    """Verify _sync_lora_caches fallback distinguishes normal LoRA-B border refreshes from external base mutations."""
+    hidden, q_dim, kv_dim, inter, rank = 32, 32, 16, 64, 12
+    layer = torch.nn.Module()
+    lin_o = torch.nn.Linear(q_dim, hidden, bias=False, dtype=torch.bfloat16)
+    lin_g = torch.nn.Linear(hidden, inter, bias=False, dtype=torch.bfloat16)
+    lin_u = torch.nn.Linear(hidden, inter, bias=False, dtype=torch.bfloat16)
+    for lin in (lin_o, lin_g, lin_u):
+        lin.weight.requires_grad_(False)
+    w_o, w_o_aug = _pack_frozen_group((lin_o,), augment_cols=rank)
+    w_gu, w_gu_aug = _pack_frozen_group((lin_g, lin_u), augment_cols=2 * rank)
+    assert w_o_aug is not None and w_gu_aug is not None
+
+    def _slot(in_f: int, out_f: int) -> _LoraSlot:
+        return _LoraSlot(
+            a=torch.nn.Parameter(torch.randn(rank, in_f, dtype=torch.bfloat16)),
+            b=torch.nn.Parameter(torch.randn(out_f, rank, dtype=torch.bfloat16)),
+            scaling=2.0,
+        )
+
+    slots = (
+        _slot(hidden, q_dim),
+        _slot(hidden, kv_dim),
+        _slot(hidden, kv_dim),
+        _slot(q_dim, hidden),
+        _slot(hidden, inter),
+        _slot(hidden, inter),
+        _slot(inter, hidden),
+    )
+    cache = _resolve_lora_cache(
+        layer, slots, torch.bfloat16, w_gu_aug=w_gu_aug, w_o_aug=w_o_aug, inter_dim=inter, q_dim=q_dim
+    )
+    assert cache.aug_ver_box is not None
+    _sync_lora_caches([cache], force_cat=True)
+    assert cache.aug_ver_box[1] == 0 and cache.aug_ver_box[3] == 0
+    assert int(w_o._version) == cache.aug_ver_box[0] and int(w_gu._version) == cache.aug_ver_box[2]
+
+    # Normal LoRA-B update + refresh bumps underlying storage version without incrementing external epoch.
+    with torch.no_grad():
+        slots[3].b.add_(0.01)
+        slots[4].b.add_(0.01)
+    _sync_lora_caches([cache], force_cat=True)
+    assert cache.aug_ver_box[1] == 0 and cache.aug_ver_box[3] == 0
+    assert int(w_o._version) == cache.aug_ver_box[0] and int(w_gu._version) == cache.aug_ver_box[2]
+
+    # External base mutation bumps _version outside _sync_lora_caches -> detected immediately & on next sync.
+    with torch.no_grad():
+        w_o.add_(0.05)
+    assert int(w_o._version) != cache.aug_ver_box[0]
+    _sync_lora_caches([cache], force_cat=True)
+    assert cache.aug_ver_box[1] == 1 and cache.aug_ver_box[3] == 0
 
 
 if __name__ == "__main__":

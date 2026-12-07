@@ -1391,6 +1391,159 @@ def _b128_row_views(
     return q_view, s_view
 
 
+@triton.jit(do_not_specialize=["m_dim", "s_g", "s_u"])
+def _fused_lora_b_swiglu_quant_b128_kernel(
+    gu_ptr,
+    sw_ptr,
+    q_out_ptr,
+    s_out_ptr,
+    hg_ptr,
+    bg_ptr,
+    hu_ptr,
+    bu_ptr,
+    m_dim,
+    inter_dim: tl.constexpr,
+    n_groups: tl.constexpr,
+    rank_dim: tl.constexpr,
+    stride_gum,
+    stride_swm,
+    stride_qm,
+    stride_sm,
+    stride_hgm,
+    stride_hum,
+    stride_bgn,
+    stride_bun,
+    s_g,
+    s_u,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Single-pass Hopper 3-in-1 ``LoRA-B_gu + SwiGLU + B128 INT8`` with zero BF16 ``gate_up`` writeback."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * 128 + tl.arange(0, 128)
+    mask_m = rm < m_dim
+    mask_n = rn < inter_dim
+    mask_mn = mask_m[:, None] & mask_n[None, :]
+    out_dt = gu_ptr.dtype.element_ty
+
+    acc_g = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+    acc_u = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+    for k0 in range(0, rank_dim, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        mk = rk < rank_dim
+        hg = tl.load(hg_ptr + rm[:, None] * stride_hgm + rk[None, :], mask=mask_m[:, None] & mk[None, :], other=0.0)
+        bg = tl.load(bg_ptr + rn[:, None] * stride_bgn + rk[None, :], mask=mask_n[:, None] & mk[None, :], other=0.0)
+        acc_g = tl.dot(hg, tl.trans(bg), acc_g)
+        hu = tl.load(hu_ptr + rm[:, None] * stride_hum + rk[None, :], mask=mask_m[:, None] & mk[None, :], other=0.0)
+        bu = tl.load(bu_ptr + rn[:, None] * stride_bun + rk[None, :], mask=mask_n[:, None] & mk[None, :], other=0.0)
+        acc_u = tl.dot(hu, tl.trans(bu), acc_u)
+
+    g_ptrs = gu_ptr + rm[:, None] * stride_gum + rn[None, :]
+    u_ptrs = g_ptrs + inter_dim
+    g_bf = (tl.load(g_ptrs, mask=mask_mn, other=0.0).to(tl.float32) + acc_g * s_g).to(out_dt)
+    u_bf = (tl.load(u_ptrs, mask=mask_mn, other=0.0).to(tl.float32) + acc_u * s_u).to(out_dt)
+    gf = tl.where(mask_mn, g_bf.to(tl.float32), 0.0)
+    uf = tl.where(mask_mn, u_bf.to(tl.float32), 0.0)
+    sw_bf = ((gf * tl.sigmoid(gf)) * uf).to(out_dt)
+    tl.store(sw_ptr + rm[:, None] * stride_swm + rn[None, :], sw_bf, mask=mask_mn)
+
+    sg = tl.maximum(tl.max(tl.abs(gf), axis=1) * (1.0 / 127.0), 1e-12)
+    su = tl.maximum(tl.max(tl.abs(uf), axis=1) * (1.0 / 127.0), 1e-12)
+    qg = libdevice.rint(tl.clamp(gf * (1.0 / sg[:, None]), -127.0, 127.0)).to(tl.int8)
+    qu = libdevice.rint(tl.clamp(uf * (1.0 / su[:, None]), -127.0, 127.0)).to(tl.int8)
+    tl.store(q_out_ptr + rm[:, None] * stride_qm + rn[None, :], qg, mask=mask_mn)
+    tl.store(q_out_ptr + rm[:, None] * stride_qm + inter_dim + rn[None, :], qu, mask=mask_mn)
+    tl.store(s_out_ptr + rm * stride_sm + pid_n, sg, mask=mask_m)
+    tl.store(s_out_ptr + rm * stride_sm + n_groups + pid_n, su, mask=mask_m)
+
+
+def fused_lora_b_swiglu_quant_b128(
+    gate_up: torch.Tensor,
+    h_g: torch.Tensor,
+    b_g: torch.Tensor,
+    s_g: float,
+    h_u: torch.Tensor,
+    b_u: torch.Tensor,
+    s_u: float,
+    *,
+    sw_out: torch.Tensor | None = None,
+    packed_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``SwiGLU(gate_up + LoRA-B)`` and row-packed Block-128 INT8 tile in one pass (no ``gate_up`` writeback).
+
+    Caps Hopper ``num_warps=8`` register usage at ``maxnreg=128`` (2 CTAs/SM) to avoid the 130-reg occupancy cliff."""
+    rows, two_i = gate_up.shape
+    inter = two_i // 2
+    r_g = h_g.shape[1]
+    r_u = h_u.shape[1]
+    row_bytes = b128_int8_packed_row_bytes(inter)
+    n_groups = inter // _B128_GROUP
+    sw = torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype) if sw_out is None else sw_out
+    packed = (
+        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8)
+        if packed_out is None
+        else packed_out
+    )
+    q_view, s_view = _b128_row_views(packed, rows, inter, device=gate_up.device)
+    if rows == 0:
+        return sw, packed
+    if (
+        gate_up.is_cuda
+        and not _is_blackwell(gate_up.device)
+        and gate_up.dtype in (torch.bfloat16, torch.float16)
+        and gate_up.stride(1) == 1
+        and h_g.stride(1) == 1
+        and h_u.stride(1) == 1
+        and b_g.stride(1) == 1
+        and b_u.stride(1) == 1
+        and r_g == r_u
+        and r_g >= 16
+        and rows >= 16
+    ):
+        block_k = min(64, triton.next_power_of_2(r_g))
+        grid = (triton.cdiv(rows, 64), n_groups)
+        _fused_lora_b_swiglu_quant_b128_kernel[grid](
+            gate_up,
+            sw,
+            q_view,
+            s_view,
+            h_g,
+            b_g,
+            h_u,
+            b_u,
+            rows,
+            inter,
+            n_groups,
+            r_g,
+            gate_up.stride(0),
+            sw.stride(0),
+            q_view.stride(0),
+            s_view.stride(0),
+            h_g.stride(0),
+            h_u.stride(0),
+            b_g.stride(0),
+            b_u.stride(0),
+            float(s_g),
+            float(s_u),
+            BLOCK_M=64,
+            BLOCK_K=block_k,
+            num_warps=8,
+            num_stages=3,
+            maxnreg=128,
+        )
+        return sw, packed
+    gu_eff = gate_up.clone()
+    if gu_eff.is_cuda:
+        gu_eff[:, :inter].addmm_(h_g, b_g.t(), alpha=s_g)
+        gu_eff[:, inter:].addmm_(h_u, b_u.t(), alpha=s_u)
+    else:
+        gu_eff[:, :inter] = (gu_eff[:, :inter].float() + (h_g.float() @ b_g.float().t()) * s_g).to(gu_eff.dtype)
+        gu_eff[:, inter:] = (gu_eff[:, inter:].float() + (h_u.float() @ b_u.float().t()) * s_u).to(gu_eff.dtype)
+    return fused_glu_fwd_and_quant_b128(gu_eff, sw_out=sw, packed_out=packed)
+
+
 def fused_glu_fwd_and_quant_b128(
     gate_up: torch.Tensor,
     *,
@@ -1662,6 +1815,12 @@ def warm_lora_epilogue_kernels(
             fused_b128_swiglu_packed_bwd_with_out(
                 packed_1, sw_1, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1, row_amax_out=amax_1
             )
+            if lora_rank >= 16 and dtype in (torch.bfloat16, torch.float16):
+                h_gu16 = torch.zeros((16, 2 * lora_rank), device=device, dtype=dtype)
+                b_gu16 = torch.zeros((inter, lora_rank), device=device, dtype=dtype)
+                fused_lora_b_swiglu_quant_b128(
+                    gu, h_gu16[:, :lora_rank], b_gu16, 1.0, h_gu16[:, lora_rank:], b_gu16, 1.0
+                )
     if lora_rank >= 16 and (lora_rank & (lora_rank - 1)) == 0 and dtype in (torch.bfloat16, torch.float16):
         s_t = torch.zeros((16, lora_rank), device=device, dtype=dtype)
         d_t = torch.zeros((16, lora_rank), device=device, dtype=dtype)

@@ -27,6 +27,7 @@ from halo.kernels.lora_epilogues import (
     fused_glu_fwd_and_quant_b128,
     fused_lora_b_add_,
     fused_lora_b_swiglu_fwd,
+    fused_lora_b_swiglu_quant_b128,
     fused_qkv_lora_b_add_,
     stateless_dropout,
     stateless_dropout_,
@@ -44,6 +45,7 @@ from halo.kernels.lowp.frozen_fp8 import (
     frozen_weight_version_key,
     fused_attn_sigmoid_gate_fp8_fwd,
     fused_post_norm_res_pre_norm_fp8_fwd,
+    fused_swiglu_fwd_b128_fp8_drop,
     fused_swiglu_fwd_fp8_drop,
     pack_frozen_weight_fp8,
     rowwise_fp8_from_amax_and_drop,
@@ -1587,34 +1589,123 @@ def _mlp_tiled_forward(
         else:
             h2_fp8_t = None
         if (is_res and use_int8_res) or use_int8_host:
-            gu_t, hg_t, hu_t = _gu_lora_forward(
-                h2[t0:t1],
-                binding,
-                inter,
-                seeds_gu=seeds_gu,
-                base_row=t0,
-                out=gu_dst,
-                inplace_h2=inplace_h2,
-                h2_drop_buf=h2_drop_buf,
-                h2_dropped=h2_dropped_t,
-                h2_fp8=h2_fp8_t,
-                precomputed_h_gu=pre_h_t,
-                need_h=need_h_tile,
+            use_b128_mxfp8_down = (
+                not has_gu_aug_cols
+                and binding.fp8 is not None
+                and binding.fp8.down is not None
+                and binding.fp8.down.backend == "mxfp8"
+                and _can_fused_swiglu_fp8_down(binding, rows, inter, h2.device, h2.dtype)
             )
-            if use_int8_host:
-                host_slot = offload_session.acquire_fwd_slot(layer_idx, ti, rows)
-                sw_t, _ = fused_glu_fwd_and_quant_b128(gu_t, sw_out=sw_dst, packed_out=host_slot)
-                offload_session.commit_fwd_tile(layer_idx, ti, rows)
-            else:
-                sw_t, packed_u8 = fused_glu_fwd_and_quant_b128(gu_t, sw_out=sw_dst)
-                saved_res[ti] = packed_u8
-            if h_gu_all is not None and h_gu_pre is not h_gu_all:
-                if has_gu_aug_cols:
-                    h_gu_all[t0:t1].copy_(h2[t0:t1, hidden:])
+            use_hopper_b128_fused = (
+                not use_b128_mxfp8_down
+                and not has_gu_aug_cols
+                and h2.is_cuda
+                and not _is_blackwell(h2.device)
+                and h2.dtype in (torch.bfloat16, torch.float16)
+                and r_g == r_u
+                and r_g >= 16
+                and rows >= 16
+            )
+            if use_hopper_b128_fused:
+                if h2_fp8_t is not None and binding.fp8 is not None and binding.fp8.gu is not None:
+                    gu_t = _prequant_mm_nt(h2_fp8_t, binding.fp8.gu, out=gu_dst)
                 else:
+                    gu_t = _base_mm_nt(h2[t0:t1], binding.w_gu, binding.fp8, "gu", out=gu_dst)
+                if pre_h_t is not None:
+                    hg_t, hu_t = pre_h_t
+                elif binding.drop_gu <= 0.0 or _same_seed(*seeds_gu):
+                    if h2_dropped_t is not None:
+                        h2_d_t = h2_dropped_t
+                    else:
+                        h2_d_t = (
+                            stateless_dropout_(h2[t0:t1], binding.drop_gu, seeds_gu[0], base_row=t0)
+                            if inplace_h2
+                            else stateless_dropout(h2[t0:t1], binding.drop_gu, seeds_gu[0], base_row=t0)
+                        )
+                    h_gu_t = torch.mm(h2_d_t, lc.a_gu_cat.t())
+                    hg_t, hu_t = h_gu_t[:, :r_g], h_gu_t[:, r_g:]
+                else:
+                    hg_t, hu_t = fused_masked_lora_a_fwd(
+                        h2[t0:t1], (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
+                    )
+                host_slot = offload_session.acquire_fwd_slot(layer_idx, ti, rows) if use_int8_host else None
+                sw_t, packed_u8 = fused_lora_b_swiglu_quant_b128(
+                    gu_t,
+                    hg_t,
+                    lc.b_g,
+                    binding.lora_g.scaling,
+                    hu_t,
+                    lc.b_u,
+                    binding.lora_u.scaling,
+                    sw_out=sw_dst,
+                    packed_out=host_slot,
+                )
+                if use_int8_host:
+                    offload_session.commit_fwd_tile(layer_idx, ti, rows)
+                else:
+                    saved_res[ti] = packed_u8
+                if h_gu_all is not None and h_gu_pre is not h_gu_all:
                     h_gu_all[t0:t1, :r_g].copy_(hg_t)
                     h_gu_all[t0:t1, r_g:].copy_(hu_t)
-            del hg_t, hu_t, gu_t
+                del hg_t, hu_t, gu_t
+            else:
+                gu_t, hg_t, hu_t = _gu_lora_forward(
+                    h2[t0:t1],
+                    binding,
+                    inter,
+                    seeds_gu=seeds_gu,
+                    base_row=t0,
+                    out=gu_dst,
+                    inplace_h2=inplace_h2,
+                    h2_drop_buf=h2_drop_buf,
+                    h2_dropped=h2_dropped_t,
+                    h2_fp8=h2_fp8_t,
+                    precomputed_h_gu=pre_h_t,
+                    need_h=need_h_tile,
+                )
+                if h_gu_all is not None and h_gu_pre is not h_gu_all:
+                    if has_gu_aug_cols:
+                        h_gu_all[t0:t1].copy_(h2[t0:t1, hidden:])
+                    else:
+                        h_gu_all[t0:t1, :r_g].copy_(hg_t)
+                        h_gu_all[t0:t1, r_g:].copy_(hu_t)
+                del hg_t, hu_t
+                if use_b128_mxfp8_down:
+                    host_slot = offload_session.acquire_fwd_slot(layer_idx, ti, rows) if use_int8_host else None
+                    sw_drop_t, sw_q_t, sw_sf_t, packed_u8 = fused_swiglu_fwd_b128_fp8_drop(
+                        gu_t,
+                        sw_out=sw_dst,
+                        packed_out=host_slot,
+                        drop_p=binding.drop_d,
+                        drop_seed=seed_d,
+                        base_row=t0,
+                    )
+                    if use_int8_host:
+                        offload_session.commit_fwd_tile(layer_idx, ti, rows)
+                    else:
+                        saved_res[ti] = packed_u8
+                    del gu_t
+                    yd_t = y_down[t0:t1]
+                    assert binding.fp8 is not None and binding.fp8.down is not None
+                    frozen_fp8_mm_nt_prequant(sw_q_t, sw_sf_t, binding.fp8.down, out=yd_t)
+                    del sw_q_t, sw_sf_t
+                    hd_t = (
+                        torch.mm(sw_drop_t, lc.a_d.t(), out=h_d_all[t0:t1])
+                        if h_d_all is not None
+                        else torch.mm(sw_drop_t, lc.a_d.t())
+                    )
+                    if h_d_all is None:
+                        fused_lora_b_add_(yd_t, hd_t, lc.b_d, binding.lora_d.scaling)
+                    del sw_drop_t, hd_t
+                    continue
+                if use_int8_host:
+                    host_slot = offload_session.acquire_fwd_slot(layer_idx, ti, rows)
+                    sw_t, _ = fused_glu_fwd_and_quant_b128(gu_t, sw_out=sw_dst, packed_out=host_slot)
+                    offload_session.commit_fwd_tile(layer_idx, ti, rows)
+                else:
+                    sw_t, packed_u8 = fused_glu_fwd_and_quant_b128(gu_t, sw_out=sw_dst)
+                    saved_res[ti] = packed_u8
+                del gu_t
         else:
             use_fused_fp8_down = not has_gu_aug_cols and _can_fused_swiglu_fp8_down(
                 binding, rows, inter, h2.device, h2.dtype
@@ -2194,13 +2285,20 @@ def _post_attn_pre_ff_norm_fwd(
     x_mid_dst = fwd_arena.x_mid if (fwd_arena is not None and not keep_x_mid) else None
     gu_fp8_backend = binding.fp8.gu.backend if (binding.fp8 is not None and binding.fp8.gu is not None) else ""
     is_tiled_mlp = tier >= TIER_ATTN_KEPT_DOWN_EXEMPT and tokens > mlp_tile
-    want_mxfp8_tiled_nodrop = (
+    can_inplace_h2_drop = (
+        not use_h2_dual and not use_gu_aug and shared_gu and binding.drop_gu > 0.0 and h2_dst is not None
+    )
+    mxfp8_all_tiles = (not is_tiled_mlp) or (
+        mlp_tile % 128 == 0
+        and binding.fp8 is not None
+        and mlp_tile >= binding.fp8.min_m
+        and h2_tile_safe
+    )
+    want_mxfp8_nodual = (
         not use_h2_dual
-        and is_tiled_mlp
         and not use_gu_aug
         and gu_fp8_backend == "mxfp8"
-        and mlp_tile % 128 == 0
-        and h2_tile_safe
+        and mxfp8_all_tiles
         and hidden <= 8192
         and _can_fused_fp8_prequant(binding, "gu", tokens, hidden, x_2d.device, x_2d.dtype)
     )
@@ -2229,16 +2327,23 @@ def _post_attn_pre_ff_norm_fwd(
         )
         h2_fp8 = (h2_q, h2_sf)
         h2 = h2_dual_buf
-    elif want_mxfp8_tiled_nodrop:
+    elif want_mxfp8_nodual:
         h2_out_dst = h2_dst if h2_dst is not None else torch.empty((tokens, hidden), device=x_2d.device, dtype=x_2d.dtype)
+        # All tiles read h2_fp8 for base w_gu, so writing dropped h2 directly into h2_dst hoists full-seq a_gu with 0 extra bytes.
+        inplace_drop = can_inplace_h2_drop
         x_mid, h2_q, h2_sf, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fp8_fwd(
             x_2d, y_o, binding.w_post_attn, binding.eps_post_attn, binding.w_pre_ff, binding.eps_pre_ff,
             write_x_mid=True, x_mid_out=x_mid_dst,
-            q_out=None, h_next_drop_out=h2_out_dst, drop_p=0.0, drop_seed=0,
+            q_out=None, h_next_drop_out=h2_out_dst,
+            drop_p=(binding.drop_gu if inplace_drop else 0.0),
+            drop_seed=(seed_gu if inplace_drop else 0),
             backend="mxfp8",
         )
         h2_fp8 = (h2_q, h2_sf)
         h2 = h2_out_dst
+        if inplace_drop:
+            h2_dual_buf = h2_out_dst
+            use_h2_dual = True
     else:
         h2_fp8_tile_rows = 0
         if use_gu_aug:
@@ -2246,7 +2351,7 @@ def _post_attn_pre_ff_norm_fwd(
         elif not is_tiled_mlp:
             h2_fp8_kind = (
                 _can_producer_fp8(binding, tokens, hidden, "gu", x_2d.device, x_2d.dtype)
-                if (fwd_arena is None or tokens <= fwd_arena.sw_rows or use_h2_dual)
+                if (fwd_arena is None or tokens <= fwd_arena.sw_rows or use_h2_dual or can_inplace_h2_drop)
                 else None
             )
             if h2_fp8_kind not in ("deepgemm", "scaled_mm"):
@@ -2286,6 +2391,9 @@ def _post_attn_pre_ff_norm_fwd(
                 ),
                 forbidden=(x_2d, y_o, x_mid_dst, h2_dual_buf),
             )
+        if h2_fp8 is not None and can_inplace_h2_drop:
+            h2_dual_buf = h2_dst
+            use_h2_dual = True
         x_mid, h2, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fwd(
             x_2d, y_o, binding.w_post_attn, binding.eps_post_attn, binding.w_pre_ff, binding.eps_pre_ff,
             write_x_mid=True, x_mid_out=x_mid_dst,
@@ -3262,7 +3370,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         d_qkvg = torch.empty((tokens, q_cols + 2 * k_cols + q_cols), device=x_2d.device, dtype=dt)
         use_fused_o_bwd = (
             d_gated.is_cuda
-            and tokens <= 2048
+            and tokens <= 1024
             and q_cols % 32 == 0
             and 1 <= lc.a_o.shape[0] <= 128
             and dt in (torch.bfloat16, torch.float16)
@@ -3416,7 +3524,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 and d_qkvg.is_cuda
                 and binding.drop_qkv > 0.0
                 and dh_qkv.shape[1] not in (64, 128)
-                and _is_blackwell(d_qkvg.device)
+                and (_is_blackwell(d_qkvg.device) or tokens >= 2048)
             )
             if use_fused_h1_drop:
                 # Reuse dy_add's paired-lane dropout keep mask to emit h1_drop in-place over tmp_h1 (0 bit diffs, -51 launches).
@@ -4146,7 +4254,7 @@ def _static_bwd_layer(
     d_qkvg = torch.empty((tokens, q_cols + 2 * k_cols + q_cols), device=grad_out.device, dtype=dt)
     use_fused_o_bwd = (
         d_gated.is_cuda
-        and tokens <= 2048
+        and tokens <= 1024
         and q_cols % 32 == 0
         and 1 <= lc.a_o.shape[0] <= 128
         and dt in (torch.bfloat16, torch.float16)
@@ -4243,7 +4351,7 @@ def _static_bwd_layer(
             binding.lora_v.a.grad.add_(d_a_qkv[r_q + r_k :])
 
     dx_in = None
-    if is_bw and needs_dx and binding.drop_qkv > 0.0:
+    if (is_bw or tokens >= 2048) and needs_dx and binding.drop_qkv > 0.0:
         d_h1 = _base_mm_nn(d_qkvg, binding.w_qkvg, binding.fp8, "qkvg")
         tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
         dx_in = centered_rmsnorm_bwd_dx(
@@ -4447,10 +4555,8 @@ def _build_text_model_forward(original):
             and (
                 graph_cache._key[0] != batch
                 or graph_cache._key[1] != seq_len
-                or (
-                    fp8_mode == "off"
-                    and (has_fp8_shadows or (len(graph_cache._key) > 8 and graph_cache._key[8][0] != "off"))
-                )
+                or (len(graph_cache._key) > 8 and graph_cache._key[8][0] != fp8_mode)
+                or (fp8_mode == "off" and has_fp8_shadows)
             )
         ):
             graph_cache.clear()
@@ -4498,9 +4604,27 @@ def _build_text_model_forward(original):
                 b.w_qkvg.data_ptr(),
                 _tensor_version_safe(b.w_qkvg),
                 b.w_o.data_ptr(),
-                _tensor_version_safe(b.w_o),
+                (
+                    (
+                        b.lora_cache.aug_ver_box[1],
+                        0
+                        if _tensor_version_safe(b.w_o) == b.lora_cache.aug_ver_box[0]
+                        else _tensor_version_safe(b.w_o),
+                    )
+                    if (b.lora_cache.w_o_aug is not None and b.lora_cache.aug_ver_box is not None)
+                    else _tensor_version_safe(b.w_o)
+                ),
                 b.w_gu.data_ptr(),
-                _tensor_version_safe(b.w_gu),
+                (
+                    (
+                        b.lora_cache.aug_ver_box[3],
+                        0
+                        if _tensor_version_safe(b.w_gu) == b.lora_cache.aug_ver_box[2]
+                        else _tensor_version_safe(b.w_gu),
+                    )
+                    if (b.lora_cache.w_gu_aug is not None and b.lora_cache.aug_ver_box is not None)
+                    else _tensor_version_safe(b.w_gu)
+                ),
                 b.w_down.data_ptr(),
                 _tensor_version_safe(b.w_down),
                 b.lora_q.a.data_ptr(),

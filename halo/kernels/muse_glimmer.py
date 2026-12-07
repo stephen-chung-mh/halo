@@ -24,6 +24,7 @@ from halo.kernels.lowp.frozen_fp8 import (
     frozen_fp8_mode,
     fused_attn_sigmoid_gate_fp8_fwd,
     fused_post_norm_res_pre_norm_fp8_fwd,
+    fused_swiglu_fwd_b128_fp8_drop,
 )
 from halo.kernels.lowp.nvfp4_adjoint import (
     Nvfp4DelayedPrequantPlan,
@@ -2916,7 +2917,11 @@ def warm_muse_glimmer_kernels(
     fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2, write_x_mid=False)
     fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2, write_h_next=False)
     fused_post_norm_res_pre_norm_recompute(x, y, w, r1, w, r2, drop_p=0.05, drop_seed=1)
+    seed_dev_bwd = torch.ones((), device=device, dtype=torch.int32)
     centered_rmsnorm_bwd_dx(h_next, x, w, r1, add_to=x_out, dy_add=y, dy_add_drop_p=0.05, dy_add_seed=1, h_drop_out=y)
+    centered_rmsnorm_bwd_dx(
+        h_next, x, w, r1, add_to=x_out, dy_add=y, dy_add_drop_p=0.05, dy_add_seed=seed_dev_bwd, h_drop_out=y
+    )
     fused_sandwich_bwd(h_next, x_out, x_mid, y, w, r2, w, r1)
     fused_sandwich_bwd(h_next, x_out, x_mid, y, w, r2, w, r1, h_pre_drop_out=h_next, drop_p=0.05, drop_seed=1)
 
@@ -3058,6 +3063,9 @@ def warm_muse_glimmer_kernels(
                             attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], save_gate=save_g,
                             q_out=qo16, drop_out=o_drop_16, drop_p=0.05, drop_seed=sd, backend="mxfp8",
                         )
+            if inter >= 128 and inter % 128 == 0:
+                fused_swiglu_fwd_b128_fp8_drop(gu, drop_p=0.05, drop_seed=1)
+                fused_swiglu_fwd_b128_fp8_drop(gu, drop_p=0.0, drop_seed=0)
         else:
             ng = (hidden_size // 128 + 3) // 4
             sf16 = torch.zeros((ng, 16), device=device, dtype=torch.int32).t()[:16, :]
@@ -3135,7 +3143,7 @@ def warm_muse_glimmer_kernels(
                             attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], save_gate=save_g,
                             drop_out=o_drop_16, drop_p=0.05, drop_seed=sd, row_fp8_out=(qq16, sq16), _num_warps=w_cnt,
                         )
-    if is_blackwell and q_cols % 32 == 0 and 1 <= lora_rank <= 128:
+    if q_cols % 32 == 0 and 1 <= lora_rank <= 128:
         dho16 = torch.zeros((16, lora_rank), device=device, dtype=dtype)
         ao16 = torch.zeros((lora_rank, q_cols), device=device, dtype=dtype)
         dao16 = torch.zeros((lora_rank, q_cols), device=device, dtype=dtype)

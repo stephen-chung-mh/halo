@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 from torch import nn
 from torch.multiprocessing.reductions import StorageWeakRef
+from triton.language.extra import libdevice
 
 from halo.env import env_int, env_str
 from halo.kernels.lowp.quantization import E4M3_MAX
@@ -44,6 +45,7 @@ __all__ = [
     "fused_attn_sigmoid_gate_fp8_fwd",
     "fused_attn_sigmoid_gate_fp8_ho_fwd",
     "fused_post_norm_res_pre_norm_fp8_fwd",
+    "fused_swiglu_fwd_b128_fp8_drop",
     "fused_swiglu_fwd_fp8_drop",
     "pack_frozen_weight_fp8",
     "rowwise_fp8_from_amax_and_drop",
@@ -833,6 +835,153 @@ def fused_swiglu_fwd_fp8_drop(
         num_warps=4,
     )
     return sw_drop, q, sf_ret
+
+
+@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+def _swiglu_fwd_b128_mxfp8_drop_kernel(
+    gu_ptr,
+    sw_drop_ptr,
+    q_fp8_ptr,
+    sf_i32_ptr,
+    b128_q_ptr,
+    b128_s_ptr,
+    seed_ptr,
+    rows,
+    inter_dim,
+    n_groups,
+    stride_gu,
+    stride_sw,
+    stride_bq,
+    stride_bs,
+    sf_stride_m,
+    base_row,
+    thresh_u16,
+    drop_scale,
+    drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
+    HAS_DROP: tl.constexpr,
+    ROWS: tl.constexpr,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    """4-in-1 elementwise SwiGLU + Block-128 INT8 + MXFP8 1x32 SWIZZLE_32_4_4 + fmix32-Drop (64 regs, 0 spills)."""
+    r = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    rmask = r < rows
+    r64 = r.to(tl.int64)
+    grp = tl.program_id(1)
+    c0 = grp * 128
+    c = c0 + tl.arange(0, 128)
+    mask = rmask[:, None] & (c < inter_dim)[None, :]
+    out_dt = sw_drop_ptr.dtype.element_ty
+
+    gv = tl.load(gu_ptr + r64[:, None] * stride_gu + c[None, :], mask=mask, other=0.0).to(tl.float32)
+    uv = tl.load(gu_ptr + r64[:, None] * stride_gu + inter_dim + c[None, :], mask=mask, other=0.0).to(tl.float32)
+
+    sg = tl.maximum(tl.max(tl.abs(gv), axis=1) * (1.0 / 127.0), 1e-12)
+    su = tl.maximum(tl.max(tl.abs(uv), axis=1) * (1.0 / 127.0), 1e-12)
+    qg = libdevice.rint(tl.clamp(gv * (1.0 / sg[:, None]), -127.0, 127.0)).to(tl.int8)
+    qu = libdevice.rint(tl.clamp(uv * (1.0 / su[:, None]), -127.0, 127.0)).to(tl.int8)
+    tl.store(b128_q_ptr + r64[:, None] * stride_bq + c[None, :], qg, mask=mask)
+    tl.store(b128_q_ptr + r64[:, None] * stride_bq + inter_dim + c[None, :], qu, mask=mask)
+    gmask = rmask & (grp < n_groups)
+    tl.store(b128_s_ptr + r64 * stride_bs + grp, sg, mask=gmask)
+    tl.store(b128_s_ptr + r64 * stride_bs + n_groups + grp, su, mask=gmask)
+
+    sw_bf = ((gv * tl.sigmoid(gv)) * uv).to(out_dt)
+    sw_f32 = sw_bf.to(tl.float32)
+    sw_32 = tl.reshape(sw_f32, (ROWS, 4, 32))
+    exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(sw_32), axis=2), FLOOR, FMAX)
+    q_fp8 = tl.reshape((sw_32 * inv[:, :, None]).to(tl.float8e4nv), (ROWS, 128))
+    tl.store(q_fp8_ptr + r64[:, None] * inter_dim + c[None, :], q_fp8, mask=mask)
+    exp_u32 = (exp & 0xFF).to(tl.uint32)
+    even, odd = tl.split(tl.reshape(exp_u32, (ROWS, 2, 2)))
+    lo16, hi16 = tl.split(even | (odd << 8))
+    sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
+    m_tile = r64 // 128
+    m_sub = (r64 % 128) // 32
+    m_in32 = r64 % 32
+    sf_idx = (m_tile * sf_stride_m + grp) * 128 + m_in32 * 4 + m_sub
+    tl.store(sf_i32_ptr + sf_idx, sf_word, mask=rmask & (grp < sf_stride_m))
+
+    if HAS_DROP:
+        thr_u32 = thresh_u16.to(tl.uint32)
+        seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
+        keep = fmix32_pair_keep_2d((base_row + r).to(tl.uint32), c0, inter_dim, seed_u32, thr_u32, 128, True)
+        sw_out = tl.where(keep, sw_f32 * drop_scale, 0.0).to(out_dt)
+        tl.store(sw_drop_ptr + r64[:, None] * stride_sw + c[None, :], sw_out, mask=mask)
+    else:
+        tl.store(sw_drop_ptr + r64[:, None] * stride_sw + c[None, :], sw_bf, mask=mask)
+
+
+def fused_swiglu_fwd_b128_fp8_drop(
+    gate_up: torch.Tensor,
+    *,
+    sw_out: torch.Tensor | None = None,
+    packed_out: torch.Tensor | None = None,
+    drop_p: float = 0.0,
+    drop_seed: int | torch.Tensor = 0,
+    base_row: int = 0,
+    floor: float = 1e-4,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``(sw_drop, q_fp8, sf_mxfp8, packed_b128_u8)`` in one register pass (``r8_g1_w2``, bit-exact)."""
+    rows, two_i = gate_up.shape
+    inter = two_i // 2
+    n_groups = inter // 128
+    row_bytes = 2 * inter + 2 * n_groups * 4
+    sw_drop = (
+        sw_out[:rows]
+        if (sw_out is not None and sw_out.shape[0] >= rows and sw_out.shape[1] == inter)
+        else torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype)
+    )
+    packed = (
+        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8)
+        if packed_out is None
+        else packed_out
+    )
+    q_fp8 = torch.empty((rows, inter), device=gate_up.device, dtype=torch.float8_e4m3fn)
+    m_pad = ((rows + 127) // 128) * 128
+    k_sf_pad = ((inter // 32 + 3) // 4) * 4
+    sf_u8 = torch.empty((m_pad, k_sf_pad), device=gate_up.device, dtype=torch.uint8)
+    if k_sf_pad != (inter // 32):
+        sf_u8.zero_()
+    elif m_pad != rows:
+        sf_u8[(rows // 128) * 128 :].zero_()
+    sf_ret = sf_u8.view(torch.float8_e8m0fnu)
+    if rows == 0:
+        return sw_drop, q_fp8, sf_ret, packed
+    bq_view = packed.view(torch.int8)[:, : 2 * inter]
+    bs_view = packed.view(torch.float32)[:, inter // 2 :]
+    has_drop = drop_p > 0.0
+    seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, gate_up.device)
+    grid = (triton.cdiv(rows, 8), n_groups)
+    _swiglu_fwd_b128_mxfp8_drop_kernel[grid](
+        gate_up,
+        sw_drop,
+        q_fp8,
+        sf_u8.view(torch.int32),
+        bq_view,
+        bs_view,
+        seed_ptr,
+        rows,
+        inter,
+        n_groups,
+        gate_up.stride(0),
+        sw_drop.stride(0),
+        bq_view.stride(0),
+        bs_view.stride(0),
+        k_sf_pad // 4,
+        int(base_row),
+        drop_threshold_u16(drop_p) if has_drop else 0,
+        float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+        seed_i,
+        HAS_SEED_PTR=has_seed_ptr,
+        HAS_DROP=has_drop,
+        ROWS=8,
+        FLOOR=floor,
+        FMAX=E4M3_MAX,
+        num_warps=2,
+    )
+    return sw_drop, q_fp8, sf_ret, packed
 
 
 def frozen_fp8_mm_nt_prequant(

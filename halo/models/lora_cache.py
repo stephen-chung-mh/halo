@@ -97,6 +97,7 @@ class _LoraComputeCache:
     aug_scale_dsts: tuple[torch.Tensor, ...] = ()
     aug_scale_vals: tuple[float, ...] = ()
     b_gu_scaled_view: torch.Tensor | None = None
+    aug_ver_box: list[int] | None = None
 
 
 def _extract_lora_slot(module: nn.Module) -> tuple[nn.Linear, _LoraSlot] | None:
@@ -342,6 +343,12 @@ def _resolve_lora_cache(
         aug_scale_dsts=tuple(aug_scale_dsts),
         aug_scale_vals=tuple(aug_scale_vals),
         b_gu_scaled_view=b_gu_scaled_view,
+        aug_ver_box=[
+            int(w_o_aug._version) if w_o_aug is not None else 0,
+            0,
+            int(w_gu_aug._version) if w_gu_aug is not None else 0,
+            0,
+        ],
     )
     setattr(layer, _LORA_CACHE_ATTR, cache)
     return cache
@@ -552,6 +559,12 @@ def _sync_lora_caches(caches, *, force_cat: bool = False) -> None:
     updated_caches = [c for c, _ in updated]
     with torch.no_grad():
         if not _try_fused_pack_lora_caches(updated_caches):
+            for c in updated_caches:
+                if c.aug_ver_box is not None:
+                    if c.w_o_aug is not None and int(c.w_o_aug._version) != c.aug_ver_box[0]:
+                        c.aug_ver_box[1] += 1
+                    if c.w_gu_aug is not None and int(c.w_gu_aug._version) != c.aug_ver_box[2]:
+                        c.aug_ver_box[3] += 1
             cat_dsts: list[torch.Tensor] = []
             cat_srcs: list[torch.Tensor] = []
             scale_dsts: list[torch.Tensor] = []
@@ -574,5 +587,11 @@ def _sync_lora_caches(caches, *, force_cat: bool = False) -> None:
                         d.copy_(s)
                     for d, v in zip(scale_dsts, scale_vals, strict=True):
                         d.mul_(v)
+            for c in updated_caches:
+                if c.aug_ver_box is not None:
+                    if c.w_o_aug is not None:
+                        c.aug_ver_box[0] = int(c.w_o_aug._version)
+                    if c.w_gu_aug is not None:
+                        c.aug_ver_box[2] = int(c.w_gu_aug._version)
     for c, ver in updated:
         c.cat_ver_box[0] = ver
