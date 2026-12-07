@@ -1659,7 +1659,6 @@ def _mlp_tiled_forward(
                     hg_t, hu_t = fused_masked_lora_a_fwd(
                         h2[t0:t1], (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
                     )
-                host_slot = offload_session.acquire_fwd_slot(layer_idx, ti, rows) if use_int8_host else None
                 sw_t, packed_u8 = fused_lora_b_swiglu_quant_b128(
                     gu_t,
                     hg_t,
@@ -1669,12 +1668,8 @@ def _mlp_tiled_forward(
                     lc.b_u,
                     binding.lora_u.scaling,
                     sw_out=sw_dst,
-                    packed_out=host_slot,
                 )
-                if use_int8_host:
-                    offload_session.commit_fwd_tile(layer_idx, ti, rows)
-                else:
-                    saved_res[ti] = packed_u8
+                saved_res[ti] = packed_u8
                 if h_gu_all is not None and h_gu_pre is not h_gu_all:
                     h_gu_all[t0:t1, :r_g].copy_(hg_t)
                     h_gu_all[t0:t1, r_g:].copy_(hu_t)
