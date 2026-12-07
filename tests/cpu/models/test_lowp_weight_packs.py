@@ -1,0 +1,190 @@
+"""Cross-family CPU unit tests for halo.models.lowp_weight_packs."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+
+from halo.models.lora_cache import _bump_lora_optim_epoch
+from halo.models.lowp_weight_packs import (
+    PACK_ATTR,
+    LayerLowpPack,
+    attach_frozen_lowp_packs,
+    existing_fp8_pack_mode,
+    existing_mxfp8_pack_mode,
+    existing_nvfp4_fwd_mode,
+    existing_nvfp4_w_bwd_aug,
+    mxfp8_aug_tail,
+    mxfp8_w_aug_slot_tail,
+    nvfp4_aug_tail,
+    nvfp4_bwd_aug_slot_tail,
+    nvfp4_w_aug_slot_tail,
+    sync_w_aug_packs,
+    w_aug_fast_cache,
+    w_aug_plan_cache,
+    w_aug_sync_stamp,
+)
+
+
+class _FakeCudaTensor:
+    """Minimal stand-in to test CUDA shape/alignment guards on CPU hosts."""
+
+    def __init__(self, shape: tuple[int, ...], *, dtype=torch.bfloat16, contiguous: bool = True, dev: str = "cuda:0"):
+        self.shape = shape
+        self.ndim = len(shape)
+        self.dtype = dtype
+        self.device = dev
+        self.is_cuda = dev.startswith("cuda")
+        self._contiguous = contiguous
+
+    def is_contiguous(self) -> bool:
+        return self._contiguous
+
+
+def test_w_aug_slot_tail_alignment_and_bounds():
+    w_ok = _FakeCudaTensor((256, 256))
+    b64 = _FakeCudaTensor((256, 64))
+    b128 = _FakeCudaTensor((256, 128))
+    b_noncontig = _FakeCudaTensor((256, 64), contiguous=False)
+
+    assert mxfp8_w_aug_slot_tail(w_ok, (b64,), backend="mxfp8", enabled=True) == 128
+    assert mxfp8_w_aug_slot_tail(w_ok, (b64, b64, b64), backend="mxfp8", enabled=True) == 256
+    assert mxfp8_w_aug_slot_tail(w_ok, (b128, b128, b64), backend="mxfp8", enabled=True) == 0  # > 256 cap
+    assert mxfp8_w_aug_slot_tail(w_ok, (b64,), backend="deepgemm", enabled=True) == 0
+    assert mxfp8_w_aug_slot_tail(w_ok, (b_noncontig,), backend="mxfp8", enabled=True) == 0
+
+    assert nvfp4_w_aug_slot_tail(w_ok, (b64,), enabled=True) == 64
+    assert nvfp4_w_aug_slot_tail(w_ok, (b64, b64), enabled=True) == 128
+    assert nvfp4_w_aug_slot_tail(w_ok, (b64,), enabled=False) == 0
+
+    assert nvfp4_bwd_aug_slot_tail(w_ok, (b64,), enabled=True, scalings=(2.0,)) == 128
+    assert nvfp4_bwd_aug_slot_tail(w_ok, (b64,), enabled=True, scalings=(0.25,)) == 128
+    assert nvfp4_bwd_aug_slot_tail(w_ok, (b64,), enabled=True, scalings=(4.0,)) == 128
+    assert nvfp4_bwd_aug_slot_tail(w_ok, (b64,), enabled=True, scalings=(0.125,)) == 0
+    assert nvfp4_bwd_aug_slot_tail(w_ok, (b64,), enabled=True, scalings=(8.0,)) == 0
+
+
+def test_pack_metadata_and_sticky_inspectors():
+    p1 = LayerLowpPack(mode="all", backend="mxfp8", sub_backends=("mxfp8", "mxfp8", "mxfp8", "mxfp8"), nvfp4_fwd_mode="mlp_prefix", nvfp4_w_bwd_aug=True)
+    p2 = LayerLowpPack(mode="all", backend="deepgemm", sub_backends=("deepgemm", "deepgemm", "deepgemm", "deepgemm"))
+    assert p2.pack_gen > p1.pack_gen
+    assert p1.graph_token is not p2.graph_token
+
+    layer = nn.Linear(16, 16, bias=False)
+    assert existing_fp8_pack_mode([layer]) is None
+    assert existing_mxfp8_pack_mode([layer]) is None
+    assert existing_nvfp4_fwd_mode([layer]) is None
+    assert existing_nvfp4_w_bwd_aug([layer]) is False
+
+    setattr(layer, PACK_ATTR, (("key",), p1))
+    assert existing_fp8_pack_mode([layer]) == "all"
+    assert existing_mxfp8_pack_mode([layer]) == "all"
+    assert existing_nvfp4_fwd_mode([layer]) == "mlp_prefix"
+    assert existing_nvfp4_w_bwd_aug([layer]) is True
+
+    setattr(layer, PACK_ATTR, (("key",), p2))
+    assert existing_fp8_pack_mode([layer]) == "all"
+    assert existing_mxfp8_pack_mode([layer]) is None
+    assert existing_nvfp4_fwd_mode([layer]) is None
+    assert existing_nvfp4_w_bwd_aug([layer]) is False
+
+
+def test_aug_tail_accessors():
+    wf = SimpleNamespace(backend="mxfp8", data_nt=torch.empty((4, 4), dtype=torch.uint8), k_aug_tail=128)
+    nf = SimpleNamespace(k_aug_tail=64)
+    pack = LayerLowpPack(mode="all", min_m=1024, gu=wf, nvfp4_fwd_gu=nf, mxfp8_w_aug=True, nvfp4_w_aug=True)
+    assert mxfp8_aug_tail(pack, "gu", 1024) == 128
+    assert mxfp8_aug_tail(pack, "gu", 512) == 0
+    assert nvfp4_aug_tail(pack, "gu", 1024) == 64
+    assert nvfp4_aug_tail(pack, "down", 1024) == 0
+
+
+def test_sync_w_aug_packs_invalidates_on_lora_optim_epoch():
+    """Advancing logical lora_optim_epoch() triggers border refresh even when Tensor._version is unchanged."""
+    w_aug_plan_cache.clear()
+    w_aug_sync_stamp.clear()
+    w_aug_fast_cache.clear()
+
+    calls: list[int] = []
+
+    def _fake_mxfp8(sp, qp, sfp, ro, co, rl, sc, *, sub_rows, k_base, r_pad):
+        calls.append(len(sc))
+
+    def _mk_slot(rows: int, r: int = 8, scaling: float = 2.0):
+        t = torch.zeros((rows, r), dtype=torch.bfloat16)
+        return SimpleNamespace(b=t, scaling=scaling), t
+
+    lg, bg = _mk_slot(32)
+    lu, bu = _mk_slot(32)
+    ld, bd = _mk_slot(16)
+    lo, bo = _mk_slot(16)
+    lq, bq = _mk_slot(16)
+    lk, bk = _mk_slot(16)
+    lv, bv = _mk_slot(16)
+    lc = SimpleNamespace(b_g=bg, b_u=bu, b_d=bd, b_o=bo, b_q=bq, b_k=bk, b_v=bv)
+    wf = SimpleNamespace(
+        n=64,
+        k=16,
+        k_aug_tail=128,
+        data_nt=torch.empty((8, 8), dtype=torch.uint8),
+        sf_nt=torch.empty((8, 8), dtype=torch.uint8),
+    )
+    pack = LayerLowpPack(mode="all", gu=wf, mxfp8_w_aug=True)
+    binding = SimpleNamespace(
+        fp8=pack,
+        lora_cache=lc,
+        n_q_heads=2,
+        n_kv_heads=2,
+        head_dim=8,
+        inter_dim=32,
+        lora_g=lg,
+        lora_u=lu,
+        lora_d=ld,
+        lora_o=lo,
+        lora_q=lq,
+        lora_k=lk,
+        lora_v=lv,
+    )
+
+    sync_w_aug_packs([binding], batched_pack_mxfp8_fn=_fake_mxfp8)
+    assert len(calls) == 1
+
+    # Unchanged state hits fast cache (0 extra launches)
+    sync_w_aug_packs([binding], batched_pack_mxfp8_fn=_fake_mxfp8)
+    assert len(calls) == 1
+
+    # Simulated fused AdamW step: Tensor._version stays 0, logical epoch increments -> MUST refresh!
+    _bump_lora_optim_epoch()
+    sync_w_aug_packs([binding], batched_pack_mxfp8_fn=_fake_mxfp8)
+    assert len(calls) == 2
+
+
+def test_attach_frozen_lowp_packs_cross_family_off_mode_restores_shadows():
+    """Generic non-Muse decoder layers pass through attach_frozen_lowp_packs cleanly when mode='off'."""
+    layers = [nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)]
+    bindings = [SimpleNamespace(id=i) for i in range(2)]
+    restored = []
+
+    out = attach_frozen_lowp_packs(
+        layers,
+        bindings,
+        mode="off",
+        tokens=1024,
+        device=torch.device("cpu"),
+        tile_rows=8192,
+        base_sources_fn=lambda lyr: ((), (), (), ()),
+        restore_all_fn=lambda ls: (restored.append(len(ls)), False)[1],
+        restore_layer_fn=lambda lyr: False,
+        offload_layer_fn=lambda lyr, b: False,
+        rebuild_binding_fn=lambda b, p: SimpleNamespace(id=b.id, fp8=p),
+        norm_add_one=False,
+    )
+    assert out is bindings
+    assert restored == [2]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
