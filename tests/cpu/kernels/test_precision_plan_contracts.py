@@ -627,61 +627,6 @@ def test_quantize_nvfp4_delayed_with_tail_rejects_uninitialized_capture(monkeypa
         nvfp4_adjoint.quantize_nvfp4_delayed_with_tail(torch.zeros((32, 64), dtype=torch.bfloat16), entry)
 
 
-def test_hopper_fp8_w_bwd_aug_precision_plan_and_graph_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """HALO_MUSE_GLIMMER_FP8_W_BWD_AUG activates only on SM90 scaled_mm with FP8 enabled and invalidates graph keys."""
-    dev = _fake_cuda_device(0)
-    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "auto")
-    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_BACKEND", "auto")
-    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "auto")
-    monkeypatch.setenv("HALO_NVFP4_FROZEN_FWD", "auto")
-    monkeypatch.delenv("HALO_MUSE_GLIMMER_FP8_W_BWD_AUG", raising=False)
-    monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
-    monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
-    monkeypatch.setattr(frozen_fp8, "_mxfp8_available", lambda: True)
-    monkeypatch.setattr(torch, "_scaled_mm", object(), raising=False)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (9, 0))
-
-    p_default = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=True, model_qualified=True)
-    assert p_default.fp8_backend == "scaled_mm" and p_default.fp8_w_bwd_aug is False
-
-    monkeypatch.setenv("HALO_MUSE_GLIMMER_FP8_W_BWD_AUG", "1")
-    p_sm90 = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=True, model_qualified=True)
-    assert p_sm90.fp8_backend == "scaled_mm" and p_sm90.fp8_w_bwd_aug is True
-    assert p_sm90.fp8_w_bwd_aug_for_tokens(4096) is True
-    assert p_sm90.fp8_w_bwd_aug_for_tokens(512) is False
-
-    # Isolated under small tokens, multi-GPU, unqualified models, and SM100 MXFP8.
-    assert resolve_precision_plan(dev, tokens=512, auto_min_m=1024, single_gpu=True, model_qualified=True).fp8_w_bwd_aug is False
-    assert resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=False, model_qualified=True).fp8_w_bwd_aug is False
-    assert resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=True, model_qualified=False).fp8_w_bwd_aug is False
-    monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
-    p_sm100 = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=True, model_qualified=True)
-    assert p_sm100.fp8_backend == "mxfp8" and p_sm100.fp8_w_bwd_aug is False
-
-    k = PrecisionGraphKey(
-        fp8_mode="all",
-        fp8_backend="scaled_mm",
-        fp8_w_bwd_aug_requested=True,
-        fp8_w_bwd_aug_active=True,
-    )
-    assert not k.needs_pre_pack_clear(
-        fp8_mode="all",
-        fp8_backend="scaled_mm",
-        nvfp4_bwd_mode="off",
-        nvfp4_fwd_mode="off",
-        mxfp8_w_aug_requested=False,
-        fp8_w_bwd_aug_requested=True,
-    )
-    assert k.needs_pre_pack_clear(
-        fp8_mode="all",
-        fp8_backend="scaled_mm",
-        nvfp4_bwd_mode="off",
-        nvfp4_fwd_mode="off",
-        mxfp8_w_aug_requested=False,
-        fp8_w_bwd_aug_requested=False,
-    )
-
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

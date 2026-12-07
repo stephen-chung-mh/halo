@@ -30,7 +30,6 @@ from halo.kernels.masked_lora import (
 __all__ = [
     "FrozenFP8Weight",
     "apply_frozen_fp8_to_peft_model",
-    "batched_pack_hopper_fp8_bwd_lora_b",
     "batched_pack_mxfp8_lora_b",
     "cast_1x128_packed_ue8m0",
     "cast_1x32_mxfp8_swizzled",
@@ -48,7 +47,6 @@ __all__ = [
     "frozen_fp8_mode",
     "frozen_fp8_mxfp8_w_aug_enabled",
     "frozen_fp8_reconstruct_bwd_mode",
-    "frozen_fp8_w_bwd_aug_enabled",
     "frozen_weight_version_key",
     "fused_attn_sigmoid_gate_fp8_fwd",
     "fused_post_norm_res_pre_norm_fp8_fwd",
@@ -58,7 +56,6 @@ __all__ = [
     "fused_swiglu_fwd_fp8_drop",
     "fused_swiglu_fwd_nvfp4_drop",
     "pack_frozen_weight_fp8",
-    "pack_hopper_fp8_bwd_lora_b_slice_ref",
     "pack_mxfp8_tail_slice",
     "prealloc_bwd_fp8_scratch",
     "release_frozen_fp8_scratch",
@@ -72,17 +69,11 @@ _sm_cap_cache: dict[int, tuple[int, int]] = {}
 _deepgemm_dense_cache: list = []
 _mxfp8_support_cache: list[bool] = []
 _bwd_fp8_scratch: dict[int, list[list]] = {}
-_hopper_bwd_aug_epoch: list[int] = [0]
 
 
 def frozen_fp8_mxfp8_w_aug_enabled() -> bool:
     """Return True when SM100 block-isolated MXFP8 augmented-weight forward LoRA-B fusion is enabled."""
     return env_flag("HALO_MUSE_GLIMMER_MXFP8_W_AUG", True)
-
-
-def frozen_fp8_w_bwd_aug_enabled() -> bool:
-    """Return True when Hopper per-column-exact FP8 backward adjoint ``W_bwd_aug`` fusion is enabled."""
-    return env_flag("HALO_MUSE_GLIMMER_FP8_W_BWD_AUG", False)
 
 
 def frozen_fp8_reconstruct_bwd_mode() -> str:
@@ -746,130 +737,6 @@ def batched_pack_mxfp8_lora_b(
     )
 
 
-@triton.jit
-def _batched_pack_hopper_fp8_bwd_lora_b_kernel(
-    src_ptrs,
-    dst_q_ptrs,
-    dst_sf_ptrs,
-    row_offs_ptr,
-    sf_offs_ptr,
-    col_offs_ptr,
-    r_lives_ptr,
-    scales_ptr,
-    N_SUB: tl.constexpr,
-    N_TOTAL: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    FMAX: tl.constexpr,
-):
-    """Batched 1-launch per-column-exact FP8 packer writing ``scaling * B^T`` into trailing rows of Hopper ``W_bwd``."""
-    item = tl.program_id(0)
-    pid_r = tl.program_id(1)
-    src_base = tl.load(src_ptrs + item).to(tl.pointer_type(tl.bfloat16))
-    q_base = tl.load(dst_q_ptrs + item).to(tl.pointer_type(tl.float8e4nv))
-    sf_base = tl.load(dst_sf_ptrs + item).to(tl.pointer_type(tl.float32))
-    row_off = tl.load(row_offs_ptr + item).to(tl.int64)
-    sf_off = tl.load(sf_offs_ptr + item).to(tl.int64)
-    col_off = tl.load(col_offs_ptr + item).to(tl.int64)
-    r_live = tl.load(r_lives_ptr + item)
-    scaling = tl.load(scales_ptr + item)
-
-    r_local = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
-    r_mask = r_local < r_live
-    r_stride = r_live.to(tl.int64)
-
-    amax_r = tl.zeros((BLOCK_R,), dtype=tl.float32)
-    for n0 in range(0, N_SUB, BLOCK_N):
-        n_offs = n0 + tl.arange(0, BLOCK_N)
-        n_mask = n_offs < N_SUB
-        b_nr = tl.load(
-            src_base + n_offs[:, None].to(tl.int64) * r_stride + r_local[None, :],
-            mask=n_mask[:, None] & r_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        amax_r = tl.maximum(amax_r, tl.max(tl.abs(b_nr * scaling), axis=0))
-
-    scale_r = tl.where(amax_r > 0.0, amax_r * (1.0 / FMAX), 1.0)
-    inv_scale_r = tl.where(amax_r > 0.0, FMAX / amax_r, 0.0)
-    tl.store(sf_base + sf_off + r_local.to(tl.int64), scale_r, mask=r_mask)
-
-    q_row_base = (row_off + r_local.to(tl.int64)) * N_TOTAL + col_off
-    for n0 in range(0, N_SUB, BLOCK_N):
-        n_offs = n0 + tl.arange(0, BLOCK_N)
-        n_mask = n_offs < N_SUB
-        b_nr = tl.load(
-            src_base + n_offs[:, None].to(tl.int64) * r_stride + r_local[None, :],
-            mask=n_mask[:, None] & r_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        q_nr = tl.maximum(tl.minimum((b_nr * scaling) * inv_scale_r[None, :], FMAX), -FMAX).to(tl.float8e4nv)
-        tl.store(
-            q_base + q_row_base[:, None] + n_offs[None, :].to(tl.int64),
-            tl.trans(q_nr),
-            mask=r_mask[:, None] & n_mask[None, :],
-        )
-
-
-def batched_pack_hopper_fp8_bwd_lora_b(
-    src_ptrs: torch.Tensor,
-    dst_q_ptrs: torch.Tensor,
-    dst_sf_ptrs: torch.Tensor,
-    row_offs: torch.Tensor,
-    sf_offs: torch.Tensor,
-    col_offs: torch.Tensor,
-    r_lives: torch.Tensor,
-    scales: torch.Tensor,
-    *,
-    n_sub: int,
-    n_total: int,
-    max_r: int,
-) -> None:
-    """Launch a single batched Triton kernel packing ``scaling * B^T`` into trailing rows of Hopper ``W_bwd_aug``."""
-    n_items = int(src_ptrs.numel())
-    if n_items == 0 or n_sub == 0 or max_r == 0:
-        return
-    _hopper_bwd_aug_epoch[0] += 1
-    _batched_pack_hopper_fp8_bwd_lora_b_kernel[(n_items, triton.cdiv(max_r, 32))](
-        src_ptrs,
-        dst_q_ptrs,
-        dst_sf_ptrs,
-        row_offs,
-        sf_offs,
-        col_offs,
-        r_lives,
-        scales,
-        N_SUB=n_sub,
-        N_TOTAL=n_total,
-        BLOCK_R=32,
-        BLOCK_N=128,
-        FMAX=E4M3_MAX,
-        num_warps=4,
-    )
-
-
-def pack_hopper_fp8_bwd_lora_b_slice_ref(
-    b_mat: torch.Tensor,
-    dst_q: torch.Tensor,
-    dst_sf: torch.Tensor,
-    *,
-    row_off: int,
-    sf_off: int,
-    col_off: int,
-    scaling: float,
-) -> None:
-    """Exact CPU / reference packer writing per-column-exact FP8 ``scaling * b_mat^T`` into Hopper ``W_bwd_aug``."""
-    n_sub, r_live = int(b_mat.shape[0]), int(b_mat.shape[1])
-    if n_sub == 0 or r_live == 0:
-        return
-    w_rn = b_mat.t().contiguous().float() * float(scaling)
-    amax = w_rn.abs().amax(dim=-1)
-    scale = torch.where(amax > 0.0, amax / E4M3_MAX, torch.ones_like(amax))
-    inv_scale = torch.where(amax > 0.0, E4M3_MAX / amax.clamp_min(1e-30), torch.zeros_like(amax))
-    q_rn = (w_rn * inv_scale[:, None]).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
-    dst_q[row_off : row_off + r_live, col_off : col_off + n_sub].copy_(q_rn)
-    dst_sf.view(-1)[sf_off : sf_off + r_live].copy_(scale)
-
-
 def cast_1x128_packed_ue8m0(x: torch.Tensor, *, floor: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``x [M, K]`` (``K % 128 == 0``) to E4M3 and MN-major packed int32 UE8M0 scales."""
     m, k = x.shape
@@ -952,29 +819,21 @@ def rowwise_fp8_from_amax_and_drop(
     return q, s
 
 
-def _cast_colwise_transposed_fp8(
-    w: torch.Tensor, *, n_bwd_aug_tail: int = 0
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize BF16 ``w [N, K]`` column-wise into ``q_kn [K + tail, N]`` E4M3 and ``[1, K + tail]`` fp32 scales."""
+def _cast_colwise_transposed_fp8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize BF16 ``w [N, K]`` column-wise into ``q_kn [K, N]`` E4M3 and ``[1, K]`` fp32 scales."""
     n, k = w.shape
     grid_n = triton.cdiv(n, 64)
     grid_k = triton.cdiv(k, 64)
     part = torch.empty((grid_n, k), device=w.device, dtype=torch.float32)
     _col_amax_partial_kernel[(grid_n, grid_k)](w, part, n, k, w.stride(0), w.stride(1), BN=64, BK=64, num_warps=4)
     amax = part.amax(dim=0)
-    scales_base = torch.where(amax > 0.0, amax / E4M3_MAX, 1.0)
+    scales = torch.where(amax > 0.0, amax / E4M3_MAX, 1.0)
     del part, amax
-    if n_bwd_aug_tail > 0:
-        q_kn = torch.zeros((k + n_bwd_aug_tail, n), device=w.device, dtype=torch.float8_e4m3fn)
-        scales = torch.ones((1, k + n_bwd_aug_tail), device=w.device, dtype=torch.float32)
-        scales[0, :k].copy_(scales_base)
-    else:
-        q_kn = torch.empty((k, n), device=w.device, dtype=torch.float8_e4m3fn)
-        scales = scales_base.unsqueeze(0)
+    q_kn = torch.empty((k, n), device=w.device, dtype=torch.float8_e4m3fn)
     _cast_colwise_transposed_kernel[(grid_n, grid_k)](
-        w, scales_base, q_kn, n, k, w.stride(0), w.stride(1), BN=64, BK=64, FMAX=E4M3_MAX, num_warps=4
+        w, scales, q_kn, n, k, w.stride(0), w.stride(1), BN=64, BK=64, FMAX=E4M3_MAX, num_warps=4
     )
-    return q_kn, scales
+    return q_kn, scales.unsqueeze(0)
 
 
 def _col_scales_for_reconstruct(
@@ -1027,27 +886,22 @@ def release_frozen_fp8_scratch() -> None:
     _bwd_fp8_scratch.clear()
 
 
-def _reconstruct_scaled_mm_nn(
-    w_fp8: FrozenFP8Weight, *, want_aug: bool = False
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _reconstruct_scaled_mm_nn(w_fp8: FrozenFP8Weight) -> tuple[torch.Tensor, torch.Tensor]:
     assert w_fp8.data_nt is not None and w_fp8.sf_nt is not None
     assert w_fp8.sf_nn is not None and w_fp8.inv_sf_nn is not None
     n, k = w_fp8.n, w_fp8.k
-    use_aug = bool(want_aug and w_fp8.n_bwd_aug_tail > 0 and w_fp8.bwd_aug_q is not None)
-    k_eff = k + (w_fp8.n_bwd_aug_tail if use_aug else 0)
-    need = n * k_eff
+    need = n * k
     dev = w_fp8.data_nt.device
     idx = dev.index or 0
     slots = _bwd_fp8_scratch.setdefault(idx, [])
-    sf_out = w_fp8.sf_nn if use_aug else w_fp8.sf_nn[:, :k]
-    key = (w_fp8.data_nt.data_ptr(), n, k_eff, w_fp8.version_key, use_aug, _hopper_bwd_aug_epoch[0] if use_aug else 0)
+    key = (w_fp8.data_nt.data_ptr(), n, k, w_fp8.version_key)
     capturing = torch.cuda.is_current_stream_capturing()
     if not capturing:
         for i, entry in enumerate(slots):
             if entry[0] == key and entry[1].device == dev and entry[1].numel() >= need:
                 if i != 0:
                     slots.insert(0, slots.pop(i))
-                return entry[1][:need].view(k_eff, n), sf_out
+                return entry[1][:need].view(k, n), w_fp8.sf_nn
     # Select the LRU slot that already fits ``need`` to avoid regrowing a smaller secondary slot.
     pick = -1
     for i in range(len(slots) - 1, -1, -1):
@@ -1062,30 +916,26 @@ def _reconstruct_scaled_mm_nn(
     else:
         slots.pop()
         buf = torch.empty((need,), device=dev, dtype=torch.float8_e4m3fn)
-    nn_view = buf[:need].view(k_eff, n)
-    nn_base = nn_view[:k]
+    nn_view = buf[:need].view(k, n)
     _reconstruct_colwise_from_rowwise_kernel[(triton.cdiv(n, 64), triton.cdiv(k, 128))](
         w_fp8.data_nt,
         w_fp8.sf_nt.view(-1),
         w_fp8.inv_sf_nn,
-        nn_base,
+        nn_view,
         n,
         k,
         w_fp8.data_nt.stride(0),
         w_fp8.data_nt.stride(1),
-        nn_base.stride(0),
-        nn_base.stride(1),
+        nn_view.stride(0),
+        nn_view.stride(1),
         BN=64,
         BK=128,
         FMAX=E4M3_MAX,
         num_warps=4,
         num_stages=2,
     )
-    if use_aug:
-        assert w_fp8.bwd_aug_q is not None
-        nn_view[k:].copy_(w_fp8.bwd_aug_q)
     slots.insert(0, [None if capturing else key, buf])
-    return nn_view, sf_out
+    return nn_view, w_fp8.sf_nn
 
 
 def drop_cached_bwd_fp8(w_fp8: FrozenFP8Weight) -> FrozenFP8Weight:
@@ -1094,23 +944,7 @@ def drop_cached_bwd_fp8(w_fp8: FrozenFP8Weight) -> FrozenFP8Weight:
         return w_fp8
     if w_fp8.data_nn is None and w_fp8.inv_sf_nn is not None:
         return w_fp8
-    existing_base_sf = w_fp8.sf_nn[:, : w_fp8.k] if w_fp8.sf_nn is not None else None
-    sf_base, inv_sf_nn = _col_scales_for_reconstruct(w_fp8.data_nt, w_fp8.sf_nt, existing_sf_nn=existing_base_sf)
-    bwd_aug_q = w_fp8.bwd_aug_q
-    if w_fp8.n_bwd_aug_tail > 0:
-        sf_nn = torch.ones((1, w_fp8.k + w_fp8.n_bwd_aug_tail), device=sf_base.device, dtype=torch.float32)
-        sf_nn[0, : w_fp8.k].copy_(sf_base.view(-1))
-        if w_fp8.sf_nn is not None and w_fp8.sf_nn.shape[1] == w_fp8.k + w_fp8.n_bwd_aug_tail:
-            sf_nn[0, w_fp8.k :].copy_(w_fp8.sf_nn[0, w_fp8.k :])
-        if bwd_aug_q is None:
-            if w_fp8.data_nn is not None and w_fp8.data_nn.shape[0] == w_fp8.k + w_fp8.n_bwd_aug_tail:
-                bwd_aug_q = w_fp8.data_nn[w_fp8.k :].contiguous()
-            else:
-                bwd_aug_q = torch.zeros(
-                    (w_fp8.n_bwd_aug_tail, w_fp8.n), device=sf_base.device, dtype=torch.float8_e4m3fn
-                )
-    else:
-        sf_nn = sf_base
+    sf_nn, inv_sf_nn = _col_scales_for_reconstruct(w_fp8.data_nt, w_fp8.sf_nt, existing_sf_nn=w_fp8.sf_nn)
     return FrozenFP8Weight(
         backend=w_fp8.backend,
         data_nt=w_fp8.data_nt,
@@ -1121,9 +955,6 @@ def drop_cached_bwd_fp8(w_fp8: FrozenFP8Weight) -> FrozenFP8Weight:
         k=w_fp8.k,
         version_key=w_fp8.version_key,
         inv_sf_nn=inv_sf_nn,
-        k_aug_tail=w_fp8.k_aug_tail,
-        n_bwd_aug_tail=w_fp8.n_bwd_aug_tail,
-        bwd_aug_q=bwd_aug_q,
     )
 
 
@@ -1141,8 +972,6 @@ class FrozenFP8Weight:
     version_key: tuple
     inv_sf_nn: torch.Tensor | None = None
     k_aug_tail: int = 0
-    n_bwd_aug_tail: int = 0
-    bwd_aug_q: torch.Tensor | None = None
 
     def has_bwd(self) -> bool:
         return self.sf_nn is not None and (
@@ -1195,7 +1024,6 @@ def pack_frozen_weight_fp8(
     backend: str | None = None,
     reconstruct_bwd: bool = False,
     k_aug_tail: int = 0,
-    n_bwd_aug_tail: int = 0,
 ) -> FrozenFP8Weight | None:
     """Quantize an immutable ``[N, K]`` BF16 weight once for cached FP8 forward and/or input-adjoint GEMMs."""
     resolved = frozen_fp8_backend(weight.device) if backend is None else backend
@@ -1262,24 +1090,15 @@ def pack_frozen_weight_fp8(
             k=k,
             version_key=vkey,
         )
-    data_nt = sf_nt = data_nn = sf_nn = inv_sf_nn = bwd_aug_q = None
-    bwd_tail_eff = (
-        n_bwd_aug_tail if (need_bwd and n_bwd_aug_tail > 0 and n_bwd_aug_tail % 16 == 0 and k % 16 == 0 and n % 16 == 0) else 0
-    )
+    data_nt = sf_nt = data_nn = sf_nn = inv_sf_nn = None
     if need_fwd:
         wq_nt, ws_nt = cast_rowwise_fp8(weight)
         data_nt, sf_nt = wq_nt, ws_nt.t().contiguous()
     if need_bwd:
         if reconstruct_bwd and data_nt is not None and sf_nt is not None:
-            sf_base, inv_sf_nn = _col_scales_for_reconstruct(data_nt, sf_nt, weight=weight)
-            if bwd_tail_eff > 0:
-                sf_nn = torch.ones((1, k + bwd_tail_eff), device=weight.device, dtype=torch.float32)
-                sf_nn[0, :k].copy_(sf_base.view(-1))
-                bwd_aug_q = torch.zeros((bwd_tail_eff, n), device=weight.device, dtype=torch.float8_e4m3fn)
-            else:
-                sf_nn = sf_base
+            sf_nn, inv_sf_nn = _col_scales_for_reconstruct(data_nt, sf_nt, weight=weight)
         else:
-            data_nn, sf_nn = _cast_colwise_transposed_fp8(weight, n_bwd_aug_tail=bwd_tail_eff)
+            data_nn, sf_nn = _cast_colwise_transposed_fp8(weight)
     return FrozenFP8Weight(
         backend="scaled_mm",
         data_nt=data_nt,
@@ -1290,8 +1109,6 @@ def pack_frozen_weight_fp8(
         k=k,
         version_key=vkey,
         inv_sf_nn=inv_sf_nn,
-        n_bwd_aug_tail=bwd_tail_eff,
-        bwd_aug_q=bwd_aug_q,
     )
 
 
@@ -1819,19 +1636,15 @@ def frozen_fp8_mm_nn_prequant_rowwise(
     w_fp8: FrozenFP8Weight,
     *,
     out: torch.Tensor | None = None,
-    want_aug: bool = False,
 ) -> torch.Tensor:
     """Compute Hopper ``torch._scaled_mm`` ``dy @ W`` directly from caller-quantized rowwise FP8 ``(aq, asf)``."""
     assert w_fp8.backend == "scaled_mm" and w_fp8.has_bwd()
-    use_aug = bool(want_aug and w_fp8.n_bwd_aug_tail > 0 and (w_fp8.data_nn is not None or w_fp8.bwd_aug_q is not None))
-    k_eff = w_fp8.k + (w_fp8.n_bwd_aug_tail if use_aug else 0)
     if aq.shape[0] == 0:
-        return out if out is not None else torch.empty((0, k_eff), device=aq.device, dtype=torch.bfloat16)
+        return out if out is not None else torch.empty((0, w_fp8.k), device=aq.device, dtype=torch.bfloat16)
     if w_fp8.data_nn is not None:
-        wq_kn = w_fp8.data_nn if use_aug else w_fp8.data_nn[: w_fp8.k]
-        wsf = w_fp8.sf_nn if use_aug else w_fp8.sf_nn[:, : w_fp8.k]
+        wq_kn, wsf = w_fp8.data_nn, w_fp8.sf_nn
     else:
-        wq_kn, wsf = _reconstruct_scaled_mm_nn(w_fp8, want_aug=use_aug)
+        wq_kn, wsf = _reconstruct_scaled_mm_nn(w_fp8)
     if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
         torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
         return out
@@ -2873,19 +2686,11 @@ def frozen_fp8_mm_nn(
     *,
     out: torch.Tensor | None = None,
     min_m: int | None = None,
-    want_aug: bool = False,
 ) -> torch.Tensor:
     """Compute ``dy @ W`` (``[M, N] @ [N, K] -> [M, K]`` BF16) using cached or streamed frozen FP8 weights."""
     m, n = dy.shape
-    use_aug = bool(
-        want_aug
-        and w_fp8 is not None
-        and w_fp8.backend == "scaled_mm"
-        and w_fp8.n_bwd_aug_tail > 0
-        and (w_fp8.data_nn is not None or w_fp8.bwd_aug_q is not None)
-    )
     if m == 0:
-        k_out = (w_fp8.k + (w_fp8.n_bwd_aug_tail if use_aug else 0)) if w_fp8 is not None else raw_w.shape[1]
+        k_out = w_fp8.k if w_fp8 is not None else raw_w.shape[1]
         return out if out is not None else torch.empty((0, k_out), device=dy.device, dtype=dy.dtype)
     min_m_eff = frozen_fp8_min_m() if min_m is None else min_m
     backend = w_fp8.backend if w_fp8 is not None else (frozen_fp8_backend(dy.device) if raw_w is not None else None)
@@ -2906,9 +2711,7 @@ def frozen_fp8_mm_nn(
     )
     if not can_fp8:
         assert raw_w is not None, "raw_w required when FP8 path is ineligible"
-        if out is not None and out.shape == (m, raw_w.shape[1]):
-            return torch.mm(dy, raw_w, out=out)
-        return torch.mm(dy, raw_w)
+        return torch.mm(dy, raw_w, out=out) if out is not None else torch.mm(dy, raw_w)
     if backend == "mxfp8":
         if w_fp8 is not None and w_fp8.data_nn is not None:
             wq_kn, wsf = w_fp8.data_nn, w_fp8.sf_nn
@@ -2936,10 +2739,9 @@ def frozen_fp8_mm_nn(
             return out
         return dst
     if w_fp8 is not None and w_fp8.data_nn is not None:
-        wq_kn = w_fp8.data_nn if use_aug else w_fp8.data_nn[: w_fp8.k]
-        wsf = w_fp8.sf_nn if use_aug else w_fp8.sf_nn[:, : w_fp8.k]
+        wq_kn, wsf = w_fp8.data_nn, w_fp8.sf_nn
     elif w_fp8 is not None and w_fp8.has_bwd():
-        wq_kn, wsf = _reconstruct_scaled_mm_nn(w_fp8, want_aug=use_aug)
+        wq_kn, wsf = _reconstruct_scaled_mm_nn(w_fp8)
     else:
         wq_kn, wsf = _cast_colwise_transposed_fp8(raw_w)
     if m % 16 != 0:
