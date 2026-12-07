@@ -23,6 +23,7 @@ from halo.env import env_str
 logger = logging.getLogger(__name__)
 
 _ENV_NAME = "HALO_NVFP4_FROZEN_BWD"
+_FWD_ENV_NAME = "HALO_NVFP4_FROZEN_FWD"
 _OFF_VALUES = frozenset({"", "0", "off", "false", "no"})
 _ALL_VALUES = frozenset({"1", "on", "true", "yes", "all"})
 _VALID_MODES = {
@@ -33,23 +34,32 @@ _VALID_MODES = {
     "mlp_dyn": (frozenset({"down", "gu", "mlp"}), True),
     "all_dyn": (frozenset({"all", "down", "gu", "mlp", "o", "qkv", "qkvg"}), True),
 }
+_FWD_VALID_MODES = {
+    "gu_prefix": frozenset({"gu"}),
+    "mlp_prefix": frozenset({"gu", "down"}),
+}
 
 _MSE_ALPHAS = (0.72, 0.80, 0.88, 0.94, 1.00)
 # Real 60-step 30B cotangent telemetry showed up to ~19-32x consecutive-step amax jumps; 16x covers >99.5% of jumps
 # with zero saturation while preserving >1,790x normal (14,300x subnormal) downward E4M3 dynamic range.
 _DELAYED_HEADROOM = 16.0
+# Forward activations have much tighter step-to-step amax variance (<1.5x); 4x gives 4x spike immunity with 4x better
+# downward E4M3 dynamic range than 16x.
+NVFP4_FWD_DELAYED_HEADROOM = 4.0
 _PACK_CHUNK_ROWS = 2048
 
 _CacheKey = tuple[int, int, tuple[int, int], tuple[int, int], torch.dtype, torch.device]
+_SlotKey = _CacheKey | tuple[str, int, int, tuple[int, int], tuple[int, int], torch.dtype, torch.device]
 
 # Lowercase mutable module caches (Halo convention: UPPER_SNAKE is immutable only).
 _device_support_cache: dict[int, bool] = {}
 _packed_weight_cache: OrderedDict[_CacheKey, PackedNvfp4Weight] = OrderedDict()
-_slot_state_cache: dict[_CacheKey, _WeightSlotState] = {}
+_slot_state_cache: dict[_SlotKey, _WeightSlotState] = {}
 _const_ring_steps: dict[int, torch.Tensor] = {}
 _graph_ring_step: dict[int, torch.Tensor] = {}
 _cache_max_entries: list[int | None] = [None]
 _warned_modes: set[str] = set()
+_warned_fwd_modes: set[str] = set()
 _active_graph_captures: list[Nvfp4GraphPhaseTable] = []
 
 
@@ -75,6 +85,45 @@ def nvfp4_bwd_mode() -> str:
     return "off"
 
 
+def nvfp4_fwd_mode() -> str:
+    """Normalized ``HALO_NVFP4_FROZEN_FWD`` setting: ``off``, ``gu_prefix``, or ``mlp_prefix``."""
+    raw = (env_str(_FWD_ENV_NAME, "off") or "off").strip().lower()
+    if raw in _OFF_VALUES:
+        return "off"
+    if raw in _ALL_VALUES:
+        return "mlp_prefix"
+    if raw in _FWD_VALID_MODES:
+        return raw
+    if raw not in _warned_fwd_modes:
+        _warned_fwd_modes.add(raw)
+        logger.warning(
+            f"Ignoring invalid {_FWD_ENV_NAME}={raw!r} (expected off/gu_prefix/mlp_prefix/all); using 'off'."
+        )
+    return "off"
+
+
+def nvfp4_fwd_prefix_layers(num_layers: int) -> int:
+    """Early-depth prefix layer count (~30.8% of depth, e.g. 16 of 52 layers) for depth-selective forward NVFP4."""
+    if num_layers <= 0:
+        return 0
+    return max(1, (num_layers * 4 + 6) // 13)
+
+
+def nvfp4_fwd_enabled(device: torch.device) -> bool:
+    """True when ``HALO_NVFP4_FROZEN_FWD`` is active and ``device`` supports native Blackwell NVFP4 execution."""
+    return nvfp4_fwd_mode() != "off" and supports_nvfp4_adjoint(device)
+
+
+def nvfp4_fwd_uses(role: str, layer_idx: int, num_layers: int, device: torch.device) -> bool:
+    """Whether frozen forward matmul for ``(role, layer_idx)`` uses depth-selective native Blackwell NVFP4."""
+    mode = nvfp4_fwd_mode()
+    if mode == "off" or not supports_nvfp4_adjoint(device):
+        return False
+    if layer_idx < 0 or layer_idx >= nvfp4_fwd_prefix_layers(num_layers):
+        return False
+    return role in _FWD_VALID_MODES[mode]
+
+
 def supports_nvfp4_adjoint(device: torch.device) -> bool:
     """Whether ``device`` supports native Blackwell (SM100+) two-level ``F.scaled_mm`` NVFP4 matmuls."""
     if device.type != "cuda":
@@ -87,7 +136,7 @@ def supports_nvfp4_adjoint(device: torch.device) -> bool:
     try:
         cap = torch.cuda.get_device_capability(device)
         ok = (
-            cap[0] >= 10
+            cap[0] == 10
             and hasattr(torch, "float4_e2m1fn_x2")
             and hasattr(F, "scaled_mm")
             and hasattr(F, "ScalingType")
@@ -690,11 +739,14 @@ class PackedNvfp4Weight:
     slot: _WeightSlotState
     k_dim: int
     n_dim: int
+    inv_sq: torch.Tensor | None = None
 
 
 def _cache_key(weight_kn: torch.Tensor) -> _CacheKey:
+    storage = weight_kn.untyped_storage()
+    ptr = int(storage.data_ptr())
     return (
-        int(weight_kn.untyped_storage().data_ptr()),
+        ptr if ptr != 0 else -int(StorageWeakRef(storage).cdata),
         int(weight_kn.storage_offset()),
         (int(weight_kn.shape[0]), int(weight_kn.shape[1])),
         (int(weight_kn.stride(0)), int(weight_kn.stride(1))),
@@ -711,7 +763,7 @@ def _version_or_none(tensor: torch.Tensor) -> int | None:
     return None if tensor.is_inference() else int(tensor._version)
 
 
-def _get_or_init_slot(key: _CacheKey, weight_kn: torch.Tensor, owner: torch.Tensor) -> _WeightSlotState:
+def _get_or_init_slot(key: _SlotKey, weight_kn: torch.Tensor, owner: torch.Tensor) -> _WeightSlotState:
     owner_ver = _version_or_none(owner)
     src_ver = _version_or_none(weight_kn)
     owner_sref = StorageWeakRef(owner.untyped_storage())
@@ -817,6 +869,66 @@ def pack_nvfp4_adjoint_weight(weight_kn: torch.Tensor) -> PackedNvfp4Weight | No
     ):
         return None
     return get_or_pack_nvfp4_weight(weight_kn)
+
+
+@torch.no_grad()
+def pack_nvfp4_fwd_weight(
+    weight_nk: torch.Tensor,
+    *,
+    norm_weight: torch.Tensor | None = None,
+    norm_add_one: bool = True,
+) -> PackedNvfp4Weight | None:
+    """Pack eligible ``[N, K]`` frozen BF16 weight for forward ``x @ W^T`` NVFP4 execution.
+
+    When ``norm_weight`` (length ``K``) is provided, applies data-free static Norm-Weight SmoothQuant
+    ``sq = clamp((|scale_norm| / max(|W_col|))^0.5, 0.25, 4.0)`` absorbed into ``W`` and returned as ``inv_sq``.
+    """
+    if (
+        weight_nk.dtype != torch.bfloat16
+        or weight_nk.ndim != 2
+        or weight_nk.shape[1] < 32
+        or weight_nk.shape[1] % 32 != 0
+        or weight_nk.shape[0] % 16 != 0
+        or not supports_nvfp4_adjoint(weight_nk.device)
+    ):
+        return None
+    n_dim, k_dim = int(weight_nk.shape[0]), int(weight_nk.shape[1])
+    inv_sq: torch.Tensor | None = None
+    if norm_weight is not None and norm_weight.numel() == k_dim:
+        w_amax = weight_nk.abs().amax(dim=0).float().clamp(min=1e-6)
+        n_raw = norm_weight.detach().float()
+        n_scale = (1.0 + n_raw if norm_add_one else n_raw).abs().clamp(min=1e-4)
+        sq = (n_scale / w_amax).sqrt().clamp(0.25, 4.0)
+        w_kn = (weight_nk * sq.to(weight_nk.dtype)).t()
+        inv_sq = (1.0 / sq).to(weight_nk.dtype).contiguous()
+    else:
+        w_kn = weight_nk.t()
+    owner = _storage_owner(weight_nk)
+    owner_ver = _version_or_none(owner)
+    src_ver = _version_or_none(weight_nk)
+    skey: _SlotKey = ("fwd", *_cache_key(weight_nk))
+    slot = _get_or_init_slot(skey, w_kn, owner)
+    q_u8, scales, s_glob = pack_nvfp4_weight_mse(w_kn, global_scale=slot.weight_global_scale)
+    q_data = q_u8.view(torch.float4_e2m1fn_x2) if hasattr(torch, "float4_e2m1fn_x2") else q_u8
+    q_ver = _version_or_none(q_data)
+    sc_ver = _version_or_none(scales)
+    return PackedNvfp4Weight(
+        owner_ref=weakref.ref(owner),
+        owner_storage=StorageWeakRef(owner.untyped_storage()),
+        src_storage=StorageWeakRef(weight_nk.untyped_storage()),
+        owner_version=(-1 if owner_ver is None else owner_ver),
+        src_version=(-1 if src_ver is None else src_ver),
+        q_data=q_data,
+        q_data_t=q_data.t(),
+        q_version=(-1 if q_ver is None else q_ver),
+        scales=scales,
+        scales_version=(-1 if sc_ver is None else sc_ver),
+        global_scale=s_glob,
+        slot=slot,
+        k_dim=k_dim,
+        n_dim=n_dim,
+        inv_sq=inv_sq,
+    )
 
 
 def warm_nvfp4_bwd_weights(role_weights: Iterable[tuple[str, torch.Tensor]]) -> int:
@@ -1056,42 +1168,54 @@ def nvfp4_frozen_bwd_mm(
             return torch.mm(grad_out, weight_kn, out=out)
         entry = get_or_pack_nvfp4_weight(weight_kn)
 
+    return _nvfp4_run_mm(grad_out, entry, force_dynamic=force_dynamic, headroom=_DELAYED_HEADROOM, out=out)
+
+
+def _nvfp4_run_mm(
+    x_in: torch.Tensor,
+    entry: PackedNvfp4Weight,
+    *,
+    force_dynamic: bool,
+    headroom: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    m_dim, k_dim = int(x_in.shape[0]), int(x_in.shape[1])
     orig_m = m_dim
     if m_dim == 0:
-        res = torch.empty((0, entry.n_dim), dtype=grad_out.dtype, device=grad_out.device)
+        res = torch.empty((0, entry.n_dim), dtype=x_in.dtype, device=x_in.device)
         if out is not None:
             out.copy_(res)
             return out
         return res
     if m_dim % 16 != 0:
         m_pad16 = _round_up(m_dim, 16)
-        g_pad = torch.zeros((m_pad16, k_dim), dtype=grad_out.dtype, device=grad_out.device)
-        g_pad[:m_dim].copy_(grad_out)
-        grad_out = g_pad
+        x_pad = torch.zeros((m_pad16, k_dim), dtype=x_in.dtype, device=x_in.device)
+        x_pad[:m_dim].copy_(x_in)
+        x_in = x_pad
         m_dim = m_pad16
-    elif grad_out.stride(1) != 1:
-        grad_out = grad_out.contiguous()
+    elif x_in.stride(1) != 1:
+        x_in = x_in.contiguous()
 
     slot = entry.slot
     m_pad = _round_up(m_dim, 128)
     k_sf_pad = _round_up(k_dim // 16, 4)
-    out_q = torch.empty((m_dim, k_dim // 2), dtype=torch.uint8, device=grad_out.device)
-    out_sf = torch.empty((m_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=grad_out.device)
+    out_q = torch.empty((m_dim, k_dim // 2), dtype=torch.uint8, device=x_in.device)
+    out_sf = torch.empty((m_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=x_in.device)
     if m_pad != m_dim or k_sf_pad != (k_dim // 16):
         out_sf.zero_()
     grid = (triton.cdiv(m_dim, 32), triton.cdiv(k_dim // 16, 4))
 
     capturing = torch.cuda.is_current_stream_capturing()
     if force_dynamic or (capturing and not slot.ring_initialized):
-        s_glob_a = (grad_out.abs().amax().float().clamp(min=1e-12) * (1.0 / (6.0 * 448.0))).reshape(())
+        s_glob_a = (x_in.abs().amax().float().clamp(min=1e-12) * (1.0 / (6.0 * 448.0))).reshape(())
         _quant_nvfp4_ptx_dyn_kernel[grid](
-            grad_out,
+            x_in,
             out_q,
             out_sf,
             s_glob_a,
             m_dim,
             k_dim,
-            grad_out.stride(0),
+            x_in.stride(0),
             K_SF_PAD=k_sf_pad,
             BLOCK_M=32,
             BLOCK_K_GRP=4,
@@ -1099,7 +1223,7 @@ def nvfp4_frozen_bwd_mm(
         )
     else:
         if not slot.ring_initialized:
-            amax0 = grad_out.abs().amax().float().clamp(min=1e-12)
+            amax0 = x_in.abs().amax().float().clamp(min=1e-12)
             amax0_i32 = amax0.view(torch.int32)
             slot.amax_ring[0] = amax0_i32
             slot.amax_ring[1] = 0
@@ -1109,12 +1233,12 @@ def nvfp4_frozen_bwd_mm(
             slot.ring_initialized = True
         step = slot.ring_step
         if capturing:
-            if _active_graph_captures and _active_graph_captures[-1].device == grad_out.device:
+            if _active_graph_captures and _active_graph_captures[-1].device == x_in.device:
                 step_ptr = _active_graph_captures[-1].record_occurrence(slot)
             else:
-                step_ptr = _graph_step_ptr(grad_out.device)
+                step_ptr = _graph_step_ptr(x_in.device)
         else:
-            step_ptr = _const_step_ptr(grad_out.device, step % 3)
+            step_ptr = _const_step_ptr(x_in.device, step % 3)
         k_groups = k_dim // 16
         if m_dim >= 4096 and k_groups % 16 == 0:
             k_grp = 16
@@ -1125,7 +1249,7 @@ def nvfp4_frozen_bwd_mm(
         q_warps = 4 if k_grp >= 8 else 2
         q_grid = (triton.cdiv(m_dim, 32), triton.cdiv(k_groups, k_grp))
         _quant_nvfp4_ptx_delayed_kernel[q_grid](
-            grad_out,
+            x_in,
             out_q,
             out_sf,
             slot.amax_ring,
@@ -1134,8 +1258,8 @@ def nvfp4_frozen_bwd_mm(
             m_dim,
             k_dim,
             k_dim,
-            grad_out.stride(0),
-            HEADROOM=_DELAYED_HEADROOM,
+            x_in.stride(0),
+            HEADROOM=headroom,
             K_SF_PAD=k_sf_pad,
             BLOCK_M=32,
             BLOCK_K_GRP=k_grp,
@@ -1156,10 +1280,48 @@ def nvfp4_frozen_bwd_mm(
         scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
         swizzle_a=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
         swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
-        output_dtype=grad_out.dtype,
+        output_dtype=x_in.dtype,
     )
     if orig_m != m_dim:
         res = res[:orig_m]
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+def nvfp4_frozen_fwd_mm(
+    x: torch.Tensor,
+    entry: PackedNvfp4Weight,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute forward ``x @ W^T`` via native Blackwell NVFP4 (with optional static ``inv_sq`` SmoothQuant scaling)."""
+    x_in = (x * entry.inv_sq) if entry.inv_sq is not None else x
+    return _nvfp4_run_mm(x_in, entry, force_dynamic=False, headroom=NVFP4_FWD_DELAYED_HEADROOM, out=out)
+
+
+def nvfp4_frozen_prequant_mm_slice(
+    q_slice: torch.Tensor,
+    sf_slice: torch.Tensor,
+    s_glob: torch.Tensor,
+    entry: PackedNvfp4Weight,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run Blackwell NVFP4 matmul on a 128-row-aligned pre-quantized ``(q_slice, sf_slice, s_glob)`` slice."""
+    res = F.scaled_mm(
+        q_slice.view(torch.float4_e2m1fn_x2),
+        entry.q_data_t,
+        scale_a=[sf_slice, s_glob],
+        scale_recipe_a=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
+        scale_b=[entry.scales, entry.global_scale],
+        scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
+        swizzle_a=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
+        swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
+        output_dtype=dtype,
+    )
     if out is not None:
         out.copy_(res)
         return out
@@ -1186,6 +1348,8 @@ def prepare_nvfp4_delayed_prequant(
     *,
     role: str = "all",
     device: torch.device,
+    check_bwd_role: bool = True,
+    headroom: float = _DELAYED_HEADROOM,
 ) -> Nvfp4DelayedPrequantPlan | None:
     """Prepare pre-quantized NVFP4 buffers when ``entry`` has an initialized delayed ring and 16-aligned rows."""
     norm_dev = (
@@ -1202,10 +1366,10 @@ def prepare_nvfp4_delayed_prequant(
         or entry.k_dim < 32
         or entry.k_dim % 32 != 0
         or entry.n_dim % 16 != 0
-        or not nvfp4_bwd_uses(role, norm_dev)
+        or (check_bwd_role and not nvfp4_bwd_uses(role, norm_dev))
     ):
         return None
-    _, force_dynamic = _VALID_MODES.get(nvfp4_bwd_mode(), (frozenset(), False))
+    _, force_dynamic = _VALID_MODES.get(nvfp4_bwd_mode(), (frozenset(), False)) if check_bwd_role else (frozenset(), False)
     slot = entry.slot
     if force_dynamic or not slot.ring_initialized:
         return None
@@ -1230,7 +1394,7 @@ def prepare_nvfp4_delayed_prequant(
         s_glob_buf=slot.s_glob_a_buf,
         step_ptr=step_ptr,
         k_sf_pad=k_sf_pad,
-        headroom=_DELAYED_HEADROOM,
+        headroom=headroom,
         advance_step=not capturing,
     )
 

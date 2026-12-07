@@ -252,5 +252,48 @@ def test_quantize_nvfp4_prefix_and_gate_bwd_guards():
     assert p0.data_ptr() == tbl._slabs[0].data_ptr()
 
 
+def test_nvfp4_fwd_mode_prefix_and_guards():
+    """Forward NVFP4 env parsing, early-depth prefix scaling, and CPU non-Blackwell fallback guards."""
+    from halo.kernels.lowp.nvfp4_adjoint import (  # noqa: PLC0415
+        nvfp4_fwd_enabled,
+        nvfp4_fwd_mode,
+        nvfp4_fwd_prefix_layers,
+        nvfp4_fwd_uses,
+        pack_nvfp4_fwd_weight,
+    )
+
+    with env_pinned("HALO_NVFP4_FROZEN_FWD", ""):
+        assert nvfp4_fwd_mode() == "off"
+    for raw, expected in (
+        ("off", "off"),
+        ("0", "off"),
+        ("gu_prefix", "gu_prefix"),
+        ("mlp_prefix", "mlp_prefix"),
+        ("all", "mlp_prefix"),
+        ("1", "mlp_prefix"),
+        ("bogus", "off"),
+    ):
+        with env_pinned("HALO_NVFP4_FROZEN_FWD", raw):
+            assert nvfp4_fwd_mode() == expected
+    assert nvfp4_fwd_prefix_layers(0) == 0
+    assert nvfp4_fwd_prefix_layers(4) == 1
+    assert nvfp4_fwd_prefix_layers(52) == 16
+    with env_pinned("HALO_NVFP4_FROZEN_FWD", "mlp_prefix"):
+        assert not nvfp4_fwd_enabled(torch.device("cpu"))
+        assert not nvfp4_fwd_uses("gu", 0, 52, torch.device("cpu"))
+    assert pack_nvfp4_fwd_weight(torch.randn(32, 64, dtype=torch.bfloat16)) is None
+
+    # Regression guard: shadowed weights (storage.resize_(0) -> data_ptr()==0) must not alias in _cache_key.
+    from halo.kernels.lowp.nvfp4_adjoint import _cache_key  # noqa: PLC0415
+
+    w1 = torch.empty((32, 64), dtype=torch.bfloat16)
+    w2 = torch.empty((32, 64), dtype=torch.bfloat16)
+    w1.untyped_storage().resize_(0)
+    w2.untyped_storage().resize_(0)
+    assert w1.untyped_storage().data_ptr() == 0 and w2.untyped_storage().data_ptr() == 0
+    assert _cache_key(w1) == _cache_key(w1)
+    assert _cache_key(w1) != _cache_key(w2)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
