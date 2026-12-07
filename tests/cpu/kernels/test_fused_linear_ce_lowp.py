@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels.lowp import fused_linear_ce_lowp as lowp_ce
-from halo.kernels.muse_glimmer import fused_post_norm_res_pre_norm_fwd, fused_sandwich_bwd
+from halo.kernels.muse_glimmer import centered_rmsnorm_bwd_dx, fused_post_norm_res_pre_norm_fwd, fused_sandwich_bwd
 
 
 def _two_spike_decomposition_ref(
@@ -218,6 +218,23 @@ def test_sandwich_bwd_recompute_x_mid_cpu_exact():
         fused_sandwich_bwd(
             dh2, dx_res, x_in, y_o, w_pre, r_pre, w_post, r_post, from_residual=True, recompute_x_mid=True
         )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_inverted_gradient_produces_rounded_midpoint(dtype):
+    rng = torch.Generator().manual_seed(17)
+    skip, y, output, dy = torch.randn((4, 13, 129), generator=rng).to(dtype)
+    w_att, w_ff = (0.1 * torch.randn((2, 129), generator=rng)).to(dtype)
+    r_att, r_ff = torch.rand((2, 13), generator=rng)
+    normed = ((y.float() * r_att[:, None]) * (1 + w_att.float())).to(dtype)
+    expected_mid = skip + normed
+    expected_dx = centered_rmsnorm_bwd_dx(dy, output, w_ff, r_ff, residual=expected_mid)
+    mid = torch.empty_like(expected_mid)
+    dx = centered_rmsnorm_bwd_dx(dy, output, w_ff, r_ff, residual=mid, residual_sources=(skip, y, w_att, r_att))
+    dx_recomputed = centered_rmsnorm_bwd_dx(dy, output, w_ff, r_ff, residual_sources=(skip, y, w_att, r_att))
+    assert torch.equal(mid.view(torch.int16), expected_mid.view(torch.int16))
+    assert torch.equal(dx.view(torch.int16), expected_dx.view(torch.int16))
+    assert torch.equal(dx_recomputed.view(torch.int16), expected_dx.view(torch.int16))
 
 
 if __name__ == "__main__":

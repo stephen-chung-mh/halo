@@ -4459,6 +4459,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         resident_tile_map: dict[int, torch.Tensor] | None = None
 
         h2_already_dropped = False
+        residual_sources = None
         if tier == TIER_FULL_SAVE:
             (
                 y_o, gate_pre, down_state, gate_up, x_mid_s,
@@ -4502,7 +4503,9 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
             defer_h2 = h2_already_dropped and h_g is not None and h_u is not None
             x_mid = None
-            if not (defer_x_mid and defer_h2):
+            if defer_h2 and ctx.invert_post_ff:
+                residual_sources = (x_2d, y_o, binding.w_post_attn, rstd_post_attn)
+            elif not (defer_x_mid and defer_h2):
                 x_mid, h2 = fused_post_norm_res_pre_norm_recompute(
                     x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff,
                     write_x_mid=not defer_x_mid, write_h_next=not defer_h2,
@@ -4587,18 +4590,11 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 and _can_hopper_rowfp8(binding, mlp_tile, hidden, "down", dx_out.device, dt, is_bwd=True)
             ):
                 dyd_row_fp8 = _alloc_rowfp8_buf(tokens, hidden, dx_out.device)
-                d_y_down = centered_rmsnorm_bwd_dx(
-                    dx_out,
-                    down_state,
-                    post_ff_weight,
-                    rstd_post_ff,
-                    residual=x_mid if ctx.invert_post_ff else None,
-                    row_fp8_out=dyd_row_fp8,
-                )
-            else:
-                d_y_down = centered_rmsnorm_bwd_dx(
-                    dx_out, down_state, post_ff_weight, rstd_post_ff, residual=x_mid if ctx.invert_post_ff else None
-                )
+            d_y_down = centered_rmsnorm_bwd_dx(
+                dx_out, down_state, post_ff_weight, rstd_post_ff, residual=x_mid if ctx.invert_post_ff else None,
+                residual_sources=residual_sources, row_fp8_out=dyd_row_fp8,
+            )
+            del residual_sources
             del down_state, rstd_post_ff, grad_out
             d_h2, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d, deferred_dh_gu = _mlp_tiled_backward(
                 h2, d_y_down, binding, inter, mlp_tile,
@@ -4835,7 +4831,9 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 del d_gate_up, d_h_g, d_h_u, h2, h_g, h_u
 
         # --- 3. Sandwich norm backward (pre_ff_norm + res + post_attn_norm) ---
-        recomp_xmid_fused = x_mid is None and x_2d.is_cuda and (tier == TIER_FULL_SAVE or not _is_blackwell(x_2d.device))
+        recomp_xmid_fused = x_mid is None and (
+            ctx.invert_post_ff or (x_2d.is_cuda and (tier == TIER_FULL_SAVE or not _is_blackwell(x_2d.device)))
+        )
         if x_mid is None and not recomp_xmid_fused:
             x_mid, _ = fused_post_norm_res_pre_norm_recompute(
                 x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff, write_h_next=False
