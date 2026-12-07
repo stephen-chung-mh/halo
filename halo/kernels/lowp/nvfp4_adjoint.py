@@ -72,10 +72,12 @@ def _round_up(value: int, multiple: int) -> int:
 
 
 def nvfp4_bwd_mode() -> str:
-    """Normalized ``HALO_NVFP4_FROZEN_BWD`` setting: ``off``, ``down``, ``mlp``, ``all``, or ``*_dyn``."""
+    """Normalized ``HALO_NVFP4_FROZEN_BWD`` setting: ``off``, ``auto``, ``down``, ``mlp``, ``all``, or ``*_dyn``."""
     raw = (env_str(_ENV_NAME, "off") or "off").strip().lower()
     if raw in _OFF_VALUES:
         return "off"
+    if raw == "auto":
+        return "auto"
     if raw in _ALL_VALUES:
         return "all"
     if raw in _VALID_MODES:
@@ -84,16 +86,18 @@ def nvfp4_bwd_mode() -> str:
         _warned_modes.add(raw)
         logger.warning(
             f"Ignoring invalid {_ENV_NAME}={raw!r} "
-            "(expected off/down/mlp/all/down_dyn/mlp_dyn/all_dyn); using 'off'."
+            "(expected off/auto/down/mlp/all/down_dyn/mlp_dyn/all_dyn); using 'off'."
         )
     return "off"
 
 
 def nvfp4_fwd_mode() -> str:
-    """Normalized ``HALO_NVFP4_FROZEN_FWD`` setting: ``off``, ``gu_prefix``, or ``mlp_prefix``."""
+    """Normalized ``HALO_NVFP4_FROZEN_FWD`` setting: ``off``, ``auto``, ``gu_prefix``, or ``mlp_prefix``."""
     raw = (env_str(_FWD_ENV_NAME, "off") or "off").strip().lower()
     if raw in _OFF_VALUES:
         return "off"
+    if raw == "auto":
+        return "auto"
     if raw in _ALL_VALUES:
         return "mlp_prefix"
     if raw in _FWD_VALID_MODES:
@@ -101,7 +105,7 @@ def nvfp4_fwd_mode() -> str:
     if raw not in _warned_fwd_modes:
         _warned_fwd_modes.add(raw)
         logger.warning(
-            f"Ignoring invalid {_FWD_ENV_NAME}={raw!r} (expected off/gu_prefix/mlp_prefix/all); using 'off'."
+            f"Ignoring invalid {_FWD_ENV_NAME}={raw!r} (expected off/auto/gu_prefix/mlp_prefix/all); using 'off'."
         )
     return "off"
 
@@ -114,8 +118,8 @@ def nvfp4_fwd_prefix_layers(num_layers: int) -> int:
 
 
 def nvfp4_fwd_enabled(device: torch.device) -> bool:
-    """True when ``HALO_NVFP4_FROZEN_FWD`` is active and ``device`` supports native Blackwell NVFP4 execution."""
-    return nvfp4_fwd_mode() != "off" and supports_nvfp4_adjoint(device)
+    """True when explicit ``HALO_NVFP4_FROZEN_FWD`` is active and ``device`` supports native Blackwell NVFP4."""
+    return nvfp4_fwd_mode() not in ("off", "auto") and supports_nvfp4_adjoint(device)
 
 
 def nvfp4_w_aug_enabled() -> bool:
@@ -128,10 +132,17 @@ def nvfp4_w_bwd_aug_enabled() -> bool:
     return env_flag(_W_BWD_AUG_ENV_NAME, False)
 
 
-def nvfp4_fwd_uses(role: str, layer_idx: int, num_layers: int, device: torch.device) -> bool:
+def nvfp4_fwd_uses(
+    role: str,
+    layer_idx: int,
+    num_layers: int,
+    device: torch.device,
+    *,
+    mode_override: str | None = None,
+) -> bool:
     """Whether frozen forward matmul for ``(role, layer_idx)`` uses depth-selective native Blackwell NVFP4."""
-    mode = nvfp4_fwd_mode()
-    if mode == "off" or not supports_nvfp4_adjoint(device):
+    mode = nvfp4_fwd_mode() if mode_override is None else mode_override
+    if mode in ("off", "auto") or not supports_nvfp4_adjoint(device):
         return False
     if layer_idx < 0 or layer_idx >= nvfp4_fwd_prefix_layers(num_layers):
         return False
@@ -173,14 +184,14 @@ def nvfp4_roles_for_mode(mode: str) -> frozenset[str]:
 
 
 def nvfp4_bwd_enabled(device: torch.device) -> bool:
-    """True when ``HALO_NVFP4_FROZEN_BWD`` is active and ``device`` supports native NVFP4 execution."""
-    return nvfp4_bwd_mode() != "off" and supports_nvfp4_adjoint(device)
+    """True when explicit ``HALO_NVFP4_FROZEN_BWD`` is active and ``device`` supports native NVFP4 execution."""
+    return nvfp4_bwd_mode() not in ("off", "auto") and supports_nvfp4_adjoint(device)
 
 
-def nvfp4_bwd_uses(role: str, device: torch.device) -> bool:
+def nvfp4_bwd_uses(role: str, device: torch.device, *, mode_override: str | None = None) -> bool:
     """Whether frozen backward adjoint matmuls for ``role`` (e.g. ``down``, ``gu``, ``o``, ``qkv``) use NVFP4."""
-    mode = nvfp4_bwd_mode()
-    if mode == "off" or not supports_nvfp4_adjoint(device):
+    mode = nvfp4_bwd_mode() if mode_override is None else mode_override
+    if mode in ("off", "auto") or not supports_nvfp4_adjoint(device):
         return False
     roles, _ = _VALID_MODES[mode]
     return role in roles
@@ -1050,7 +1061,11 @@ def pack_nvfp4_fwd_weight(
     )
 
 
-def warm_nvfp4_bwd_weights(role_weights: Iterable[tuple[str, torch.Tensor]]) -> int:
+def warm_nvfp4_bwd_weights(
+    role_weights: Iterable[tuple[str, torch.Tensor]],
+    *,
+    mode_override: str | None = None,
+) -> int:
     """Pre-pack active frozen backward weights before activation planning so memory planners see the exact footprint."""
     packed = 0
     for role, weight_kn in role_weights:
@@ -1060,7 +1075,7 @@ def warm_nvfp4_bwd_weights(role_weights: Iterable[tuple[str, torch.Tensor]]) -> 
             and weight_kn.shape[0] >= 32
             and weight_kn.shape[0] % 32 == 0
             and weight_kn.shape[1] % 16 == 0
-            and nvfp4_bwd_uses(role, weight_kn.device)
+            and nvfp4_bwd_uses(role, weight_kn.device, mode_override=mode_override)
         ):
             get_or_pack_nvfp4_weight(weight_kn)
             packed += 1
@@ -1258,11 +1273,12 @@ def nvfp4_frozen_bwd_mm(
     *,
     role: str = "all",
     packed: PackedNvfp4Weight | None = None,
+    mode_override: str | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute ``grad_out @ weight_kn`` via native Blackwell NVFP4 when enabled for ``role``, else exact ``torch.mm``."""
-    mode = nvfp4_bwd_mode()
-    if mode == "off" or not supports_nvfp4_adjoint(grad_out.device):
+    mode = nvfp4_bwd_mode() if mode_override is None else mode_override
+    if mode in ("off", "auto") or not supports_nvfp4_adjoint(grad_out.device):
         return torch.mm(grad_out, weight_kn, out=out)
     roles, force_dynamic = _VALID_MODES[mode]
     if role not in roles:
@@ -1531,6 +1547,7 @@ def prepare_nvfp4_delayed_prequant(
     role: str = "all",
     device: torch.device,
     check_bwd_role: bool = True,
+    mode_override: str | None = None,
     headroom: float = _DELAYED_HEADROOM,
     pack_tail: bool = False,
 ) -> Nvfp4DelayedPrequantPlan | None:
@@ -1540,6 +1557,7 @@ def prepare_nvfp4_delayed_prequant(
         if (device.type == "cuda" and device.index is None)
         else device
     )
+    eff_bwd_mode = (nvfp4_bwd_mode() if mode_override is None else mode_override) if check_bwd_role else "off"
     if (
         entry is None
         or norm_dev.type != "cuda"
@@ -1549,10 +1567,10 @@ def prepare_nvfp4_delayed_prequant(
         or entry.k_dim < 32
         or entry.k_dim % 32 != 0
         or entry.n_dim % 16 != 0
-        or (check_bwd_role and not nvfp4_bwd_uses(role, norm_dev))
+        or (check_bwd_role and not nvfp4_bwd_uses(role, norm_dev, mode_override=eff_bwd_mode))
     ):
         return None
-    _, force_dynamic = _VALID_MODES.get(nvfp4_bwd_mode(), (frozenset(), False)) if check_bwd_role else (frozenset(), False)
+    _, force_dynamic = _VALID_MODES.get(eff_bwd_mode, (frozenset(), False)) if check_bwd_role else (frozenset(), False)
     slot = entry.slot
     if force_dynamic or not slot.ring_initialized:
         return None
@@ -1913,6 +1931,10 @@ def quantize_nvfp4_delayed_with_tail(
     )
     slot = entry.slot
     capturing = torch.cuda.is_current_stream_capturing()
+    if capturing and not slot.ring_initialized:
+        raise RuntimeError(
+            "quantize_nvfp4_delayed_with_tail requires an initialized delayed ring before CUDA graph capture."
+        )
     if not slot.ring_initialized:
         amax0 = x_in.abs().amax().float().clamp(min=1e-12)
         amax0_i32 = amax0.view(torch.int32)
