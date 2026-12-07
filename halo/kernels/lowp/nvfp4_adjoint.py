@@ -1300,6 +1300,23 @@ def _nvfp4_scaled_mm(
     return res
 
 
+def _allocate_nvfp4_activation(
+    rows: int, k: int, tail: int, device: torch.device, *, pack_tail: bool
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Allocate packed rows and swizzled scales, clearing any border that has no producer."""
+    k_total = k + tail
+    m_pad = _round_up(rows, 128)
+    k_sf_pad = _round_up(k_total // 16, 4)
+    q = torch.empty((rows, k_total // 2), dtype=torch.uint8, device=device)
+    sf = torch.empty((m_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=device)
+    clear_tail = tail > 0 and not pack_tail
+    if clear_tail:
+        q[:, k // 2 :].zero_()
+    if clear_tail or m_pad != rows or k_sf_pad != k_total // 16:
+        sf.zero_()
+    return q, sf, k_sf_pad
+
+
 def _nvfp4_run_mm(
     x_in: torch.Tensor,
     entry: PackedNvfp4Weight,
@@ -1327,16 +1344,9 @@ def _nvfp4_run_mm(
 
     slot = entry.slot
     k_total = k_dim + entry.k_aug_tail
-    m_pad = _round_up(m_dim, 128)
-    k_sf_pad = _round_up(k_total // 16, 4)
-    out_q = (
-        torch.zeros((m_dim, k_total // 2), dtype=torch.uint8, device=x_in.device)
-        if entry.k_aug_tail > 0
-        else torch.empty((m_dim, k_total // 2), dtype=torch.uint8, device=x_in.device)
+    out_q, out_sf, k_sf_pad = _allocate_nvfp4_activation(
+        m_dim, k_dim, entry.k_aug_tail, x_in.device, pack_tail=False
     )
-    out_sf = torch.empty((m_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=x_in.device)
-    if entry.k_aug_tail > 0 or m_pad != m_dim or k_sf_pad != (k_dim // 16):
-        out_sf.zero_()
     grid = (triton.cdiv(m_dim, 32), triton.cdiv(k_dim // 16, 4))
 
     capturing = torch.cuda.is_current_stream_capturing()
@@ -1462,6 +1472,7 @@ def prepare_nvfp4_delayed_prequant(
     device: torch.device,
     check_bwd_role: bool = True,
     headroom: float = _DELAYED_HEADROOM,
+    pack_tail: bool = False,
 ) -> Nvfp4DelayedPrequantPlan | None:
     """Prepare pre-quantized NVFP4 buffers when ``entry`` has an initialized delayed ring and 16-aligned rows."""
     norm_dev = (
@@ -1485,13 +1496,9 @@ def prepare_nvfp4_delayed_prequant(
     slot = entry.slot
     if force_dynamic or not slot.ring_initialized:
         return None
-    m_pad = _round_up(m_dim, 128)
-    k_total = entry.k_dim + entry.k_aug_tail
-    k_sf_pad = _round_up(k_total // 16, 4)
-    out_q = torch.empty((m_dim, k_total // 2), dtype=torch.uint8, device=norm_dev)
-    out_sf = torch.empty((m_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=norm_dev)
-    if m_pad != m_dim or k_sf_pad != (k_total // 16):
-        out_sf.zero_()
+    out_q, out_sf, k_sf_pad = _allocate_nvfp4_activation(
+        m_dim, entry.k_dim, entry.k_aug_tail, norm_dev, pack_tail=pack_tail
+    )
     capturing = torch.cuda.is_current_stream_capturing()
     if capturing:
         if _active_graph_captures and _active_graph_captures[-1].device == norm_dev:
@@ -1841,12 +1848,9 @@ def quantize_nvfp4_delayed_with_tail(
         x_in = x_in.contiguous()
     m_dim, k_dim = int(x_in.shape[0]), int(x_in.shape[1])
     k_total = k_dim + entry.k_aug_tail
-    m_pad = _round_up(m_dim, 128)
-    k_sf_pad = _round_up(k_total // 16, 4)
-    out_q = torch.empty((m_dim, k_total // 2), dtype=torch.uint8, device=x_in.device)
-    out_sf = torch.empty((m_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=x_in.device)
-    if m_pad != m_dim or k_sf_pad != (k_total // 16):
-        out_sf.zero_()
+    out_q, out_sf, k_sf_pad = _allocate_nvfp4_activation(
+        m_dim, k_dim, entry.k_aug_tail, x_in.device, pack_tail=True
+    )
     slot = entry.slot
     capturing = torch.cuda.is_current_stream_capturing()
     if not slot.ring_initialized:

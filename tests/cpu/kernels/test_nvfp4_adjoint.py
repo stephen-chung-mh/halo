@@ -9,6 +9,7 @@ from halo.env import env_pinned
 from halo.kernels.lowp.nvfp4_adjoint import (
     NVFP4_W_AUG_GAUGE,
     NVFP4_W_AUG_GAUGE_INV,
+    _allocate_nvfp4_activation,
     _encode_e2m1_ties_to_even,
     _nvfp4_frobenius_energy_ratio,
     _nvfp4_scaled_mm,
@@ -385,6 +386,29 @@ def test_nvfp4_scaled_mm_direct_out_and_fallback(monkeypatch: pytest.MonkeyPatch
     assert ret_nc is out_nc
     assert len(out_calls) == 1 and len(f_calls) == 2
     assert torch.all(out_nc == 5.0)
+
+
+@pytest.mark.parametrize("rows", [16, 128, 256])
+@pytest.mark.parametrize("pack_tail", [False, True])
+def test_nvfp4_unused_activation_border(rows, pack_tail, monkeypatch):
+    # A zero nibble times an uninitialized E4M3 NaN can contaminate the whole product.
+    empty = torch.empty
+
+    def poisoned_empty(*args, **kwargs):
+        t = empty(*args, **kwargs)
+        t.view(torch.uint8).fill_(0x7F)
+        return t
+
+    monkeypatch.setattr(torch, "empty", poisoned_empty)
+    k, tail = 256, 128
+    q, sf, k_sf = _allocate_nvfp4_activation(rows, k, tail, torch.device("cpu"), pack_tail=pack_tail)
+    assert k_sf == (k + tail) // 16
+    assert q.shape == (rows, (k + tail) // 2)
+    assert (q[:, : k // 2] == 0x7F).all()
+    assert (q[:, k // 2 :] == (0x7F if pack_tail else 0)).all()
+    scales = _unswizzle_nvfp4_scales(sf).view(torch.uint8)
+    assert (scales[rows:] == 0).all()
+    assert (scales[:rows, k // 16 :] == (0x7F if pack_tail and rows % 128 == 0 else 0)).all()
 
 
 def test_nvfp4_w_aug_base_invariance_g_glob_cancellation_and_step1_parity() -> None:
