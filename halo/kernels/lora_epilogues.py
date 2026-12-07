@@ -1658,7 +1658,6 @@ def warm_lora_epilogue_kernels(
         fused_b128_swiglu_packed_bwd_with_out(packed_1, sw_1, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
         if not is_blackwell:
             amax_1 = torch.zeros((1,), device=device, dtype=torch.int32)
-            fused_glu_fwd_and_quant_b128(gu[:1], row_amax_out=amax_1)
             fused_b128_swiglu_packed_bwd_with_out(packed_1, sw_1, write_swiglu_inplace=True, row_amax_out=amax_1)
             fused_b128_swiglu_packed_bwd_with_out(
                 packed_1, sw_1, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1, row_amax_out=amax_1

@@ -23,7 +23,6 @@ from halo.kernels.lowp.frozen_fp8 import (
     frozen_fp8_backend,
     frozen_fp8_mode,
     fused_attn_sigmoid_gate_fp8_fwd,
-    fused_attn_sigmoid_gate_fp8_ho_fwd,
     fused_post_norm_res_pre_norm_fp8_fwd,
 )
 from halo.kernels.lowp.nvfp4_adjoint import (
@@ -932,7 +931,7 @@ def centered_rmsnorm_bwd_dx(
             out_q_arg = out_sf_arg = ring_arg = s_glob_arg = step_arg = rstd
             headroom_arg = 16.0
             k_sf_pad_arg = 4
-        warps = 8 if emit_nvfp4 else (16 if (hidden > 4096 and (residual is not None or has_dy_add)) else 8)
+        warps = 16 if (hidden > 4096 and (residual is not None or has_dy_add)) else 8
         _centered_rmsnorm_bwd_dx_1pass[(rows,)](
             dy,
             x,
@@ -3022,24 +3021,18 @@ def warm_muse_glimmer_kernels(
                         x, y, w, 1e-6, w, 1e-6, write_x_mid=True, q_out=q16,
                         h_next_drop_out=x_drop16, drop_p=0.05, drop_seed=sd, backend="mxfp8", _num_warps=nw,
                     )
+            fused_post_norm_res_pre_norm_fp8_fwd(
+                x, y, w, 1e-6, w, 1e-6, write_x_mid=True, q_out=q16,
+                h_next_drop_out=x_drop16, drop_p=0.0, drop_seed=0, backend="mxfp8", _num_warps=2,
+            )
             if q_cols % 128 == 0:
                 qo16 = torch.empty((16, q_cols), device=device, dtype=torch.float8_e4m3fn)
-                ao16 = (
-                    torch.zeros((lora_rank, q_cols), device=device, dtype=dtype)
-                    if 1 <= lora_rank <= 128
-                    else None
-                )
                 for save_g in (True, False):
                     for sd in (1, seed_dev):
                         fused_attn_sigmoid_gate_fp8_fwd(
                             attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], save_gate=save_g,
                             q_out=qo16, drop_out=o_drop_16, drop_p=0.05, drop_seed=sd, backend="mxfp8",
                         )
-                        if ao16 is not None:
-                            fused_attn_sigmoid_gate_fp8_ho_fwd(
-                                attn_2d, qkvg_16[:, q_cols + 2 * k_cols :], ao16, save_gate=save_g,
-                                q_out=qo16, drop_p=0.05, drop_seed=sd, backend="mxfp8",
-                            )
         else:
             ng = (hidden_size // 128 + 3) // 4
             sf16 = torch.zeros((ng, 16), device=device, dtype=torch.int32).t()[:16, :]
