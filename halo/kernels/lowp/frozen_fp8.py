@@ -32,6 +32,7 @@ __all__ = [
     "cast_1x128_packed_ue8m0",
     "cast_1x32_mxfp8_swizzled",
     "cast_rowwise_fp8",
+    "device_sm_capability",
     "drop_cached_bwd_fp8",
     "frozen_fp8_backend",
     "frozen_fp8_backend_pref",
@@ -45,7 +46,6 @@ __all__ = [
     "frozen_fp8_reconstruct_bwd_mode",
     "frozen_weight_version_key",
     "fused_attn_sigmoid_gate_fp8_fwd",
-    "fused_attn_sigmoid_gate_fp8_ho_fwd",
     "fused_post_norm_res_pre_norm_fp8_fwd",
     "fused_swiglu_fwd_b128_fp8_drop",
     "fused_swiglu_fwd_fp8_drop",
@@ -107,6 +107,11 @@ def _device_sm(device: torch.device) -> tuple[int, int]:
         cap = torch.cuda.get_device_capability(device)
         _sm_cap_cache[idx] = cap
     return cap
+
+
+def device_sm_capability(device: torch.device) -> tuple[int, int]:
+    """Return cached ``(major, minor)`` SM capability for ``device``, or ``(0, 0)`` off CUDA."""
+    return _device_sm(device)
 
 
 def _deep_gemm_dense():
@@ -1761,198 +1766,6 @@ def fused_attn_sigmoid_gate_fp8_fwd(
         num_warps=4,
     )
     return q, sf_ret, gate_save
-
-
-@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
-def _attn_sigmoid_gate_fp8_ho_fwd_kernel(
-    attn_ptr,
-    gate_in_ptr,
-    gate_save_ptr,
-    a_o_ptr,
-    q_ptr,
-    sf_ptr,
-    ho_ptr,
-    seed_ptr,
-    rows,
-    width,
-    rank,
-    stride_attn,
-    stride_gate_in,
-    stride_gate_save,
-    stride_ao,
-    stride_q,
-    sf_stride_m,
-    sf_stride_g,
-    stride_ho,
-    base_row,
-    thresh_u16,
-    drop_scale,
-    drop_seed,
-    HAS_SEED_PTR: tl.constexpr,
-    SAVE_GATE: tl.constexpr,
-    HAS_DROP: tl.constexpr,
-    MXFP8: tl.constexpr,
-    BM: tl.constexpr,
-    R_PAD: tl.constexpr,
-    NG_TOTAL: tl.constexpr,
-    FLOOR: tl.constexpr,
-    FMAX: tl.constexpr,
-):
-    """Single-pass ``attn*sigmoid(gate) -> (q_fp8, sf, gate_save, h_o)`` with zero BF16 drop-buffer traffic."""
-    pid_m = tl.program_id(0)
-    r = pid_m * BM + tl.arange(0, BM)
-    rmask = r < rows
-    r64 = r.to(tl.int64)
-    ro = tl.arange(0, R_PAD)
-    rank_mask = ro < rank
-    ro64 = ro.to(tl.int64)
-    offs = tl.arange(0, 128)
-    out_dt = attn_ptr.dtype.element_ty
-    thr_u32 = thresh_u16.to(tl.uint32)
-    seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if HAS_DROP else tl.full((), 0, tl.uint32)
-    rm_u32 = (base_row + r).to(tl.uint32)
-    m_tile = r64 // 128
-    m_sub = (r64 % 128) // 32
-    m_in32 = r64 % 32
-    acc_ho = tl.zeros((BM, R_PAD), dtype=tl.float32)
-    for g in range(NG_TOTAL):
-        base_c = g * 512
-        packed = tl.zeros((BM,), dtype=tl.int32)
-        for j in tl.static_range(4):
-            c0 = base_c + j * 128
-            c = c0 + offs
-            cmask = c < width
-            mask = rmask[:, None] & cmask[None, :]
-            a = tl.load(attn_ptr + r64[:, None] * stride_attn + c[None, :], mask=mask, other=0.0).to(tl.float32)
-            g_raw = tl.load(gate_in_ptr + r64[:, None] * stride_gate_in + c[None, :], mask=mask, other=0.0)
-            if SAVE_GATE:
-                tl.store(gate_save_ptr + r64[:, None] * stride_gate_save + c[None, :], g_raw, mask=mask)
-            gated_bf = (a * tl.sigmoid(g_raw.to(tl.float32))).to(out_dt)
-            gated_f32 = gated_bf.to(tl.float32)
-            if MXFP8:
-                g_32 = tl.reshape(gated_f32, (BM, 4, 32))
-                exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(g_32), axis=2), FLOOR, FMAX)
-                q = tl.reshape((g_32 * inv[:, :, None]).to(tl.float8e4nv), (BM, 128))
-                tl.store(q_ptr + r64[:, None] * stride_q + c[None, :], q, mask=mask)
-                exp_u32 = (exp & 0xFF).to(tl.uint32)
-                even, odd = tl.split(tl.reshape(exp_u32, (BM, 2, 2)))
-                lo16, hi16 = tl.split(even | (odd << 8))
-                sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
-                g_tile = g * 4 + j
-                sf_idx = (m_tile * sf_stride_m + g_tile) * 128 + m_in32 * 4 + m_sub
-                tl.store(sf_ptr + sf_idx, sf_word, mask=rmask & (g_tile < sf_stride_m))
-            else:
-                exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(gated_f32), axis=1), FLOOR, FMAX)
-                q = (gated_f32 * inv[:, None]).to(tl.float8e4nv)
-                tl.store(q_ptr + r64[:, None] * stride_q + c[None, :], q, mask=mask)
-                packed = packed | tl.where(c0 < width, (exp & 0xFF) << (8 * j), 0)
-            if HAS_DROP:
-                keep = fmix32_pair_keep_2d(rm_u32, c0, width, seed_u32, thr_u32, 128, True)
-                dropped = tl.where(keep, gated_f32 * drop_scale, 0.0).to(out_dt)
-            else:
-                dropped = gated_bf
-            ao_tile = tl.load(
-                a_o_ptr + ro64[:, None] * stride_ao + c[None, :],
-                mask=rank_mask[:, None] & cmask[None, :],
-                other=0.0,
-            )
-            acc_ho = tl.dot(dropped, tl.trans(ao_tile), acc_ho)
-        if not MXFP8:
-            tl.store(sf_ptr + r64 * sf_stride_m + g.to(tl.int64) * sf_stride_g, packed, mask=rmask)
-    tl.store(
-        ho_ptr + r64[:, None] * stride_ho + ro64[None, :],
-        acc_ho.to(out_dt),
-        mask=rmask[:, None] & rank_mask[None, :],
-    )
-
-
-def fused_attn_sigmoid_gate_fp8_ho_fwd(
-    attn_out: torch.Tensor,
-    gate_view: torch.Tensor,
-    a_o: torch.Tensor,
-    *,
-    save_gate: bool = True,
-    q_out: torch.Tensor | None = None,
-    drop_p: float = 0.0,
-    drop_seed: int | torch.Tensor = 0,
-    base_row: int = 0,
-    floor: float = 1e-4,
-    backend: str = "deepgemm",
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    """Compute ``attn*sigmoid(gate)`` directly into ``(q_fp8, sf, gate_save, h_o)`` with zero BF16 drop buffer."""
-    rows, width = attn_out.shape
-    rank = a_o.shape[0]
-    ng = triton.cdiv(width // 128, 4)
-    q = (
-        q_out[:rows]
-        if (q_out is not None and q_out.shape[0] >= rows and q_out.shape[1] == width)
-        else torch.empty((rows, width), device=attn_out.device, dtype=torch.float8_e4m3fn)
-    )
-    is_mx = backend == "mxfp8"
-    if is_mx:
-        m_pad = ((rows + 127) // 128) * 128
-        k_sf_pad = ((width // 32 + 3) // 4) * 4
-        sf_u8 = torch.empty((m_pad, k_sf_pad), device=attn_out.device, dtype=torch.uint8)
-        if k_sf_pad != (width // 32):
-            sf_u8.zero_()
-        elif m_pad != rows:
-            sf_u8[(rows // 128) * 128 :].zero_()
-        sf_arg = sf_u8.view(torch.int32)
-        sf_ret = sf_u8.view(torch.float8_e8m0fnu)
-        sf_sm, sf_sg = k_sf_pad // 4, 1
-    else:
-        m_aligned = (rows + 3) // 4 * 4
-        sf_full = torch.empty((ng, m_aligned), device=attn_out.device, dtype=torch.int32)
-        if m_aligned != rows:
-            sf_full[:, rows:].zero_()
-        sf_arg = sf_full.t()[:rows, :]
-        sf_ret = sf_arg
-        sf_sm, sf_sg = sf_arg.stride(0), sf_arg.stride(1)
-    gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
-    ho = torch.empty((rows, rank), device=attn_out.device, dtype=attn_out.dtype)
-    if rows == 0:
-        return q, sf_ret, gate_save, ho
-    has_drop = drop_p > 0.0
-    gate_save_arg = gate_save if save_gate else attn_out
-    seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, attn_out.device)
-    r_pad = max(16, triton.next_power_of_2(rank))
-    _attn_sigmoid_gate_fp8_ho_fwd_kernel[(triton.cdiv(rows, 16),)](
-        attn_out,
-        gate_view,
-        gate_save_arg,
-        a_o,
-        q,
-        sf_arg,
-        ho,
-        seed_ptr,
-        rows,
-        width,
-        rank,
-        attn_out.stride(0),
-        gate_view.stride(0),
-        gate_save_arg.stride(0),
-        a_o.stride(0),
-        q.stride(0),
-        sf_sm,
-        sf_sg,
-        ho.stride(0),
-        int(base_row),
-        drop_threshold_u16(drop_p) if has_drop else 0,
-        float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
-        seed_i,
-        HAS_SEED_PTR=has_seed_ptr,
-        SAVE_GATE=save_gate,
-        HAS_DROP=has_drop,
-        MXFP8=is_mx,
-        BM=16,
-        R_PAD=r_pad,
-        NG_TOTAL=ng,
-        FLOOR=floor,
-        FMAX=E4M3_MAX,
-        num_warps=4,
-        num_stages=1,
-    )
-    return q, sf_ret, gate_save, ho
 
 
 def frozen_fp8_mm_nt(

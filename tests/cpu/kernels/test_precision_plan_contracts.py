@@ -1,0 +1,230 @@
+"""CPU contract tests for ``ResolvedPrecisionPlan``, two-model isolation, and B128-INT8 capture purity."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from halo.kernels.lora_epilogues import (
+    b128_int8_packed_tile_bytes,
+    fused_b128_swiglu_packed_bwd_with_out,
+    fused_glu_fwd_and_quant_b128,
+)
+from halo.kernels.lowp import frozen_fp8, fused_linear_ce_lowp, nvfp4_adjoint
+from halo.kernels.lowp.precision_plan import (
+    ResolvedPrecisionPlan,
+    resolve_ce_mode,
+    resolve_precision_plan,
+)
+
+
+def _fake_cuda_device(index: int = 0) -> SimpleNamespace:
+    return SimpleNamespace(type="cuda", index=index)
+
+
+def test_supports_nvfp4_adjoint_admits_sm100_sm103_and_rejects_sm90_sm120(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SM100/SM103 datacenter Blackwell supports SWIZZLE_32_4_4 NVFP4; SM80, SM90, and SM120 must be rejected."""
+    monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
+    monkeypatch.setattr(torch, "float4_e2m1fn_x2", object(), raising=False)
+    fake_scaling = SimpleNamespace(BlockWise1x16="b16", TensorWise="tw")
+    fake_swizzle = SimpleNamespace(SWIZZLE_32_4_4="s32", NO_SWIZZLE="ns")
+    monkeypatch.setattr(nvfp4_adjoint.F, "scaled_mm", object(), raising=False)
+    monkeypatch.setattr(nvfp4_adjoint.F, "ScalingType", fake_scaling, raising=False)
+    monkeypatch.setattr(nvfp4_adjoint.F, "SwizzleType", fake_swizzle, raising=False)
+
+    dev = _fake_cuda_device(0)
+    for cap, expected in (
+        ((8, 0), False),
+        ((9, 0), False),
+        ((10, 0), True),
+        ((10, 3), True),
+        ((12, 0), False),
+    ):
+        nvfp4_adjoint._device_support_cache.clear()
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d, c=cap: c)
+        assert nvfp4_adjoint.supports_nvfp4_adjoint(dev) is expected, f"capability {cap}"
+
+
+def test_resolve_precision_plan_capability_projection_and_min_m_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unsupported device capabilities collapse cleanly to 'off', and tokens < min_m match empty fp8 backend key."""
+    dev = _fake_cuda_device(0)
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "all")
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_BACKEND", "auto")
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_FROZEN_FP8_MIN_M", raising=False)
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "all")
+    monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
+    monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
+    monkeypatch.setattr(frozen_fp8, "_mxfp8_available", lambda: True)
+    monkeypatch.setattr(frozen_fp8, "_deep_gemm_dense", lambda: object())
+    monkeypatch.setattr(torch, "_scaled_mm", object(), raising=False)
+    monkeypatch.setattr(torch, "float4_e2m1fn_x2", object(), raising=False)
+    monkeypatch.setattr(nvfp4_adjoint.F, "scaled_mm", object(), raising=False)
+    monkeypatch.setattr(
+        nvfp4_adjoint.F, "ScalingType", SimpleNamespace(BlockWise1x16="b16", TensorWise="tw"), raising=False
+    )
+    monkeypatch.setattr(
+        nvfp4_adjoint.F, "SwizzleType", SimpleNamespace(SWIZZLE_32_4_4="s32", NO_SWIZZLE="ns"), raising=False
+    )
+
+    # Hopper SM90 (R20): FP8 resolves to scaled_mm while NVFP4 must collapse to effective "off".
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (9, 0))
+    plan_sm90 = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, ce_pref="auto")
+    assert plan_sm90.sm_capability == (9, 0)
+    assert plan_sm90.fp8_mode == "all"
+    assert plan_sm90.fp8_backend == "scaled_mm"
+    assert plan_sm90.nvfp4_mode == "off"
+    assert not plan_sm90.nvfp4_enabled
+    assert plan_sm90.nvfp4_roles == frozenset()
+    assert plan_sm90.ce_mode == "fp8"
+    assert plan_sm90.graph_cache_key_for_tokens(4096) == ("all", "scaled_mm", "off")
+    assert plan_sm90.graph_cache_key_for_tokens(512) == ("all", "", "off")
+
+    # GeForce Blackwell SM120: must never admit SM100-only mxfp8/deepgemm/nvfp4.
+    frozen_fp8._sm_cap_cache.clear()
+    nvfp4_adjoint._device_support_cache.clear()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
+    plan_sm120 = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, ce_pref="auto")
+    assert plan_sm120.fp8_backend == "scaled_mm"
+    assert plan_sm120.nvfp4_mode == "off"
+    assert not plan_sm120.nvfp4_enabled
+    assert not plan_sm120.use_1k_deepgemm_sub
+
+    # Datacenter Blackwell SM100: admits MXFP8 + NVFP4 + sticky R19 1k DeepGEMM routing.
+    frozen_fp8._sm_cap_cache.clear()
+    nvfp4_adjoint._device_support_cache.clear()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
+    plan_1k_fresh = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, ce_pref="auto")
+    assert plan_1k_fresh.fp8_backend == "mxfp8"
+    assert plan_1k_fresh.nvfp4_mode == "all"
+    assert plan_1k_fresh.nvfp4_uses("down")
+    assert plan_1k_fresh.use_1k_deepgemm_sub is True
+    assert plan_1k_fresh.graph_cache_key_for_tokens(1024) == ("all", "mxfp8", "all")
+    assert plan_1k_fresh.graph_cache_key_for_tokens(512) == ("all", "", "all")
+
+    # R19 sticky guard: uneven tail microbatch (<= 1024) stays full MXFP8 once a wider MXFP8 pack is resident.
+    plan_1k_sticky = resolve_precision_plan(
+        dev, tokens=1024, auto_min_m=1024, existing_mxfp8_pack_mode="all", ce_pref="auto"
+    )
+    assert plan_1k_sticky.use_1k_deepgemm_sub is False
+
+    # Ampere SM80: both FP8 and NVFP4 collapse to effective "off" and is_lowp_active stays False.
+    frozen_fp8._sm_cap_cache.clear()
+    nvfp4_adjoint._device_support_cache.clear()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (8, 0))
+    plan_sm80 = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, ce_pref="auto")
+    assert plan_sm80.fp8_mode == "off"
+    assert plan_sm80.fp8_backend is None
+    assert plan_sm80.nvfp4_mode == "off"
+    assert plan_sm80.ce_mode == "off"
+    assert not plan_sm80.is_lowp_active
+
+
+def test_two_model_same_process_isolation_for_lowp_head_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unqualified model in the same process stays exact BF16 even when global low-precision envs are active."""
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "all")
+    monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "all")
+    monkeypatch.setenv("HALO_FUSED_CE_LOWP", "auto")
+
+    assert resolve_ce_mode("auto", fp8_mode="all", fp8_backend="mxfp8", nvfp4_enabled=True, model_qualified=True) == "fp8"
+    assert resolve_ce_mode("auto", fp8_mode="all", fp8_backend="mxfp8", nvfp4_enabled=True, model_qualified=False) == "off"
+    assert resolve_ce_mode("off", fp8_mode="all", fp8_backend="mxfp8", nvfp4_enabled=True, model_qualified=True) == "off"
+
+    unqualified_plan = resolve_precision_plan(torch.device("cpu"), tokens=4096, ce_pref="auto", model_qualified=False)
+    assert not unqualified_plan.model_qualified
+    assert unqualified_plan.fp8_mode == "off"
+    assert unqualified_plan.nvfp4_mode == "off"
+    assert unqualified_plan.ce_mode == "off"
+
+    # Simulate a CUDA-like call into resolve_lowp_head_plan to ensure unqualified plan returns None before packing.
+    class _FakeCudaTensor:
+        is_cuda = True
+        dtype = torch.bfloat16
+        device = torch.device("cpu")
+        shape = (256, 128)
+        data = torch.empty(1)
+
+        @staticmethod
+        def stride(dim: int) -> int:
+            return 128 if dim == 0 else 1
+
+    fake_t = _FakeCudaTensor()
+    called_pack = False
+
+    def _forbid_pack(*_a, **_kw):
+        nonlocal called_pack
+        called_pack = True
+        raise AssertionError("unqualified model must never pack low-precision head weights")
+
+    monkeypatch.setattr(fused_linear_ce_lowp, "_get_or_pack_head_weights", _forbid_pack)
+    res = fused_linear_ce_lowp.resolve_lowp_head_plan(
+        fake_t,  # type: ignore[arg-type]
+        fake_t,  # type: ignore[arg-type]
+        need_x_grad=True,
+        need_w_grad=False,
+        need_b_grad=False,
+        n_active=256,
+        precision_plan=ResolvedPrecisionPlan(
+            sm_capability=(10, 0),
+            requested_fp8_mode="all",
+            fp8_mode="off",
+            fp8_backend=None,
+            fp8_backend_pref="auto",
+            fp8_min_m=1024,
+            requested_nvfp4_mode="all",
+            nvfp4_mode="off",
+            nvfp4_roles=frozenset(),
+            use_1k_deepgemm_sub=False,
+            ce_mode="off",
+            model_qualified=False,
+        ),
+    )
+    assert res is None
+    assert not called_pack
+
+
+def test_b128_swiglu_bwd_tensor_seed_and_out_buffer_reuse_cpu() -> None:
+    """B128-INT8 SwiGLU backward accepts tensor drop_seed (capture-pure API) and reuses preallocated ``out=``."""
+    torch.manual_seed(11)
+    rows, inter = 8, 256
+    gate_up = torch.randn((rows, 2 * inter), dtype=torch.bfloat16)
+    _, packed = fused_glu_fwd_and_quant_b128(gate_up)
+    assert packed.numel() == b128_int8_packed_tile_bytes(rows, inter)
+
+    d_sw_int = torch.randn((rows, inter), dtype=torch.bfloat16)
+    d_sw_tensor = d_sw_int.clone()
+    d_sw_out = d_sw_int.clone()
+
+    dgu_int = fused_b128_swiglu_packed_bwd_with_out(
+        packed, d_sw_int, write_swiglu_inplace=True, drop_p=0.1, drop_seed=4242, base_row=16
+    )
+    seed_t = torch.tensor(4242, dtype=torch.int32)
+    dgu_tensor = fused_b128_swiglu_packed_bwd_with_out(
+        packed, d_sw_tensor, write_swiglu_inplace=True, drop_p=0.1, drop_seed=seed_t, base_row=16
+    )
+    assert torch.equal(dgu_tensor, dgu_int)
+    assert torch.equal(d_sw_tensor, d_sw_int)
+
+    prealloc = torch.empty((rows, 2 * inter), dtype=torch.bfloat16)
+    dgu_reused = fused_b128_swiglu_packed_bwd_with_out(
+        packed, d_sw_out, write_swiglu_inplace=True, drop_p=0.1, drop_seed=seed_t, base_row=16, out=prealloc
+    )
+    assert dgu_reused is prealloc
+    assert torch.equal(prealloc, dgu_int)
+    assert torch.equal(d_sw_out, d_sw_int)
+
+    with pytest.raises(ValueError, match="out must be"):
+        fused_b128_swiglu_packed_bwd_with_out(
+            packed, d_sw_int.clone(), out=torch.empty((rows, inter), dtype=torch.bfloat16)
+        )
+
+
+def test_dead_ho_fwd_kernel_removed_and_device_sm_cpu() -> None:
+    """Dead unreachable fused_attn_sigmoid_gate_fp8_ho_fwd is pruned and device_sm_capability returns (0, 0) on CPU."""
+    assert not hasattr(frozen_fp8, "fused_attn_sigmoid_gate_fp8_ho_fwd")
+    assert frozen_fp8.device_sm_capability(torch.device("cpu")) == (0, 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

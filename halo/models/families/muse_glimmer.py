@@ -38,7 +38,6 @@ from halo.kernels.lowp.frozen_fp8 import (
     frozen_fp8_backend,
     frozen_fp8_backend_pref,
     frozen_fp8_deepgemm_available,
-    frozen_fp8_min_m,
     frozen_fp8_mm_nn,
     frozen_fp8_mm_nn_prequant_rowwise,
     frozen_fp8_mm_nt,
@@ -56,12 +55,10 @@ from halo.kernels.lowp.frozen_fp8 import (
     release_frozen_fp8_scratch,
     rowwise_fp8_from_amax_and_drop,
 )
-from halo.kernels.lowp.fused_linear_ce_lowp import clear_lowp_head_cache
+from halo.kernels.lowp.fused_linear_ce_lowp import clear_lowp_head_cache, fused_ce_lowp_mode
 from halo.kernels.lowp.nvfp4_adjoint import (
     PackedNvfp4Weight,
     clear_nvfp4_bwd_cache,
-    nvfp4_bwd_enabled,
-    nvfp4_bwd_mode,
     nvfp4_bwd_uses,
     nvfp4_frozen_bwd_mm,
     nvfp4_frozen_bwd_mm_prequant,
@@ -69,6 +66,11 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     prepare_nvfp4_delayed_prequant,
     quantize_nvfp4_prefix,
     warm_nvfp4_bwd_weights,
+)
+from halo.kernels.lowp.precision_plan import (
+    ResolvedPrecisionPlan,
+    resolve_precision_plan,
+    should_use_1k_deepgemm_sub,
 )
 from halo.kernels.masked_lora import (
     fused_masked_lora_a_fwd,
@@ -174,22 +176,26 @@ _hopper_cublaslt_configured = False
 _force_w_aug_override: bool | None = None
 
 
-def _use_gu_w_aug(device: torch.device) -> bool:
+def _use_gu_w_aug(device: torch.device, *, fp8_all_active: bool | None = None) -> bool:
     """Enable bordered ``W_aug = [W_base, B_block_diag]`` on ``gate_up`` for Hopper/Blackwell (sm >= 90)."""
     if _force_w_aug_override is not None:
         return _force_w_aug_override
-    if frozen_fp8_mode() == "all" and frozen_fp8_backend(device) is not None:
+    if fp8_all_active is None:
+        fp8_all_active = frozen_fp8_mode() == "all" and frozen_fp8_backend(device) is not None
+    if fp8_all_active:
         return False
     if device.type != "cuda" or not env_flag("HALO_MUSE_GLIMMER_GU_W_AUG", True):
         return False
     return torch.cuda.get_device_capability(device)[0] >= 9
 
 
-def _use_o_w_aug(device: torch.device) -> bool:
+def _use_o_w_aug(device: torch.device, *, fp8_all_active: bool | None = None) -> bool:
     """Enable bordered ``W_aug = [W_o, s*B_o]`` contraction on ``o_proj`` for Hopper/Blackwell (sm >= 90)."""
     if _force_w_aug_override is not None:
         return _force_w_aug_override
-    if frozen_fp8_mode() == "all" and frozen_fp8_backend(device) is not None:
+    if fp8_all_active is None:
+        fp8_all_active = frozen_fp8_mode() == "all" and frozen_fp8_backend(device) is not None
+    if fp8_all_active:
         return False
     if device.type != "cuda" or not env_flag("HALO_MUSE_GLIMMER_O_W_AUG", True):
         return False
@@ -543,6 +549,19 @@ def _layer_base_sources(layer: nn.Module) -> tuple[tuple[torch.Tensor, ...], ...
     )
 
 
+def _existing_mxfp8_pack_mode(layers) -> str | None:
+    """Return cached pack mode when layers already hold full-MXFP8 packs (Rule 3(b) R19 sticky guard)."""
+    for lyr in layers[:1]:
+        cached = getattr(lyr, _FP8_PACK_ATTR, None)
+        if (
+            cached is not None
+            and cached[1].backend == "mxfp8"
+            and cached[1].sub_backends == ("mxfp8", "mxfp8", "mxfp8", "mxfp8")
+        ):
+            return cached[1].mode
+    return None
+
+
 def _use_1k_deepgemm_sub_backend(
     layers,
     *,
@@ -552,23 +571,13 @@ def _use_1k_deepgemm_sub_backend(
     device: torch.device,
 ) -> bool:
     """Return True to route 1k o/down to DeepGEMM unless layers already hold full-MXFP8 packs (Rule 3(b) R19)."""
-    if (
-        backend != "mxfp8"
-        or tokens > 1024
-        or frozen_fp8_backend_pref() != "auto"
-        or not frozen_fp8_deepgemm_available(device)
-    ):
-        return False
-    for lyr in layers[:1]:
-        cached = getattr(lyr, _FP8_PACK_ATTR, None)
-        if (
-            cached is not None
-            and cached[1].mode == mode
-            and cached[1].backend == "mxfp8"
-            and cached[1].sub_backends == ("mxfp8", "mxfp8", "mxfp8", "mxfp8")
-        ):
-            return False
-    return True
+    return should_use_1k_deepgemm_sub(
+        backend=backend,
+        tokens=tokens,
+        backend_pref=frozen_fp8_backend_pref(),
+        deepgemm_available=frozen_fp8_deepgemm_available(device),
+        has_existing_mxfp8_pack=(_existing_mxfp8_pack_mode(layers) == mode),
+    )
 
 
 def _attach_frozen_fp8_packs(
@@ -578,26 +587,33 @@ def _attach_frozen_fp8_packs(
     mode: str,
     tokens: int,
     device: torch.device,
+    plan: ResolvedPrecisionPlan | None = None,
 ) -> list[_LayerBinding]:
     """Resolve dual-side versioned FP8 frozen-base packs (cached or 0-GiB streamed) across all decoder layers."""
-    backend = frozen_fp8_backend(device) if mode != "off" else None
-    auto_min_m = (
-        1024
-        if (backend is not None and static_decoder_graph_enabled() and get_global_world_size() == 1)
-        else 2048
-    )
-    min_m = frozen_fp8_min_m(default=auto_min_m)
-    if mode == "off" or backend is None or tokens < min_m:
+    if plan is None:
+        auto_min_m = 1024 if (static_decoder_graph_enabled() and get_global_world_size() == 1) else 2048
+        plan = resolve_precision_plan(
+            device,
+            tokens=tokens,
+            auto_min_m=auto_min_m,
+            existing_mxfp8_pack_mode=_existing_mxfp8_pack_mode(layers),
+            ce_pref=fused_ce_lowp_mode(),
+            model_qualified=True,
+        )
+    eff_mode = plan.fp8_mode if mode != "off" else "off"
+    backend = plan.fp8_backend if eff_mode != "off" else None
+    min_m = plan.fp8_min_m
+    if eff_mode == "off" or backend is None or tokens < min_m:
         if _restore_all_bf16_shadows(layers):
             torch.cuda.empty_cache()
         return bindings
-    use_cached = (mode == "all") or (tokens <= 8192)
+    use_cached = (eff_mode == "all") or (tokens <= 8192)
     tail_rows = tokens % _MLP_TILE_TOKENS
-    nvfp4_mode = nvfp4_bwd_mode() if nvfp4_bwd_enabled(device) else "off"
+    nvfp4_mode = plan.nvfp4_mode
     align16_required = (backend == "scaled_mm") or (nvfp4_mode != "off")
     align_safe = (not align16_required) or ((tokens % 16 == 0) and (tail_rows % 16 == 0))
     offload_base = (
-        mode == "all"
+        eff_mode == "all"
         and use_cached
         and tokens >= min_m
         and align_safe
@@ -606,12 +622,13 @@ def _attach_frozen_fp8_packs(
     )
     if not offload_base and _restore_all_bf16_shadows(layers):
         torch.cuda.empty_cache()
-    need_fwd = mode == "all"
-    nvfp4_qkvg_on = nvfp4_bwd_uses("qkvg", device)
-    nvfp4_o_on = nvfp4_bwd_uses("o", device)
-    nvfp4_gu_on = nvfp4_bwd_uses("gu", device)
-    nvfp4_down_on = nvfp4_bwd_uses("down", device)
-    use_1k_dg = _use_1k_deepgemm_sub_backend(layers, backend=backend, mode=mode, tokens=tokens, device=device)
+    need_fwd = eff_mode == "all"
+    nvfp4_qkvg_on = plan.nvfp4_uses("qkvg")
+    nvfp4_o_on = plan.nvfp4_uses("o")
+    nvfp4_gu_on = plan.nvfp4_uses("gu")
+    nvfp4_down_on = plan.nvfp4_uses("down")
+    use_1k_dg = plan.use_1k_deepgemm_sub
+    mode = eff_mode
     first_cached = getattr(layers[0], _FP8_PACK_ATTR, None) if layers else None
     recon_mode = frozen_fp8_reconstruct_bwd_mode()
     already_reconstruct = first_cached is not None and first_cached[1].reconstruct_bwd
@@ -4632,6 +4649,7 @@ def _build_text_model_forward(original):
             gc_cached: StaticDecoderGraphCache | None = getattr(self, "_halo_static_graph_cache", None)
             if gc_cached is not None and gc_cached._graph is not None:
                 gc_cached.clear()
+            self._halo_last_precision_plan = None
             _restore_all_bf16_shadows(self.layers[: self.config.num_hidden_layers])
             if reason is not None:
                 _log_fused_skip_once(self, reason)
@@ -4672,9 +4690,21 @@ def _build_text_model_forward(original):
             return _fallback(f"unsupported device/dtype ({hidden_states.device}, {hidden_states.dtype})", embeds=hidden_states)
 
         layers = self.layers[: self.config.num_hidden_layers]
-        fp8_mode = frozen_fp8_mode()
-        use_gu_aug_hint = _use_gu_w_aug(hidden_states.device)
-        use_o_aug_hint = _use_o_w_aug(hidden_states.device)
+        tokens = batch * seq_len
+        auto_min_m = 1024 if (static_decoder_graph_enabled() and get_global_world_size() == 1) else 2048
+        precision_plan = resolve_precision_plan(
+            hidden_states.device,
+            tokens=tokens,
+            auto_min_m=auto_min_m,
+            existing_mxfp8_pack_mode=_existing_mxfp8_pack_mode(layers),
+            ce_pref=fused_ce_lowp_mode(),
+            model_qualified=True,
+        )
+        self._halo_last_precision_plan = precision_plan
+        fp8_mode = precision_plan.fp8_mode
+        fp8_all_active = fp8_mode == "all"
+        use_gu_aug_hint = _use_gu_w_aug(hidden_states.device, fp8_all_active=fp8_all_active)
+        use_o_aug_hint = _use_o_w_aug(hidden_states.device, fp8_all_active=fp8_all_active)
         bindings: list[_LayerBinding] = []
         for idx, layer in enumerate(layers):
             binding, reason = _bind_layer_or_reason(
@@ -4720,12 +4750,10 @@ def _build_text_model_forward(original):
             cos, sin = self.rotary_emb(hidden_states, position_ids)
 
         b0 = bindings[0]
-        tokens = batch * seq_len
         graph_cache: StaticDecoderGraphCache | None = getattr(self, "_halo_static_graph_cache", None)
         # Free any mismatched graph pool before regrowing shadowed BF16 weights on shape/mode changes.
         has_fp8_shadows = any(getattr(lyr, _FP8_SHADOW_ATTR, None) is not None for lyr in layers)
-        cur_fp8_be = (frozen_fp8_backend(hidden_states.device) or "") if fp8_mode != "off" else ""
-        cur_nvfp4 = nvfp4_bwd_mode() if nvfp4_bwd_enabled(hidden_states.device) else "off"
+        cur_fp8_mode, cur_fp8_be, cur_nvfp4 = precision_plan.graph_cache_key_for_tokens(tokens)
         if (
             graph_cache is not None
             and graph_cache._graph is not None
@@ -4736,23 +4764,21 @@ def _build_text_model_forward(original):
                 or (
                     len(graph_cache._key) > 8
                     and (
-                        graph_cache._key[8][0] != fp8_mode
-                        or (
-                            fp8_mode != "off"
-                            and (graph_cache._key[8][1] != cur_fp8_be or graph_cache._key[8][3] != cur_nvfp4)
-                        )
+                        graph_cache._key[8][0] != cur_fp8_mode
+                        or graph_cache._key[8][1] != cur_fp8_be
+                        or graph_cache._key[8][3] != cur_nvfp4
                     )
                 )
-                or (fp8_mode == "off" and has_fp8_shadows)
+                or (cur_fp8_mode == "off" and has_fp8_shadows)
             )
         ):
             graph_cache.clear()
-        if fp8_mode != "off" or has_fp8_shadows:
+        if cur_fp8_mode != "off" or has_fp8_shadows:
             bindings = _attach_frozen_fp8_packs(
-                layers, bindings, mode=fp8_mode, tokens=tokens, device=hidden_states.device
+                layers, bindings, mode=cur_fp8_mode, tokens=tokens, device=hidden_states.device, plan=precision_plan
             )
             b0 = bindings[0]
-        if b0.fp8 is None and nvfp4_bwd_enabled(hidden_states.device):
+        if b0.fp8 is None and precision_plan.nvfp4_enabled:
             warm_nvfp4_bwd_weights(
                 (role, weight)
                 for b in bindings
@@ -5126,7 +5152,7 @@ def _build_text_model_forward(original):
                         save_tier1_lora_h=save_tier1_lora_h,
                     )
                     int8_tile_b = b128_int8_packed_tile_bytes(_MLP_TILE_TOKENS, b0.inter_dim)
-                    lowp_active = (fp8_mode == "all") or nvfp4_bwd_enabled(hidden_states.device)
+                    lowp_active = precision_plan.is_lowp_active
                     min_tiles_per_layer = 2.0 if lowp_active else 2.75
                     host_first_only = (
                         max(0, remaining - used_t1_est) >= int(min_tiles_per_layer * len(layers)) * int8_tile_b

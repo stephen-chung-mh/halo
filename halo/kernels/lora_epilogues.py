@@ -1314,6 +1314,7 @@ def _b128_swiglu_bwd_with_out_kernel(
     dy_ptr,
     dgate_up_ptr,
     row_amax_ptr,
+    seed_ptr,
     stride_q,
     stride_s,
     stride_dy,
@@ -1324,6 +1325,7 @@ def _b128_swiglu_bwd_with_out_kernel(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     WRITE_SWIGLU_INPLACE: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
     GROUPS_PER_CTA: tl.constexpr,
@@ -1361,10 +1363,11 @@ def _b128_swiglu_bwd_with_out_kernel(
     if WRITE_SWIGLU_INPLACE:
         sw = (silu_g * u).to(dy_ptr.dtype.element_ty)
         if HAS_DROPOUT:
+            seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
             pidx = ((base_row + row) * (inter_dim // 2) + grp_offs[:, None] * 64 + tl.arange(0, 64)[None, :]).to(
                 tl.uint32
             )
-            h = fmix32(pidx ^ drop_seed.to(tl.uint32))
+            h = fmix32(pidx ^ seed_u32)
             t16 = thresh_u16.to(tl.uint32)
             keep = tl.interleave((h & 0xFFFF) >= t16, (h >> 16) >= t16)
             sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
@@ -1382,6 +1385,7 @@ def _b128_swiglu_bwd_nvfp4_kernel(
     ring_ptr,
     out_s_glob_ptr,
     step_ptr,
+    seed_ptr,
     rows,
     stride_q,
     stride_s,
@@ -1393,6 +1397,7 @@ def _b128_swiglu_bwd_nvfp4_kernel(
     thresh_u16,
     drop_scale,
     drop_seed,
+    HAS_SEED_PTR: tl.constexpr,
     WRITE_SWIGLU_INPLACE: tl.constexpr,
     HAS_DROPOUT: tl.constexpr,
     GROUPS_PER_CTA: tl.constexpr,
@@ -1430,6 +1435,11 @@ def _b128_swiglu_bwd_nvfp4_kernel(
         tl.store(ring_ptr + clear_idx, prev_i32 & 0)
         tl.store(ring_ptr + 3, prev_i32, mask=is_valid)
 
+    seed_u32 = (
+        resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
+        if (WRITE_SWIGLU_INPLACE and HAS_DROPOUT)
+        else tl.full((), 0, tl.uint32)
+    )
     cta_max = tl.full((), 0.0, dtype=tl.float32)
     out_dt = dgate_up_ptr.dtype.element_ty
     for r_i in tl.static_range(0, BLOCK_M):
@@ -1474,7 +1484,7 @@ def _b128_swiglu_bwd_nvfp4_kernel(
                     pidx = ((base_row + row) * (inter_dim // 2) + grp_offs[:, None] * 64 + tl.arange(0, 64)[None, :]).to(
                         tl.uint32
                     )
-                    h = fmix32(pidx ^ drop_seed.to(tl.uint32))
+                    h = fmix32(pidx ^ seed_u32)
                     t16 = thresh_u16.to(tl.uint32)
                     keep = tl.interleave((h & 0xFFFF) >= t16, (h >> 16) >= t16)
                     sw = tl.where(keep, sw.to(tl.float32) * drop_scale, 0.0).to(dy_ptr.dtype.element_ty)
@@ -1732,10 +1742,11 @@ def fused_b128_swiglu_packed_bwd_with_out(
     *,
     write_swiglu_inplace: bool = True,
     drop_p: float = 0.0,
-    drop_seed: int = 0,
+    drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
     row_amax_out: torch.Tensor | None = None,
     nvfp4_plan: Nvfp4DelayedPrequantPlan | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute ``d_gate_up [T, 2*I]`` directly from a read-only Block-128 INT8 packed ``uint8`` tile and optionally
     overwrite ``d_swiglu`` in place with recomputed ``silu(gate) * up`` (optionally ``fmix32``-dropped).
@@ -1751,7 +1762,20 @@ def fused_b128_swiglu_packed_bwd_with_out(
         raise ValueError("nvfp4_plan and row_amax_out are mutually exclusive")
     n_groups = inter // _B128_GROUP
     q_view, s_view = _b128_row_views(packed, rows, inter, device=d_swiglu.device)
-    d_gate_up = torch.empty((rows, 2 * inter), device=d_swiglu.device, dtype=d_swiglu.dtype)
+    if out is not None:
+        if (
+            out.shape != (rows, 2 * inter)
+            or out.dtype != d_swiglu.dtype
+            or out.device != d_swiglu.device
+            or out.stride(1) != 1
+        ):
+            raise ValueError(
+                f"out must be a row-major {(rows, 2 * inter)} {d_swiglu.dtype} tensor on {d_swiglu.device}, "
+                f"got shape={tuple(out.shape)} dtype={out.dtype} device={out.device} stride={out.stride()}"
+            )
+        d_gate_up = out
+    else:
+        d_gate_up = torch.empty((rows, 2 * inter), device=d_swiglu.device, dtype=d_swiglu.dtype)
     if rows == 0:
         if row_amax_out is not None:
             row_amax_out.zero_()
@@ -1769,6 +1793,7 @@ def fused_b128_swiglu_packed_bwd_with_out(
         )
     has_drop = write_swiglu_inplace and drop_p > 0.0
     if d_swiglu.is_cuda:
+        seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, d_swiglu.device)
         if nvfp4_plan is not None:
             block_m = 2
             grid = (triton.cdiv(n_groups, _B128_GROUPS_PER_CTA), triton.cdiv(rows, block_m))
@@ -1782,6 +1807,7 @@ def fused_b128_swiglu_packed_bwd_with_out(
                 nvfp4_plan.ring,
                 nvfp4_plan.s_glob_buf,
                 nvfp4_plan.step_ptr,
+                seed_ptr,
                 rows,
                 q_view.stride(0),
                 s_view.stride(0),
@@ -1792,7 +1818,8 @@ def fused_b128_swiglu_packed_bwd_with_out(
                 int(base_row),
                 drop_threshold_u16(drop_p),
                 float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
-                int(drop_seed) & 0x7FFFFFFF,
+                seed_i,
+                HAS_SEED_PTR=has_seed_ptr,
                 WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
                 HAS_DROPOUT=has_drop,
                 GROUPS_PER_CTA=_B128_GROUPS_PER_CTA,
@@ -1814,6 +1841,7 @@ def fused_b128_swiglu_packed_bwd_with_out(
             d_swiglu,
             d_gate_up,
             amax_arg,
+            seed_ptr,
             q_view.stride(0),
             s_view.stride(0),
             d_swiglu.stride(0),
@@ -1823,7 +1851,8 @@ def fused_b128_swiglu_packed_bwd_with_out(
             int(base_row),
             drop_threshold_u16(drop_p),
             float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
-            int(drop_seed) & 0x7FFFFFFF,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
             WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
             HAS_DROPOUT=has_drop,
             GROUPS_PER_CTA=_B128_GROUPS_PER_CTA,

@@ -76,7 +76,7 @@ def nvfp4_bwd_mode() -> str:
 
 
 def supports_nvfp4_adjoint(device: torch.device) -> bool:
-    """Whether ``device`` supports native Blackwell (SM100+) two-level ``F.scaled_mm`` NVFP4 matmuls."""
+    """Whether ``device`` supports native datacenter Blackwell (SM100/SM103) two-level ``F.scaled_mm`` NVFP4."""
     if device.type != "cuda":
         return False
     idx = 0 if device.index is None else int(device.index)
@@ -87,7 +87,7 @@ def supports_nvfp4_adjoint(device: torch.device) -> bool:
     try:
         cap = torch.cuda.get_device_capability(device)
         ok = (
-            cap[0] >= 10
+            cap[0] == 10
             and hasattr(torch, "float4_e2m1fn_x2")
             and hasattr(F, "scaled_mm")
             and hasattr(F, "ScalingType")
@@ -101,6 +101,12 @@ def supports_nvfp4_adjoint(device: torch.device) -> bool:
         ok = False
     _device_support_cache[idx] = ok
     return ok
+
+
+def nvfp4_roles_for_mode(mode: str) -> frozenset[str]:
+    """Return the active backward role names for a validated ``HALO_NVFP4_FROZEN_BWD`` mode."""
+    entry = _VALID_MODES.get(mode)
+    return entry[0] if entry is not None else frozenset()
 
 
 def nvfp4_bwd_enabled(device: torch.device) -> bool:

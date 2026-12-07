@@ -496,7 +496,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 and type(head_w.data) is torch.Tensor
             ):
                 v_cut = projected.head.transform.vocab_size
-                warm_lowp_head_weights(head_w if v_cut is None else head_w[:v_cut])
+                warm_lowp_head_weights(
+                    head_w if v_cut is None else head_w[:v_cut],
+                    precision_plan=getattr(projected.backbone, "_halo_last_precision_plan", None),
+                )
         with no_position_restart_context(enabled=no_pos_restart):
             hidden = projected.backbone(**{**backbone_inputs, "use_cache": False}).last_hidden_state
         head_proj = projected.head.projector()
@@ -513,6 +516,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             return_token_accuracy=True,
             active_indices=active_indices,
             active_indices_strictly_increasing=True,
+            precision_plan=getattr(projected.backbone, "_halo_last_precision_plan", None),
         )
         if self.model_accepts_loss_kwargs and num_items_in_batch is not None and self.args.average_tokens_across_devices:
             if self.args.n_gpu > 1:
