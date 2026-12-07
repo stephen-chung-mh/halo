@@ -58,7 +58,6 @@ from halo.kernels.lowp.frozen_fp8 import (
 )
 from halo.kernels.lowp.fused_linear_ce_lowp import clear_lowp_head_cache
 from halo.kernels.lowp.nvfp4_adjoint import (
-    Nvfp4DelayedPrequantPlan,
     PackedNvfp4Weight,
     clear_nvfp4_bwd_cache,
     nvfp4_bwd_enabled,
@@ -1988,7 +1987,6 @@ def _mlp_tiled_backward(
     reuse_d_y_down: bool = False,
     h2_already_dropped: bool = False,
     dyd_row_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
-    dyd_nvfp4: Nvfp4DelayedPrequantPlan | None = None,
 ):
     """Stream MLP backward + gate/up replay (or async-prefetched / resident HBM tiles) in token tiles, accumulating
     LoRA gradients in fp32 with exact tile-invariant Philox dropout masks via global ``base_row`` offsets."""
@@ -2067,16 +2065,6 @@ def _mlp_tiled_backward(
             )
         fp8 = binding.fp8
         if (
-            dyd_nvfp4 is not None
-            and fp8 is not None
-            and fp8.nvfp4_down is not None
-            and t0 % 128 == 0
-        ):
-            d_sw_t = nvfp4_frozen_bwd_mm_prequant(
-                dyd_nvfp4.slice_rows(t0, t1, advance_step=(dyd_nvfp4.advance_step and ti == 0)),
-                fp8.nvfp4_down,
-            )
-        elif (
             dyd_row_fp8 is not None
             and fp8 is not None
             and fp8.down is not None
@@ -3197,26 +3185,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         deferred_dh_gu: tuple[torch.Tensor, int] | None = None
         if use_tiled_mlp:
             dyd_row_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
-            dyd_nvfp4: Nvfp4DelayedPrequantPlan | None = None
-            down_nvfp4_entry = binding.fp8.nvfp4_down if binding.fp8 is not None else None
             if (
-                hidden <= 8192
-                and mlp_tile % 128 == 0
-                and tokens % 16 == 0
-                and down_nvfp4_entry is not None
-                and nvfp4_bwd_uses("down", dx_out.device)
-            ):
-                dyd_nvfp4 = prepare_nvfp4_delayed_prequant(down_nvfp4_entry, tokens, role="down", device=dx_out.device)
-            if dyd_nvfp4 is not None:
-                d_y_down = centered_rmsnorm_bwd_dx(
-                    dx_out,
-                    down_state,
-                    post_ff_weight,
-                    rstd_post_ff,
-                    residual=x_mid if ctx.invert_post_ff else None,
-                    nvfp4_plan=dyd_nvfp4,
-                )
-            elif (
                 hidden <= 8192
                 and mlp_tile % 16 == 0
                 and tokens % 16 == 0
@@ -3247,9 +3216,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 reuse_d_y_down=True,
                 h2_already_dropped=h2_already_dropped,
                 dyd_row_fp8=dyd_row_fp8,
-                dyd_nvfp4=dyd_nvfp4,
             )
-            del d_y_down, dyd_row_fp8, dyd_nvfp4, h2, resident_tile_map, h_g, h_u, h_d
+            del d_y_down, dyd_row_fp8, h2, resident_tile_map, h_g, h_u, h_d
         else:
             inplace_tier0_gu = tier == TIER_FULL_SAVE and can_inplace_gu
             pack_derivatives = (not inplace_tier0_gu) and tier == TIER_FULL_SAVE and tokens > mlp_tile and (

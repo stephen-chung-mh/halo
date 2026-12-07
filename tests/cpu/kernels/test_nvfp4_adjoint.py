@@ -252,29 +252,5 @@ def test_quantize_nvfp4_prefix_and_gate_bwd_guards():
     assert p0.data_ptr() == tbl._slabs[0].data_ptr()
 
 
-def test_nvfp4_prequant_plan_slice_rows() -> None:
-    from halo.kernels.lowp.nvfp4_adjoint import Nvfp4DelayedPrequantPlan  # noqa: PLC0415
-
-    # Non-128-aligned hidden tail: M=8208 (m_pad=8320), K=64 (k_sf_pad=4)
-    plan = Nvfp4DelayedPrequantPlan(
-        out_q=torch.empty((8208, 32), dtype=torch.uint8),
-        out_sf=torch.empty((8320, 4), dtype=torch.float8_e4m3fn),
-        ring=torch.zeros((4,), dtype=torch.int32),
-        s_glob_buf=torch.ones((1,), dtype=torch.float32),
-        step_ptr=torch.zeros((1,), dtype=torch.int32),
-        k_sf_pad=4,
-        headroom=16.0,
-        advance_step=True,
-    )
-    t0 = plan.slice_rows(0, 8192, advance_step=True)
-    t1 = plan.slice_rows(8192, 8208, advance_step=False)
-    assert tuple(t0.out_q.shape) == (8192, 32) and tuple(t0.out_sf.shape) == (8192, 4) and t0.advance_step is True
-    assert tuple(t1.out_q.shape) == (16, 32) and tuple(t1.out_sf.shape) == (128, 4) and t1.advance_step is False
-    assert t0.out_q.untyped_storage().data_ptr() == plan.out_q.untyped_storage().data_ptr()
-    assert t1.out_sf.untyped_storage().data_ptr() == plan.out_sf.untyped_storage().data_ptr()
-    with pytest.raises(ValueError, match="SWIZZLE_32_4_4"):
-        plan.slice_rows(64, 128, advance_step=False)
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
