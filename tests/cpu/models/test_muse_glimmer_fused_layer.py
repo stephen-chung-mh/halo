@@ -1485,5 +1485,31 @@ def test_aug_ver_box_tracks_external_base_mutation_vs_lora_refresh():
     assert cache.aug_ver_box[1] == 1 and cache.aug_ver_box[3] == 0
 
 
+def test_r19_uneven_tail_keeps_mxfp8_sub_backends_without_repack(monkeypatch):
+    """Rule 3(b) R19: sticky full-MXFP8 guard prevents 1k DeepGEMM thrash on uneven tails while keeping 1k fast."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import halo.models.families.muse_glimmer as mg_mod  # noqa: PLC0415
+
+    monkeypatch.setattr(mg_mod, "frozen_fp8_backend_pref", lambda: "auto")
+    monkeypatch.setattr(mg_mod, "frozen_fp8_deepgemm_available", lambda _dev: True)
+    dev = torch.device("cpu")
+    lyr = SimpleNamespace()
+
+    # Fixed 1024x1 starts uncached -> routes o/down to DeepGEMM and stays DeepGEMM on subsequent 1024 calls.
+    assert mg_mod._use_1k_deepgemm_sub_backend([lyr], backend="mxfp8", mode="all", tokens=1024, device=dev)
+    dg_pack = mg_mod._FrozenFP8Pack(
+        mode="all", backend="mxfp8", sub_backends=("mxfp8", "deepgemm", "mxfp8", "deepgemm")
+    )
+    setattr(lyr, mg_mod._FP8_PACK_ATTR, (("k",), dg_pack))
+    assert mg_mod._use_1k_deepgemm_sub_backend([lyr], backend="mxfp8", mode="all", tokens=1024, device=dev)
+
+    # Once any >1024 microbatch packs full MXFP8, uneven <=1024 tails must stay full MXFP8 (no shadow thrashing).
+    mx_pack = mg_mod._FrozenFP8Pack(mode="all", backend="mxfp8", sub_backends=("mxfp8", "mxfp8", "mxfp8", "mxfp8"))
+    setattr(lyr, mg_mod._FP8_PACK_ATTR, (("k2",), mx_pack))
+    assert not mg_mod._use_1k_deepgemm_sub_backend([lyr], backend="mxfp8", mode="all", tokens=1024, device=dev)
+    assert not mg_mod._use_1k_deepgemm_sub_backend([lyr], backend="mxfp8", mode="all", tokens=2048, device=dev)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

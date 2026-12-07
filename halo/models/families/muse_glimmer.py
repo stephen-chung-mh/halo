@@ -544,6 +544,34 @@ def _layer_base_sources(layer: nn.Module) -> tuple[tuple[torch.Tensor, ...], ...
     )
 
 
+def _use_1k_deepgemm_sub_backend(
+    layers,
+    *,
+    backend: str,
+    mode: str,
+    tokens: int,
+    device: torch.device,
+) -> bool:
+    """Return True to route 1k o/down to DeepGEMM unless layers already hold full-MXFP8 packs (Rule 3(b) R19)."""
+    if (
+        backend != "mxfp8"
+        or tokens > 1024
+        or frozen_fp8_backend_pref() != "auto"
+        or not frozen_fp8_deepgemm_available(device)
+    ):
+        return False
+    for lyr in layers[:1]:
+        cached = getattr(lyr, _FP8_PACK_ATTR, None)
+        if (
+            cached is not None
+            and cached[1].mode == mode
+            and cached[1].backend == "mxfp8"
+            and cached[1].sub_backends == ("mxfp8", "mxfp8", "mxfp8", "mxfp8")
+        ):
+            return False
+    return True
+
+
 def _attach_frozen_fp8_packs(
     layers,
     bindings: list[_LayerBinding],
@@ -584,15 +612,8 @@ def _attach_frozen_fp8_packs(
     nvfp4_o_on = nvfp4_bwd_uses("o", device)
     nvfp4_gu_on = nvfp4_bwd_uses("gu", device)
     nvfp4_down_on = nvfp4_bwd_uses("down", device)
+    use_1k_dg = _use_1k_deepgemm_sub_backend(layers, backend=backend, mode=mode, tokens=tokens, device=device)
     first_cached = getattr(layers[0], _FP8_PACK_ATTR, None) if layers else None
-    already_mxfp8_full = first_cached is not None and first_cached[1].sub_backends == ("mxfp8", "mxfp8", "mxfp8", "mxfp8")
-    use_1k_dg = (
-        backend == "mxfp8"
-        and tokens <= 1024
-        and not already_mxfp8_full
-        and frozen_fp8_backend_pref() == "auto"
-        and frozen_fp8_deepgemm_available(device)
-    )
     recon_mode = frozen_fp8_reconstruct_bwd_mode()
     already_reconstruct = first_cached is not None and first_cached[1].reconstruct_bwd
     reconstruct_bwd = (
@@ -4748,7 +4769,10 @@ def _build_text_model_forward(original):
                     len(graph_cache._key) > 8
                     and (
                         graph_cache._key[8][0] != fp8_mode
-                        or (fp8_mode != "off" and (graph_cache._key[8][1] != cur_fp8_be or graph_cache._key[8][3] != cur_nvfp4))
+                        or (
+                            fp8_mode != "off"
+                            and (graph_cache._key[8][1] != cur_fp8_be or graph_cache._key[8][3] != cur_nvfp4)
+                        )
                     )
                 )
                 or (fp8_mode == "off" and has_fp8_shadows)
@@ -4793,7 +4817,7 @@ def _build_text_model_forward(original):
                 b0.fp8.reconstruct_bwd,
             )
             if b0.fp8 is not None
-            else (fp8_mode, "", ("", "", "", ""), nvfp4_bwd_mode(), 0, 0, 0, 0, 0, False)
+            else (fp8_mode, "", ("", "", "", ""), cur_nvfp4, 0, 0, 0, 0, 0, False)
         )
         shared_drop_on = _shared_lora_dropout_enabled()
         overlap_key = select_static_graph_overlap_mode(hidden_states.device, tokens)
