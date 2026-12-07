@@ -48,8 +48,8 @@ _DELAYED_HEADROOM = 16.0
 NVFP4_FWD_DELAYED_HEADROOM = 4.0
 _PACK_CHUNK_ROWS = 2048
 
-_CacheKey = tuple[int, int, tuple[int, int], tuple[int, int], torch.dtype, torch.device]
-_SlotKey = _CacheKey | tuple[str, int, int, tuple[int, int], tuple[int, int], torch.dtype, torch.device]
+_CacheKey = tuple[StorageWeakRef, int, tuple[int, int], tuple[int, int], torch.dtype, torch.device]
+_SlotKey = _CacheKey | tuple[str, StorageWeakRef, int, tuple[int, int], tuple[int, int], torch.dtype, torch.device]
 
 # Lowercase mutable module caches (Halo convention: UPPER_SNAKE is immutable only).
 _device_support_cache: dict[int, bool] = {}
@@ -743,10 +743,8 @@ class PackedNvfp4Weight:
 
 
 def _cache_key(weight_kn: torch.Tensor) -> _CacheKey:
-    storage = weight_kn.untyped_storage()
-    ptr = int(storage.data_ptr())
     return (
-        ptr if ptr != 0 else -int(StorageWeakRef(storage).cdata),
+        StorageWeakRef(weight_kn.untyped_storage()),
         int(weight_kn.storage_offset()),
         (int(weight_kn.shape[0]), int(weight_kn.shape[1])),
         (int(weight_kn.stride(0)), int(weight_kn.stride(1))),
@@ -1113,6 +1111,15 @@ def restore_nvfp4_rings(
                 first_step = 0
     if first_step is not None:
         _graph_step_ptr(device).fill_((first_step - 1) % 3)
+
+
+def discard_nvfp4_weights(storages: Iterable[torch.UntypedStorage]) -> None:
+    """Drop payloads and delayed-scale slots for these BF16 storages, including zero-byte shadows."""
+    owners = {StorageWeakRef(storage) for storage in storages}
+    for cache in (_packed_weight_cache, _slot_state_cache):
+        for key, value in list(cache.items()):
+            if value.owner_storage in owners:
+                del cache[key]
 
 
 def clear_nvfp4_bwd_cache() -> None:
