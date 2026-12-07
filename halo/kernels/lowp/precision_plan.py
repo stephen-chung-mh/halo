@@ -46,6 +46,8 @@ class PrecisionGraphKey:
     nvfp4_w_aug_active: bool = False
     nvfp4_w_bwd_aug_requested: bool = False
     nvfp4_w_bwd_aug_active: bool = False
+    fp8_w_bwd_aug_requested: bool = False
+    fp8_w_bwd_aug_active: bool = False
     reconstruct_bwd: bool = False
     qkvg_nt_ptr: int = 0
     qkvg_nn_ptr: int = 0
@@ -63,6 +65,7 @@ class PrecisionGraphKey:
         mxfp8_w_aug_requested: bool,
         nvfp4_w_aug_requested: bool = False,
         nvfp4_w_bwd_aug_requested: bool = False,
+        fp8_w_bwd_aug_requested: bool = False,
     ) -> bool:
         """Return True when the captured precision mode diverges from the upcoming step before repacking."""
         if (
@@ -77,6 +80,7 @@ class PrecisionGraphKey:
                 or self.nvfp4_fwd_mode != nvfp4_fwd_mode
                 or self.mxfp8_w_aug_requested != mxfp8_w_aug_requested
                 or self.nvfp4_w_aug_requested != nvfp4_w_aug_requested
+                or self.fp8_w_bwd_aug_requested != fp8_w_bwd_aug_requested
             )
         return False
 
@@ -102,6 +106,7 @@ class ResolvedPrecisionPlan:
     mxfp8_w_aug: bool = False
     nvfp4_w_aug: bool = False
     nvfp4_w_bwd_aug: bool = False
+    fp8_w_bwd_aug: bool = False
     int4_gu: bool = False
 
     @property
@@ -136,6 +141,10 @@ class ResolvedPrecisionPlan:
     def nvfp4_w_bwd_aug_for_tokens(self, tokens: int) -> bool:
         """Whether N-augmented NVFP4 backward adjoint W_bwd_aug is requested and eligible at ``tokens``."""
         return self.nvfp4_w_bwd_aug and self.nvfp4_enabled and self.fp8_active_for_tokens(tokens)
+
+    def fp8_w_bwd_aug_for_tokens(self, tokens: int) -> bool:
+        """Whether Hopper per-column-exact FP8 backward adjoint W_bwd_aug is requested and eligible at ``tokens``."""
+        return self.fp8_w_bwd_aug and self.fp8_active_for_tokens(tokens)
 
     def fp8_active_for_tokens(self, tokens: int) -> bool:
         return self.fp8_enabled and tokens >= self.fp8_min_m
@@ -318,6 +327,7 @@ def resolve_precision_plan(
     mxfp8_w_aug = bool(fp8_be == "mxfp8" and eff_fp8 == "all" and frozen_fp8.frozen_fp8_mxfp8_w_aug_enabled())
     nvfp4_w_aug = bool(eff_nvfp4_fwd != "off" and nvfp4_adjoint.nvfp4_w_aug_enabled())
     nvfp4_w_bwd_aug = bool(has_nvfp4 and nvfp4_adjoint.nvfp4_w_bwd_aug_enabled())
+    fp8_w_bwd_aug = bool(fp8_be == "scaled_mm" and eff_fp8 != "off" and frozen_fp8.frozen_fp8_w_bwd_aug_enabled())
     int4_gu = resolve_int4_gu_enabled(fp8_mode=eff_fp8, nvfp4_enabled=has_nvfp4)
 
     sticky_mxfp8 = has_existing_mxfp8_pack or (
@@ -358,5 +368,6 @@ def resolve_precision_plan(
         mxfp8_w_aug=mxfp8_w_aug,
         nvfp4_w_aug=nvfp4_w_aug,
         nvfp4_w_bwd_aug=nvfp4_w_bwd_aug,
+        fp8_w_bwd_aug=fp8_w_bwd_aug,
         int4_gu=int4_gu,
     )
