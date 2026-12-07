@@ -2505,12 +2505,14 @@ def _fused_swiglu_fp8_down_forward(
     assert binding.fp8 is not None
     if binding.fp8.nvfp4_fwd_down is not None:
         nf_down = binding.fp8.nvfp4_fwd_down
+        nvfp4_down_tail = _nvfp4_aug_tail(binding.fp8, "down", gate_up.shape[0]) if add_lora_b else 0
         down_plan = prepare_nvfp4_delayed_prequant(
             nf_down,
             gate_up.shape[0],
             device=gate_up.device,
             check_bwd_role=False,
             headroom=NVFP4_FWD_DELAYED_HEADROOM,
+            pack_tail=nvfp4_down_tail > 0,
         )
         assert down_plan is not None
         sw_drop, _ = fused_swiglu_fwd_nvfp4_drop(
@@ -2521,8 +2523,7 @@ def _fused_swiglu_fp8_down_forward(
             drop_seed=seed_d,
             base_row=base_row,
         )
-        nvfp4_down_tail = _nvfp4_aug_tail(binding.fp8, "down", gate_up.shape[0])
-        if nvfp4_down_tail > 0 and add_lora_b:
+        if nvfp4_down_tail > 0:
             h_d = (
                 torch.mm(sw_drop, binding.lora_cache.a_d.t(), out=hd_out)
                 if hd_out is not None
@@ -2538,8 +2539,6 @@ def _fused_swiglu_fp8_down_forward(
             )
             nvfp4_frozen_bwd_mm_prequant(down_plan, nf_down, dtype=gate_up.dtype, out=y_down)
             return h_d
-        if nvfp4_down_tail > 0:
-            down_plan.out_q[:, binding.inter_dim // 2 :].zero_()
         nvfp4_frozen_bwd_mm_prequant(down_plan, nf_down, dtype=gate_up.dtype, out=y_down)
     else:
         assert binding.fp8.down is not None
@@ -2940,12 +2939,14 @@ def _mlp_tiled_forward(
                     down_tail = 0
                     if use_b128_nvfp4_down:
                         assert binding.fp8.nvfp4_fwd_down is not None
+                        nvfp4_down_tail = _nvfp4_aug_tail(binding.fp8, "down", rows)
                         d_plan = prepare_nvfp4_delayed_prequant(
                             binding.fp8.nvfp4_fwd_down,
                             rows,
                             device=gu_t.device,
                             check_bwd_role=False,
                             headroom=NVFP4_FWD_DELAYED_HEADROOM,
+                            pack_tail=nvfp4_down_tail > 0,
                         )
                         assert d_plan is not None
                         sw_drop_t, packed_u8 = fused_swiglu_fwd_nvfp4_drop(
@@ -2982,7 +2983,6 @@ def _mlp_tiled_forward(
                     yd_t = y_down[t0:t1]
                     if use_b128_nvfp4_down:
                         assert binding.fp8.nvfp4_fwd_down is not None
-                        nvfp4_down_tail = _nvfp4_aug_tail(binding.fp8, "down", rows)
                         if nvfp4_down_tail > 0:
                             hd_t = (
                                 torch.mm(sw_drop_t, lc.a_d.t(), out=h_d_all[t0:t1])
@@ -3727,6 +3727,7 @@ def _post_attn_pre_ff_norm_fwd(
             device=x_2d.device,
             check_bwd_role=False,
             headroom=NVFP4_FWD_DELAYED_HEADROOM,
+            pack_tail=_nvfp4_aug_tail(binding.fp8, "gu", tokens) > 0,
         )
         if (
             not use_gu_aug
