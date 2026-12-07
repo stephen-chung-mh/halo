@@ -7,7 +7,10 @@ import torch
 
 from halo.env import env_pinned
 from halo.kernels.lowp.nvfp4_adjoint import (
+    NVFP4_W_AUG_GAUGE,
+    NVFP4_W_AUG_GAUGE_INV,
     _encode_e2m1_ties_to_even,
+    _nvfp4_frobenius_energy_ratio,
     _nvfp4_scaled_mm,
     clear_nvfp4_bwd_cache,
     estimate_nvfp4_weight_bytes,
@@ -15,6 +18,8 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     nvfp4_bwd_mode,
     nvfp4_bwd_uses,
     nvfp4_frozen_bwd_mm,
+    nvfp4_w_aug_enabled,
+    pack_nvfp4_tail_slice,
     pack_nvfp4_weight_mse,
     set_nvfp4_bwd_cache_limit,
     supports_nvfp4_adjoint,
@@ -380,6 +385,77 @@ def test_nvfp4_scaled_mm_direct_out_and_fallback(monkeypatch: pytest.MonkeyPatch
     assert ret_nc is out_nc
     assert len(out_calls) == 1 and len(f_calls) == 2
     assert torch.all(out_nc == 5.0)
+
+
+def test_nvfp4_w_aug_base_invariance_g_glob_cancellation_and_step1_parity() -> None:
+    """Bi-scaled NVFP4 W_aug keeps base codes/scales/g_glob bit-identical and cancels g_glob on LoRA borders."""
+    with env_pinned("HALO_NVFP4_W_AUG", ""):
+        assert not nvfp4_w_aug_enabled()
+    with env_pinned("HALO_NVFP4_W_AUG", "1"):
+        assert nvfp4_w_aug_enabled()
+
+    torch.manual_seed(17)
+    n_dim, k_base, r_pad, m_dim = 128, 256, 128, 32
+    w_kn = torch.randn((k_base, n_dim), dtype=torch.bfloat16) * 0.04
+
+    q0, sf0, sg0 = pack_nvfp4_weight_mse(w_kn)
+    qa, sfa, sga = pack_nvfp4_weight_mse(w_kn, k_aug_tail=r_pad)
+    assert qa.shape == (n_dim, (k_base + r_pad) // 2)
+    assert sfa.shape == (128, (k_base + r_pad) // 16)
+    assert torch.equal(sg0, sga)
+    assert torch.equal(qa[:, : k_base // 2], q0)
+    assert torch.equal(qa[:, k_base // 2 :], torch.zeros((n_dim, r_pad // 2), dtype=torch.uint8))
+
+    # Unswizzled base scales and g_glob must be bit-identical between un-augmented and augmented packs.
+    sf0_lin = _unswizzle_nvfp4_scales(sf0)
+    sfa_lin = _unswizzle_nvfp4_scales(sfa)
+    assert torch.equal(sfa_lin[:, : k_base // 16], sf0_lin)
+    assert torch.equal(sfa_lin[:, k_base // 16 :], torch.zeros((128, r_pad // 16), dtype=torch.float8_e4m3fn))
+    g0 = _nvfp4_frobenius_energy_ratio(w_kn, q0, sf0, sg0)
+    ga = _nvfp4_frobenius_energy_ratio(w_kn, qa, sfa, sga)
+    assert torch.equal(g0, ga)
+    s_w_eff = (sga * ga).reshape(())
+
+    # Pack activation base + disjoint bi-scaled tail; verify base columns & scales remain untouched.
+    x_base = torch.randn((m_dim, k_base), dtype=torch.bfloat16)
+    s_x = (x_base.abs().amax().float() * 4.0 / (6.0 * 448.0)).reshape(())
+    xq_aug = torch.randint(0, 255, (m_dim, (k_base + r_pad) // 2), dtype=torch.uint8)
+    xsf_aug = torch.zeros((128, (k_base + r_pad) // 16), dtype=torch.float8_e4m3fn)
+    xq_base_snap = xq_aug[:, : k_base // 2].clone()
+    xsf_base_snap = _unswizzle_nvfp4_scales(xsf_aug)[:, : k_base // 16].clone()
+
+    h_act = torch.randn((m_dim, 64), dtype=torch.bfloat16)
+    pack_nvfp4_tail_slice(h_act, xq_aug, xsf_aug, s_x, k_base=k_base, r_pad=r_pad)
+    assert torch.equal(xq_aug[:, : k_base // 2], xq_base_snap)
+    assert torch.equal(_unswizzle_nvfp4_scales(xsf_aug)[:, : k_base // 16], xsf_base_snap)
+
+    # Step 1 (B = 0): tail weight is exact zero -> augmented matmul equals base matmul bit-for-bit.
+    w_deq_step1 = _dequantize_packed_nvfp4(qa, sfa, s_w_eff)
+    x_deq = _dequantize_packed_nvfp4(xq_aug, xsf_aug, s_x)
+    y_step1 = x_deq @ w_deq_step1.t()
+    y_base_only = x_deq[:, :k_base] @ w_deq_step1[:, :k_base].t()
+    assert torch.equal(y_step1, y_base_only)
+
+    # Step 25 (B != 0): packing gauge * (alpha/r) * B directly against s_w_eff cancels g_glob on LoRA branch.
+    b_lora = torch.randn((n_dim, 64), dtype=torch.bfloat16) * 0.002
+    pack_nvfp4_tail_slice(
+        b_lora,
+        qa,
+        sfa,
+        s_w_eff,
+        k_base=k_base,
+        r_pad=r_pad,
+        gauge_inv=NVFP4_W_AUG_GAUGE,
+    )
+    assert torch.equal(qa[:, : k_base // 2], q0)
+    assert torch.equal(_unswizzle_nvfp4_scales(sfa)[:, : k_base // 16], sf0_lin)
+    w_deq_s25 = _dequantize_packed_nvfp4(qa, sfa, s_w_eff)
+    y_lora_nv = x_deq[:, k_base : k_base + 64] @ w_deq_s25[:, k_base : k_base + 64].t()
+    y_lora_exact = h_act.float() @ b_lora.float().t()
+    # Gauge product NVFP4_W_AUG_GAUGE_INV * NVFP4_W_AUG_GAUGE == 1.0 and g_glob cancels cleanly.
+    assert NVFP4_W_AUG_GAUGE_INV * NVFP4_W_AUG_GAUGE == 1.0
+    rel_lora = float((y_lora_nv - y_lora_exact).norm() / y_lora_exact.norm())
+    assert rel_lora < 0.16
 
 
 if __name__ == "__main__":

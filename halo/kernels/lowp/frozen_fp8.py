@@ -2186,6 +2186,7 @@ def _post_norm_res_pre_norm_nvfp4_fwd_tiled(
     HAS_INV_SQ: tl.constexpr,
     EVEN_WIDTH: tl.constexpr,
     HIDDEN: tl.constexpr,
+    TOTAL_K: tl.constexpr,
     K_SF_PAD: tl.constexpr,
     HEADROOM: tl.constexpr,
 ):
@@ -2254,7 +2255,7 @@ def _post_norm_res_pre_norm_nvfp4_fwd_tiled(
         else:
             q_in = h_f32
         bmax = nvfp4_emit_1d_block_vec4(
-            q_in, row, c0, HIDDEN, HIDDEN, q_ptr, sf_ptr, s_glob, inv_s_glob, K_SF_PAD, 512
+            q_in, row, c0, HIDDEN, TOTAL_K, q_ptr, sf_ptr, s_glob, inv_s_glob, K_SF_PAD, 512
         )
         row_max = tl.maximum(row_max, bmax)
         if WRITE_DROP:
@@ -2337,6 +2338,7 @@ def fused_post_norm_res_pre_norm_nvfp4_fwd(
         HAS_INV_SQ=(inv_sq is not None),
         EVEN_WIDTH=(hidden % 2 == 0),
         HIDDEN=hidden,
+        TOTAL_K=int(plan.out_q.shape[1]) * 2,
         K_SF_PAD=int(plan.k_sf_pad),
         HEADROOM=float(plan.headroom),
         num_warps=4,
@@ -2372,6 +2374,7 @@ def _swiglu_fwd_nvfp4_drop_kernel(
     SAVE_B128: tl.constexpr,
     SAVE_B32_INT4: tl.constexpr,
     ROWS: tl.constexpr,
+    TOTAL_K: tl.constexpr,
     K_SF_PAD: tl.constexpr,
     HEADROOM: tl.constexpr,
 ):
@@ -2461,7 +2464,7 @@ def _swiglu_fwd_nvfp4_drop_kernel(
     packed_2d = tl.reshape(packed_u32.to(tl.uint8), (ROWS, 64))
     qk_offs = (c0 // 2) + tl.arange(0, 64)
     tl.store(
-        out_q_ptr + r64[:, None] * (inter_dim // 2) + qk_offs[None, :],
+        out_q_ptr + r64[:, None] * (TOTAL_K // 2) + qk_offs[None, :],
         packed_2d,
         mask=rmask[:, None] & (qk_offs[None, :] < (inter_dim // 2)),
     )
@@ -2580,6 +2583,7 @@ def fused_swiglu_fwd_nvfp4_drop(
         SAVE_B128=save_b128,
         SAVE_B32_INT4=save_b32_int4,
         ROWS=rows_blk,
+        TOTAL_K=int(plan.out_q.shape[1]) * 2,
         K_SF_PAD=int(plan.k_sf_pad),
         HEADROOM=float(plan.headroom),
         num_warps=warps,
