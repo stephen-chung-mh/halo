@@ -19,14 +19,19 @@ from halo.kernels.fp32_matmul import bmm_fp32, mm_fp32
 from halo.kernels.fused_glu import GluCombine, _glu_forward
 from halo.kernels.lora_epilogues import (
     _is_blackwell,
+    b32_int4_packed_row_bytes,
+    b32_int4_packed_tile_bytes,
     b128_int8_packed_row_bytes,
     b128_int8_packed_tile_bytes,
     fused_add_dropout_mm_,
+    fused_b32_int4_swiglu_packed_bwd_with_out,
     fused_b128_swiglu_packed_bwd_with_out,
     fused_drop_mm_fwd,
+    fused_glu_fwd_and_quant_b32_int4,
     fused_glu_fwd_and_quant_b128,
     fused_lora_b_add_,
     fused_lora_b_swiglu_fwd,
+    fused_lora_b_swiglu_quant_b32_int4,
     fused_lora_b_swiglu_quant_b128,
     fused_qkv_lora_b_add_,
     stateless_dropout,
@@ -52,6 +57,7 @@ from halo.kernels.lowp.frozen_fp8 import (
     frozen_weight_version_key,
     fused_attn_sigmoid_gate_fp8_fwd,
     fused_post_norm_res_pre_norm_fp8_fwd,
+    fused_swiglu_fwd_b32_int4_fp8_drop,
     fused_swiglu_fwd_b128_fp8_drop,
     fused_swiglu_fwd_fp8_drop,
     pack_frozen_weight_fp8,
@@ -260,8 +266,22 @@ def int8_partial_tiles_enabled() -> bool:
 
 
 def int8_offload_enabled() -> bool:
-    """Stream host-offloaded MLP tiles as row-packed Block-128 symmetric INT8 (33/64 of BF16)."""
+    """Stream host-offloaded MLP tiles as row-packed compressed uint8 tiles."""
     return int8_partial_tiles_enabled() and env_flag("HALO_MUSE_GLIMMER_INT8_OFFLOAD", True)
+
+
+def int4_gu_enabled(device: torch.device, fp8_mode: str) -> bool:
+    """Compress overflow/offloaded MLP ``gate_up`` tiles as Block-32 symmetric INT4 (9/32 of BF16)."""
+    if not int8_partial_tiles_enabled():
+        return False
+    raw = (env_str("HALO_MUSE_GLIMMER_INT4_GU", "auto") or "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw == "auto":
+        return fp8_mode != "off" or nvfp4_bwd_enabled(device)
+    raise ValueError(f"Unsupported HALO_MUSE_GLIMMER_INT4_GU={raw!r}; expected auto|0|1")
 
 
 def _swa_host_first_enabled() -> bool:
@@ -2053,6 +2073,7 @@ def _mlp_tiled_forward(
     h2_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     resident_tiles: tuple[int, ...] = (),
     int8_resident_tiles: bool = False,
+    int4_resident_tiles: bool = False,
     save_lora_h: bool = False,
     gu_scratch: torch.Tensor | None = None,
 ) -> tuple[
@@ -2079,8 +2100,10 @@ def _mlp_tiled_forward(
         y_down = torch.empty((tokens, hidden), device=h2.device, dtype=h2.dtype)
     offload = offload_session is not None and offload_session.has_layer(layer_idx)
     offload_int8 = offload and offload_session.dtype == torch.uint8 and (inter % 128 == 0)
+    offload_int4 = offload_int8 and (offload_session.cols == b32_int4_packed_row_bytes(inter))
     res_set = frozenset(resident_tiles)
     use_int8_res = int8_resident_tiles and bool(res_set) and (inter % 128 == 0)
+    use_int4_res = use_int8_res and int4_resident_tiles
     has_gu_aug_cols = h2_fp8 is None and lc.w_gu_aug is not None and h2.shape[1] == hidden + lc.gu_aug_cols
     h_gu_all = torch.empty((tokens, r_g + r_u), device=h2.device, dtype=h2.dtype) if save_lora_h else None
     h_d_all = torch.empty((tokens, r_d), device=h2.device, dtype=h2.dtype) if save_lora_h else None
@@ -2156,6 +2179,7 @@ def _mlp_tiled_forward(
         else:
             h2_fp8_t = None
         if (is_res and use_int8_res) or use_int8_host:
+            tile_is_int4 = offload_int4 if use_int8_host else (is_res and use_int4_res)
             use_b128_mxfp8_down = (
                 not has_gu_aug_cols
                 and binding.fp8 is not None
@@ -2196,7 +2220,8 @@ def _mlp_tiled_forward(
                     hg_t, hu_t = fused_masked_lora_a_fwd(
                         h2[t0:t1], (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
                     )
-                sw_t, packed_u8 = fused_lora_b_swiglu_quant_b128(
+                quant_lora_fn = fused_lora_b_swiglu_quant_b32_int4 if tile_is_int4 else fused_lora_b_swiglu_quant_b128
+                sw_t, packed_u8 = quant_lora_fn(
                     gu_t,
                     hg_t,
                     lc.b_g,
@@ -2237,7 +2262,10 @@ def _mlp_tiled_forward(
                 if use_b128_mxfp8_down:
                     host_slot = offload_session.acquire_fwd_slot(layer_idx, ti, rows) if use_int8_host else None
                     down_tail = _mxfp8_aug_tail(binding.fp8, "down", rows)
-                    sw_drop_t, sw_q_t, sw_sf_t, packed_u8 = fused_swiglu_fwd_b128_fp8_drop(
+                    fwd_mxfp8_fn = (
+                        fused_swiglu_fwd_b32_int4_fp8_drop if tile_is_int4 else fused_swiglu_fwd_b128_fp8_drop
+                    )
+                    sw_drop_t, sw_q_t, sw_sf_t, packed_u8 = fwd_mxfp8_fn(
                         gu_t,
                         sw_out=sw_dst,
                         packed_out=host_slot,
@@ -2274,12 +2302,13 @@ def _mlp_tiled_forward(
                         fused_lora_b_add_(yd_t, hd_t, lc.b_d, binding.lora_d.scaling)
                     del sw_drop_t, hd_t
                     continue
+                glu_quant_fn = fused_glu_fwd_and_quant_b32_int4 if tile_is_int4 else fused_glu_fwd_and_quant_b128
                 if use_int8_host:
                     host_slot = offload_session.acquire_fwd_slot(layer_idx, ti, rows)
-                    sw_t, _ = fused_glu_fwd_and_quant_b128(gu_t, sw_out=sw_dst, packed_out=host_slot)
+                    sw_t, _ = glu_quant_fn(gu_t, sw_out=sw_dst, packed_out=host_slot)
                     offload_session.commit_fwd_tile(layer_idx, ti, rows)
                 else:
-                    sw_t, packed_u8 = fused_glu_fwd_and_quant_b128(gu_t, sw_out=sw_dst)
+                    sw_t, packed_u8 = glu_quant_fn(gu_t, sw_out=sw_dst)
                     saved_res[ti] = packed_u8
                 del gu_t
         else:
@@ -2551,7 +2580,12 @@ def _mlp_tiled_backward(
         if gu_t.dtype == torch.uint8:
             if gu_nvfp4_plan is None and _can_hopper_regime3_swiglu_bwd(binding, rows, 2 * inter, h2.device, dt):
                 dgu_amax_t = torch.empty((rows,), device=h2.device, dtype=torch.int32)
-            d_gu_t = fused_b128_swiglu_packed_bwd_with_out(
+            bwd_packed_fn = (
+                fused_b32_int4_swiglu_packed_bwd_with_out
+                if (inter % 128 == 0 and gu_t.shape[1] == b32_int4_packed_row_bytes(inter))
+                else fused_b128_swiglu_packed_bwd_with_out
+            )
+            d_gu_t = bwd_packed_fn(
                 gu_t,
                 d_sw_t,
                 write_swiglu_inplace=True,
@@ -3163,6 +3197,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         next_in_norm: tuple[torch.Tensor, float, int, float, bool, bool, str]
         | tuple[torch.Tensor, float, int, float, bool, bool]
         | None = None,
+        int4_resident_tiles: bool = False,
     ) -> torch.Tensor:
         batch, seq_len, hidden = x.shape
         tokens = batch * seq_len
@@ -3448,6 +3483,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 h2_fp8=h2_fp8,
                 resident_tiles=(resident_tiles if tier == TIER_ATTN_KEPT_DOWN_EXEMPT else ()),
                 int8_resident_tiles=int8_resident_tiles,
+                int4_resident_tiles=int4_resident_tiles,
                 save_lora_h=(tier == TIER_ATTN_KEPT_DOWN_EXEMPT and save_tier1_lora_h),
                 gu_scratch=getattr(fwd_arena, "gu_scratch", None),
             )
@@ -4275,7 +4311,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         return (
             dx_in,
             d_a_q, d_b_q, d_a_k, d_b_k, d_a_v, d_b_v, d_a_o, d_b_o, d_a_g, d_b_g, d_a_u, d_b_u, d_a_d, d_b_d,
-            None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
         )
 
 
@@ -5237,6 +5273,7 @@ def _build_text_model_forward(original):
                         graph_cache._key[8][0] != fp8_mode
                         or (
                             fp8_mode != "off"
+                            and graph_cache._key[8][1] != ""
                             and (
                                 graph_cache._key[8][1] != cur_fp8_be
                                 or graph_cache._key[8][3] != cur_nvfp4
@@ -5412,17 +5449,29 @@ def _build_text_model_forward(original):
         override = _remat_tier_override()
         blackwell = hidden_states.is_cuda and torch.cuda.get_device_capability(hidden_states.device)[0] == 10
         prefer_local_tier0 = blackwell and tokens == 4 * _MLP_TILE_TOKENS
-        max_tier0 = _max_whole_tier0_override()
-        if (
-            max_tier0 is None
-            and blackwell
-            and tokens >= 4 * _MLP_TILE_TOKENS
-            and partial_resident_tiles_enabled()
-            and activation_offload_enabled()
-        ):
-            # On Blackwell 32k overflow, R=0 keeps all 52 layers in Tier-1 so partial-tile HBM residency and
-            # host_first_tile_only (1 host tile/layer) can cover all layers without PCIe wire saturation.
-            max_tier0 = 0
+        user_max_tier0 = _max_whole_tier0_override()
+        max_tier0 = user_max_tier0
+        use_int4_gu = (
+            int4_gu_enabled(hidden_states.device, fp8_mode)
+            and b0.inter_dim % 128 == 0
+            and override is None
+        )
+        packed_row_bytes = (
+            (b32_int4_packed_row_bytes(b0.inter_dim) if use_int4_gu else b128_int8_packed_row_bytes(b0.inter_dim))
+            if b0.inter_dim % 128 == 0
+            else 0
+        )
+        packed_tile_bytes = (
+            (
+                b32_int4_packed_tile_bytes(_MLP_TILE_TOKENS, b0.inter_dim)
+                if use_int4_gu
+                else b128_int8_packed_tile_bytes(_MLP_TILE_TOKENS, b0.inter_dim)
+            )
+            if b0.inter_dim % 128 == 0
+            else 0
+        )
+        raw_tile_bytes = _MLP_TILE_TOKENS * (2 * b0.inter_dim) * hidden_states.element_size()
+        max_offload_layers: int | None = None
 
         def plan_for_bytes(
             available: int,
@@ -5455,55 +5504,122 @@ def _build_text_model_forward(original):
                 for i, binding in enumerate(bindings[:-1])
                 if _invert_post_mlp(binding.w_post_ff, hidden_states.dtype, default=True)
             )
-            tiers_inv = plan_for_bytes(
+            tiers_inv_free = plan_for_bytes(
                 avail_bytes,
                 invertible_post_mlp,
                 swa_recomp=False,
                 prefer_local=prefer_local_tier0,
-                tier0_cap=max_tier0,
+                tier0_cap=user_max_tier0,
             )
-            if all(t == TIER_FULL_SAVE for t in tiers_inv):
-                tiers = tiers_inv
+            if all(t == TIER_FULL_SAVE for t in tiers_inv_free):
+                tiers = tiers_inv_free
             else:
-                # Escalate to SWA FA replay only when attention-kept Tier-1 still overflows (Tier-2/3 layers),
-                # when partial-tile replay elimination caps Tier-0 (max_tier0 == 0), or when host offload is off;
-                # never drop SWA outputs (~6 ms/GiB) just to buy zero-replay offloaded Tier-0 upgrades (~0.2 ms/GiB).
-                need_swa_recomp = (
-                    any(t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers_inv)
-                    or (max_tier0 == 0)
-                    or (not activation_offload_enabled())
-                )
-                swa_fa_recompute = (
-                    need_swa_recomp
-                    and isinstance(attn_fn, (_DirectFlashAttn3, _DirectFlashAttn4))
-                    and tokens >= 16384
-                    and env_flag("HALO_MUSE_GLIMMER_SWA_FA_RECOMPUTE", True)
-                )
-                tiers = (
-                    plan_for_bytes(
-                        avail_bytes,
-                        invertible_post_mlp,
-                        swa_recomp=True,
-                        prefer_local=prefer_local_tier0,
-                        tier0_cap=max_tier0,
+                solved_hbm_first = False
+                if (
+                    override is None
+                    and user_max_tier0 is None
+                    and hidden_states.is_cuda
+                    and tokens > _MLP_TILE_TOKENS
+                    and partial_resident_tiles_enabled()
+                    and int8_partial_tiles_enabled()
+                    and b0.inter_dim % 128 == 0
+                    and all(t <= TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers_inv_free)
+                    and ((use_int4_gu and tokens > 2 * _MLP_TILE_TOKENS) or not activation_offload_enabled())
+                ):
+                    stage_deduct = (2 * packed_tile_bytes) if activation_offload_enabled() else 0
+                    mixed_cap, max_offload_layers = resolve_mixed_int8_tier0_cap(
+                        tiers_inv_free,
+                        layer_types,
+                        tokens=tokens,
+                        tile_rows=_MLP_TILE_TOKENS,
+                        hidden_size=hidden,
+                        q_dim=q_dim,
+                        kv_dim=kv_dim,
+                        inter_dim=b0.inter_dim,
+                        n_q_heads=b0.n_q_heads,
+                        element_size=hidden_states.element_size(),
+                        available_bytes=avail_bytes,
+                        raw_tile_bytes=raw_tile_bytes,
+                        int8_tile_bytes=packed_tile_bytes,
+                        stage_deduct_bytes=stage_deduct,
+                        lora_rank=lora_rank,
+                        invertible_post_mlp=invertible_post_mlp,
+                        save_tier1_lora_h=save_tier1_lora_h,
                     )
-                    if swa_fa_recompute
-                    else tiers_inv
-                )
-                if override is None and tokens > _MLP_TILE_TOKENS and any(t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers):
-                    tiers_no_h = plan_for_bytes(
-                        avail_bytes,
-                        invertible_post_mlp,
-                        swa_recomp=swa_fa_recompute,
-                        prefer_local=prefer_local_tier0,
-                        tier0_cap=max_tier0,
-                        keep_tier1_lora_h=False,
+                    if mixed_cap is not None:
+                        max_tier0 = mixed_cap
+                        tiers = plan_for_bytes(
+                            avail_bytes,
+                            invertible_post_mlp,
+                            swa_recomp=False,
+                            prefer_local=prefer_local_tier0,
+                            tier0_cap=max_tier0,
+                            keep_tier1_lora_h=save_tier1_lora_h,
+                        )
+                        solved_hbm_first = True
+                if not solved_hbm_first:
+                    if (
+                        max_tier0 is None
+                        and blackwell
+                        and tokens >= 4 * _MLP_TILE_TOKENS
+                        and partial_resident_tiles_enabled()
+                        and activation_offload_enabled()
+                    ):
+                        # On Blackwell 32k overflow, R=0 keeps all 52 layers in Tier-1 so partial-tile HBM residency
+                        # and host tile buffering can cover all layers without PCIe wire saturation.
+                        max_tier0 = 0
+                    tiers_inv = (
+                        plan_for_bytes(
+                            avail_bytes,
+                            invertible_post_mlp,
+                            swa_recomp=False,
+                            prefer_local=prefer_local_tier0,
+                            tier0_cap=max_tier0,
+                        )
+                        if max_tier0 != user_max_tier0
+                        else tiers_inv_free
                     )
-                    if sum(t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers_no_h) < sum(
+                    # Escalate to SWA FA replay only when attention-kept Tier-1 still overflows (Tier-2/3 layers),
+                    # when partial-tile replay elimination caps Tier-0 (max_tier0 == 0), or when host offload is off;
+                    # never drop SWA outputs (~6 ms/GiB) just to buy zero-replay offloaded Tier-0 upgrades.
+                    need_swa_recomp = (
+                        any(t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers_inv)
+                        or (max_tier0 == 0)
+                        or (not activation_offload_enabled())
+                    )
+                    swa_fa_recompute = (
+                        need_swa_recomp
+                        and isinstance(attn_fn, (_DirectFlashAttn3, _DirectFlashAttn4))
+                        and tokens >= 16384
+                        and env_flag("HALO_MUSE_GLIMMER_SWA_FA_RECOMPUTE", True)
+                    )
+                    tiers = (
+                        plan_for_bytes(
+                            avail_bytes,
+                            invertible_post_mlp,
+                            swa_recomp=True,
+                            prefer_local=prefer_local_tier0,
+                            tier0_cap=max_tier0,
+                        )
+                        if swa_fa_recompute
+                        else tiers_inv
+                    )
+                    if override is None and tokens > _MLP_TILE_TOKENS and any(
                         t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers
                     ):
-                        save_tier1_lora_h = False
-                        tiers = tiers_no_h
+                        tiers_no_h = plan_for_bytes(
+                            avail_bytes,
+                            invertible_post_mlp,
+                            swa_recomp=swa_fa_recompute,
+                            prefer_local=prefer_local_tier0,
+                            tier0_cap=max_tier0,
+                            keep_tier1_lora_h=False,
+                        )
+                        if sum(t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers_no_h) < sum(
+                            t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers
+                        ):
+                            save_tier1_lora_h = False
+                            tiers = tiers_no_h
 
         plan_avail_bytes = avail_bytes
         offload_session: TileOffloadSession | None = None
@@ -5512,56 +5628,9 @@ def _build_text_model_forward(original):
             and b0.inter_dim % 128 == 0
             and override is None
         )
-        offload_cols = b128_int8_packed_row_bytes(b0.inter_dim) if use_int8_offload else (2 * b0.inter_dim)
+        offload_cols = packed_row_bytes if use_int8_offload else (2 * b0.inter_dim)
         offload_dtype = torch.uint8 if use_int8_offload else hidden_states.dtype
-        raw_tile_bytes = _MLP_TILE_TOKENS * (2 * b0.inter_dim) * hidden_states.element_size()
         slot_bytes = _MLP_TILE_TOKENS * offload_cols * (1 if use_int8_offload else hidden_states.element_size())
-        max_offload_layers: int | None = None
-        if (
-            override is None
-            and max_tier0 is None
-            and not swa_fa_recompute
-            and not activation_offload_enabled()
-            and hidden_states.is_cuda
-            and tokens > _MLP_TILE_TOKENS
-            and partial_resident_tiles_enabled()
-            and int8_partial_tiles_enabled()
-            and b0.inter_dim % 128 == 0
-            and not all(t == TIER_FULL_SAVE for t in tiers)
-            and all(t <= TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers)
-        ):
-            # When async host offload is unavailable, HBM-first B128 INT8 residency avoids gate_up recomputation.
-            # When host offload is active, F9-A INT8 offload hides PCIe latency behind Hopper/Blackwell compute,
-            # so retaining maximum uncompressed BF16 Tier-0 layers wins (+23.9 ms on H200 16384x1 A/B).
-            mixed_cap, max_offload_layers = resolve_mixed_int8_tier0_cap(
-                tiers,
-                layer_types,
-                tokens=tokens,
-                tile_rows=_MLP_TILE_TOKENS,
-                hidden_size=hidden,
-                q_dim=q_dim,
-                kv_dim=kv_dim,
-                inter_dim=b0.inter_dim,
-                n_q_heads=b0.n_q_heads,
-                element_size=hidden_states.element_size(),
-                available_bytes=avail_bytes,
-                raw_tile_bytes=raw_tile_bytes,
-                int8_tile_bytes=b128_int8_packed_tile_bytes(_MLP_TILE_TOKENS, b0.inter_dim),
-                stage_deduct_bytes=0,
-                lora_rank=lora_rank,
-                invertible_post_mlp=invertible_post_mlp,
-                save_tier1_lora_h=save_tier1_lora_h,
-            )
-            if mixed_cap is not None:
-                max_tier0 = mixed_cap
-                tiers = plan_for_bytes(
-                    avail_bytes,
-                    invertible_post_mlp,
-                    swa_recomp=False,
-                    prefer_local=prefer_local_tier0,
-                    tier0_cap=max_tier0,
-                    keep_tier1_lora_h=save_tier1_lora_h,
-                )
         if (
             activation_offload_enabled()
             and max_offload_layers != 0
@@ -5599,10 +5668,15 @@ def _build_text_model_forward(original):
                 offload_candidates = offload_candidates[:max_offload_layers]
             if offload_candidates:
                 # On datacenter Blackwell the projections outrun the host link during long tiled MLPs.
-                # With B128 INT8 host offload (33/64 of BF16 bytes), 2 double-buffered host tiles/layer (tiles 0 and 1)
-                # match the PCIe byte budget of 1 BF16 tile while freeing ~16 GiB HBM (eliminating all SWA FA recomps).
+                # With compressed uint8 host offload, 2 double-buffered host tiles/layer (tiles 0 and 1)
+                # cover all 52 layers without PCIe wire saturation while freeing ~16 GiB HBM.
                 paired = blackwell and tokens == 4 * _MLP_TILE_TOKENS
-                host_first_two = blackwell and use_int8_offload and tokens >= 4 * _MLP_TILE_TOKENS
+                host_first_two = (
+                    blackwell
+                    and use_int8_offload
+                    and tokens >= 4 * _MLP_TILE_TOKENS
+                    and len(offload_candidates) == len(layers)
+                )
                 host_first_only = False
                 if (
                     paired
@@ -5629,11 +5703,10 @@ def _build_text_model_forward(original):
                         swa_fa_recompute=swa_fa_recompute,
                         save_tier1_lora_h=save_tier1_lora_h,
                     )
-                    int8_tile_b = b128_int8_packed_tile_bytes(_MLP_TILE_TOKENS, b0.inter_dim)
                     lowp_active = (fp8_mode == "all") or nvfp4_bwd_enabled(hidden_states.device)
                     min_tiles_per_layer = 2.0 if lowp_active else 2.75
                     host_first_only = (
-                        max(0, remaining - used_t1_est) >= int(min_tiles_per_layer * len(layers)) * int8_tile_b
+                        max(0, remaining - used_t1_est) >= int(min_tiles_per_layer * len(layers)) * packed_tile_bytes
                     )
                 three_tile_layers: frozenset[int] = frozenset()
                 if paired and not host_first_only and not host_first_two and override is None:
@@ -5661,9 +5734,9 @@ def _build_text_model_forward(original):
                     cols=offload_cols,
                     dtype=offload_dtype,
                     keep_terminal_tiles=True,
-                    host_tail_only=blackwell and tokens > 3 * _MLP_TILE_TOKENS,
+                    host_tail_only=blackwell and tokens > 3 * _MLP_TILE_TOKENS and len(offload_candidates) == len(layers),
                     replay_before_streamed=blackwell and tokens == 2 * _MLP_TILE_TOKENS,
-                    pair_forward_tiles=paired,
+                    pair_forward_tiles=paired and len(offload_candidates) == len(layers),
                     three_tile_layers=three_tile_layers,
                     swa_host_first=partial_resident_tiles_enabled() and _swa_host_first_enabled(),
                     host_first_tile_only=host_first_only,
@@ -5678,11 +5751,7 @@ def _build_text_model_forward(original):
                     offload_session = None
 
         if offload_session is None and hidden_states.is_cuda:
-            pool = get_offload_pool(hidden_states.device)
-            if pool.has_gpu_stage(_MLP_TILE_TOKENS, offload_cols, offload_dtype) or pool.has_gpu_stage(
-                _MLP_TILE_TOKENS, 2 * b0.inter_dim, hidden_states.dtype
-            ):
-                pool.release_gpu_stage()
+            get_offload_pool(hidden_states.device).release_gpu_stage()
 
         partial_resident: list[tuple[int, ...]] = [() for _ in range(len(layers))]
         partial_bytes_used = 0
@@ -5734,7 +5803,7 @@ def _build_text_model_forward(original):
                 and spare_for_partial < n_uncovered * raw_tile_bytes
             ):
                 use_int8_partial = True
-                tile_bytes = b128_int8_packed_tile_bytes(_MLP_TILE_TOKENS, b0.inter_dim)
+                tile_bytes = packed_tile_bytes
                 if not offload_int8_active:
                     int8_scratch_reserve = raw_tile_bytes
                     spare_for_partial = max(0, plan_avail_bytes - used_base - int8_scratch_reserve)
@@ -5747,6 +5816,7 @@ def _build_text_model_forward(original):
                 offload_session=offload_session,
             )
             partial_bytes_used = sum(len(ts) for ts in partial_resident) * tile_bytes
+        use_int4_partial = use_int8_partial and use_int4_gu
 
         swa_attn_out_cost = tokens * q_dim * hidden_states.element_size() + 4 * tokens * b0.n_q_heads
         spare_after_partial = max(0, plan_avail_bytes - used_base - partial_bytes_used - int8_scratch_reserve)
@@ -5831,14 +5901,15 @@ def _build_text_model_forward(original):
             n_partial,
             int(use_int8_partial),
             int(offload_int8_active),
+            int(use_int4_partial or (offload_int8_active and use_int4_gu)),
         )
         if getattr(self, "_halo_logged_plan", None) != shape_key:
             self._halo_logged_plan = shape_key
             counts = {t: tiers.count(t) for t in sorted(set(tiers))}
             logger.info(
                 "Muse Glimmer fused path active: shape=%dx%d, avail=%.2f GiB, lora_drop=%.3f, tiers=%s, "
-                "offload_gu=%d, int8_offload=%d, partial_tiles=%d, int8_partial=%d, keep_x_mid=%d, swa_recomp=%d, "
-                "arena=%d",
+                "offload_gu=%d, int8_offload=%d, partial_tiles=%d, int8_partial=%d, int4_gu=%d, keep_x_mid=%d, "
+                "swa_recomp=%d, arena=%d",
                 batch,
                 seq_len,
                 avail_bytes / 1024**3,
@@ -5848,6 +5919,7 @@ def _build_text_model_forward(original):
                 int(offload_int8_active),
                 n_partial,
                 int(use_int8_partial),
+                int(use_int4_partial or (offload_int8_active and use_int4_gu)),
                 n_x_mid,
                 n_swa_recomp,
                 int(fwd_arena is not None),
@@ -6014,6 +6086,7 @@ def _build_text_model_forward(original):
                 use_int8_partial,
                 save_tier1_lora_h,
                 next_in_norm,
+                use_int4_partial,
             )
 
         del fwd_arena
