@@ -161,6 +161,8 @@ from halo.models.remat_planner import (
     TIER_FULL_SAVE,
     _available_activation_bytes,
     _ForwardTransientArena,
+    mlp_tile_tokens_pref,
+    resolve_adaptive_mlp_tile_tokens,
     resolve_layer_tiers,
     resolve_mixed_int8_tier0_cap,
     resolve_partial_resident_tiles,
@@ -4209,7 +4211,9 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             del y_o, h_o, h_q, h_k, h_v, q_rstd, k_rstd, rstd_in, rstd_post_attn, rstd_pre_ff
 
         res_saved: tuple[torch.Tensor, ...] = ()
-        if tier == TIER_FULL_SAVE or tokens <= mlp_tile:
+        if tier == TIER_FULL_SAVE or (
+            tokens <= mlp_tile and not (tier == TIER_ATTN_KEPT_DOWN_EXEMPT and bool(resident_tiles))
+        ):
             need_h = tier <= TIER_ATTN_KEPT_DOWN_EXEMPT
             if fwd_arena is not None and tokens > fwd_arena.sw_rows:
                 # Stream SwiGLU -> down_proj in tile strips through the arena so 32k Tier-0 never allocates 1.25 GiB.
@@ -4446,7 +4450,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         sin = sin_s if ctx.has_rope else None
         dt = x_2d.dtype
         dx_out = grad_out.reshape(tokens, hidden).contiguous()
-        use_tiled_mlp = tier >= TIER_ATTN_KEPT_DOWN_EXEMPT and tokens > mlp_tile
+        use_tiled_mlp = tier >= TIER_ATTN_KEPT_DOWN_EXEMPT and (tokens > mlp_tile or bool(ctx.resident_tile_indices))
         defer_x_mid = use_tiled_mlp and not ctx.invert_post_ff
         direct_fa3: bool = ctx.direct_fa3
         attn_lse = None
@@ -6446,32 +6450,11 @@ def _build_text_model_forward(original):
             and tokens >= 1024
             and env_flag("HALO_MUSE_GLIMMER_FWD_ARENA", True)
         )
-        fwd_arena = (
-            _ForwardTransientArena(
-                tokens=tokens, hidden=hidden, q_cols=q_dim, qkvg_cols=qkvg_dim, inter=b0.inter_dim,
-                sw_rows=(tokens if tokens <= 16384 else _MLP_TILE_TOKENS),
-                device=hidden_states.device, dtype=hidden_states.dtype,
-                gu_aug_cols=gu_aug_max, o_aug_cols=o_aug_max,
-            )
-            if use_fwd_arena
-            else None
-        )
         compact_margin = (
             use_fwd_arena
             and tokens >= 16384
             and hidden_states.is_cuda
             and has_preallocated_opt_slabs(hidden_states.device.index)
-        )
-        avail_bytes = _available_activation_bytes(
-            hidden_states.device,
-            tokens=tokens,
-            hidden_size=hidden,
-            q_dim=q_dim,
-            kv_dim=kv_dim,
-            inter_dim=b0.inter_dim,
-            vocab_size=int(getattr(self.config, "vocab_size", 202048)),
-            element_size=hidden_states.element_size(),
-            compact_margin=compact_margin,
         )
         layer_types = self.config.layer_types[: len(layers)]
         override = _remat_tier_override()
@@ -6484,6 +6467,87 @@ def _build_text_model_forward(original):
             and b0.inter_dim % 128 == 0
             and override is None
         )
+        req_mlp_tile = mlp_tile_tokens_pref()
+        mlp_tile = _MLP_TILE_TOKENS
+        if (
+            req_mlp_tile > _MLP_TILE_TOKENS
+            and hidden_states.is_cuda
+            and use_int4_gu
+            and override is None
+            and tokens >= req_mlp_tile
+            and tokens % req_mlp_tile == 0
+        ):
+            avail_pre_tile = _available_activation_bytes(
+                hidden_states.device,
+                tokens=tokens,
+                hidden_size=hidden,
+                q_dim=q_dim,
+                kv_dim=kv_dim,
+                inter_dim=b0.inter_dim,
+                vocab_size=int(getattr(self.config, "vocab_size", 202048)),
+                element_size=hidden_states.element_size(),
+                compact_margin=compact_margin,
+                tile_rows=req_mlp_tile,
+            )
+            arena_est = (
+                _ForwardTransientArena.estimate_nbytes(
+                    tokens=tokens,
+                    hidden=hidden,
+                    q_cols=q_dim,
+                    qkvg_cols=qkvg_dim,
+                    inter=b0.inter_dim,
+                    sw_rows=(tokens if tokens <= 16384 else req_mlp_tile),
+                    element_size=hidden_states.element_size(),
+                    gu_aug_cols=gu_aug_max,
+                    o_aug_cols=o_aug_max,
+                )
+                if use_fwd_arena
+                else 0
+            )
+            inv_cand = frozenset(
+                i
+                for i, binding in enumerate(bindings[:-1])
+                if _invert_post_mlp(binding.w_post_ff, hidden_states.dtype, default=True)
+            )
+            mlp_tile = resolve_adaptive_mlp_tile_tokens(
+                req_mlp_tile,
+                n_layers=len(layers),
+                layer_types=layer_types,
+                tokens=tokens,
+                hidden_size=hidden,
+                q_dim=q_dim,
+                kv_dim=kv_dim,
+                inter_dim=b0.inter_dim,
+                n_q_heads=b0.n_q_heads,
+                element_size=hidden_states.element_size(),
+                available_bytes_for_tile=max(0, avail_pre_tile - arena_est),
+                packed_tile_bytes=b32_int4_packed_tile_bytes(req_mlp_tile, b0.inter_dim),
+                lora_rank=lora_rank,
+                invertible_post_mlp=inv_cand,
+                use_int4_gu=use_int4_gu,
+            )
+        fwd_arena = (
+            _ForwardTransientArena(
+                tokens=tokens, hidden=hidden, q_cols=q_dim, qkvg_cols=qkvg_dim, inter=b0.inter_dim,
+                sw_rows=(tokens if tokens <= 16384 else mlp_tile),
+                device=hidden_states.device, dtype=hidden_states.dtype,
+                gu_aug_cols=gu_aug_max, o_aug_cols=o_aug_max,
+            )
+            if use_fwd_arena
+            else None
+        )
+        avail_bytes = _available_activation_bytes(
+            hidden_states.device,
+            tokens=tokens,
+            hidden_size=hidden,
+            q_dim=q_dim,
+            kv_dim=kv_dim,
+            inter_dim=b0.inter_dim,
+            vocab_size=int(getattr(self.config, "vocab_size", 202048)),
+            element_size=hidden_states.element_size(),
+            compact_margin=compact_margin,
+            tile_rows=mlp_tile,
+        )
         packed_row_bytes = (
             (b32_int4_packed_row_bytes(b0.inter_dim) if use_int4_gu else b128_int8_packed_row_bytes(b0.inter_dim))
             if b0.inter_dim % 128 == 0
@@ -6491,14 +6555,15 @@ def _build_text_model_forward(original):
         )
         packed_tile_bytes = (
             (
-                b32_int4_packed_tile_bytes(_MLP_TILE_TOKENS, b0.inter_dim)
+                b32_int4_packed_tile_bytes(mlp_tile, b0.inter_dim)
                 if use_int4_gu
-                else b128_int8_packed_tile_bytes(_MLP_TILE_TOKENS, b0.inter_dim)
+                else b128_int8_packed_tile_bytes(mlp_tile, b0.inter_dim)
             )
             if b0.inter_dim % 128 == 0
             else 0
         )
-        raw_tile_bytes = _MLP_TILE_TOKENS * (2 * b0.inter_dim) * hidden_states.element_size()
+        raw_tile_bytes = mlp_tile * (2 * b0.inter_dim) * hidden_states.element_size()
+        allow_single_tile = mlp_tile > _MLP_TILE_TOKENS
         max_offload_layers: int | None = None
 
         def plan_for_bytes(
@@ -6547,19 +6612,22 @@ def _build_text_model_forward(original):
                     override is None
                     and user_max_tier0 is None
                     and hidden_states.is_cuda
-                    and tokens > _MLP_TILE_TOKENS
+                    and (tokens >= mlp_tile if allow_single_tile else tokens > mlp_tile)
                     and partial_resident_tiles_enabled()
                     and int8_partial_tiles_enabled()
                     and b0.inter_dim % 128 == 0
                     and all(t <= TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers_inv_free)
-                    and ((use_int4_gu and tokens > 2 * _MLP_TILE_TOKENS) or not activation_offload_enabled())
+                    and (
+                        (use_int4_gu and (tokens > 2 * _MLP_TILE_TOKENS or allow_single_tile))
+                        or not activation_offload_enabled()
+                    )
                 ):
                     stage_deduct = (2 * packed_tile_bytes) if activation_offload_enabled() else 0
                     mixed_cap, max_offload_layers = resolve_mixed_int8_tier0_cap(
                         tiers_inv_free,
                         layer_types,
                         tokens=tokens,
-                        tile_rows=_MLP_TILE_TOKENS,
+                        tile_rows=mlp_tile,
                         hidden_size=hidden,
                         q_dim=q_dim,
                         kv_dim=kv_dim,
@@ -6573,6 +6641,7 @@ def _build_text_model_forward(original):
                         lora_rank=lora_rank,
                         invertible_post_mlp=invertible_post_mlp,
                         save_tier1_lora_h=save_tier1_lora_h,
+                        allow_single_tile=allow_single_tile,
                     )
                     if mixed_cap is not None:
                         max_tier0 = mixed_cap
@@ -6805,11 +6874,11 @@ def _build_text_model_forward(original):
             partial_resident_tiles_enabled()
             and hidden_states.is_cuda
             and override is None
-            and tokens > _MLP_TILE_TOKENS
+            and (tokens >= mlp_tile if allow_single_tile else tokens > mlp_tile)
             and any(t == TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers)
         ):
             spare_for_partial = max(0, plan_avail_bytes - used_base)
-            n_tiles_per_layer = math.ceil(tokens / _MLP_TILE_TOKENS)
+            n_tiles_per_layer = math.ceil(tokens / mlp_tile)
             n_uncovered = sum(
                 sum(
                     1
@@ -6838,10 +6907,11 @@ def _build_text_model_forward(original):
             partial_resident = resolve_partial_resident_tiles(
                 tiers,
                 tokens=tokens,
-                tile_rows=_MLP_TILE_TOKENS,
+                tile_rows=mlp_tile,
                 tile_bytes=tile_bytes,
                 spare_bytes=spare_for_partial,
                 offload_session=offload_session,
+                allow_single_tile=allow_single_tile,
             )
             partial_bytes_used = sum(len(ts) for ts in partial_resident) * tile_bytes
         use_int4_partial = use_int8_partial and use_int4_gu
@@ -6880,7 +6950,7 @@ def _build_text_model_forward(original):
         )
         if fwd_arena is not None and (offload_int8_active or int8_scratch_reserve > 0):
             fwd_arena.gu_scratch = torch.empty(
-                (min(_MLP_TILE_TOKENS, tokens), 2 * b0.inter_dim),
+                (min(mlp_tile, tokens), 2 * b0.inter_dim),
                 device=hidden_states.device,
                 dtype=hidden_states.dtype,
             )
@@ -6902,7 +6972,7 @@ def _build_text_model_forward(original):
             fwd_arena.h2_drop_full is None
             or (
                 fwd_arena.h2_drop_full.untyped_storage().data_ptr() == fwd_arena.slab.untyped_storage().data_ptr()
-                and fwd_arena.sw_rows * b0.inter_dim < _MLP_TILE_TOKENS * b0.inter_dim + tokens * hidden
+                and fwd_arena.sw_rows * b0.inter_dim < mlp_tile * b0.inter_dim + tokens * hidden
             )
         )
         if (
@@ -6930,14 +7000,15 @@ def _build_text_model_forward(original):
             int(use_int8_partial),
             int(offload_int8_active),
             int(use_int4_partial or (offload_int8_active and use_int4_gu)),
+            mlp_tile,
         )
         if getattr(self, "_halo_logged_plan", None) != shape_key:
             self._halo_logged_plan = shape_key
             counts = {t: tiers.count(t) for t in sorted(set(tiers))}
             logger.info(
                 "Muse Glimmer fused path active: shape=%dx%d, avail=%.2f GiB, lora_drop=%.3f, tiers=%s, "
-                "offload_gu=%d, int8_offload=%d, partial_tiles=%d, int8_partial=%d, int4_gu=%d, keep_x_mid=%d, "
-                "swa_recomp=%d, arena=%d",
+                "offload_gu=%d, int8_offload=%d, partial_tiles=%d, int8_partial=%d, int4_gu=%d, mlp_tile=%d, "
+                "keep_x_mid=%d, swa_recomp=%d, arena=%d",
                 batch,
                 seq_len,
                 avail_bytes / 1024**3,
@@ -6948,6 +7019,7 @@ def _build_text_model_forward(original):
                 n_partial,
                 int(use_int8_partial),
                 int(use_int4_partial or (offload_int8_active and use_int4_gu)),
+                mlp_tile,
                 n_x_mid,
                 n_swa_recomp,
                 int(fwd_arena is not None),
@@ -7073,7 +7145,7 @@ def _build_text_model_forward(original):
                 if use_fwd_arena:
                     fwd_arena = _ForwardTransientArena(
                         tokens=tokens, hidden=hidden, q_cols=q_dim, qkvg_cols=qkvg_dim, inter=b0.inter_dim,
-                        sw_rows=(tokens if tokens <= 16384 else _MLP_TILE_TOKENS),
+                        sw_rows=(tokens if tokens <= 16384 else mlp_tile),
                         device=hidden_states.device, dtype=hidden_states.dtype,
                         gu_aug_cols=gu_aug_max, o_aug_cols=o_aug_max,
                     )
@@ -7102,7 +7174,7 @@ def _build_text_model_forward(original):
                 binding,
                 attn_fn,
                 tiers[i],
-                _MLP_TILE_TOKENS,
+                mlp_tile,
                 seeds[i],
                 offload_session,
                 i,

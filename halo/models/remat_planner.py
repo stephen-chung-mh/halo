@@ -7,6 +7,7 @@ import math
 
 import torch
 
+from halo.env import env_str
 from halo.kernels.fused_linear_ce import _chunk_rows
 from halo.models.activation_offload import TileOffloadSession
 
@@ -28,12 +29,43 @@ _LARGE_VRAM_BYTES = 150 * 1024**3
 _MLP_TILE_TOKENS = 8192
 
 
+def mlp_tile_tokens_pref() -> int:
+    """Return configured MLP tile height (default ``8192``; opt-in ``16384`` halves weight reads on resident 16k/32k)."""
+    raw = (env_str("HALO_MUSE_GLIMMER_MLP_TILE_TOKENS", "auto") or "auto").strip().lower()
+    if raw in ("", "auto", "0", "8192"):
+        return _MLP_TILE_TOKENS
+    if raw == "16384":
+        return 16384
+    raise ValueError(f"Unsupported HALO_MUSE_GLIMMER_MLP_TILE_TOKENS={raw!r}; expected auto|8192|16384")
+
+
 class _ForwardTransientArena:
     """Single-slab Gen-0 transient arena reused across all decoder layers during forward and freed before CE.
 
     Eliminates per-layer ephemeral Default-Pool cavities (``h1``, ``qkvg``, ``gated_attn``, ``x_mid``, ``h2``,
     ``swiglu_out``) inside PyTorch's ``expandable_segments`` allocator. No view of this slab is ever saved for backward.
     """
+
+    @staticmethod
+    def estimate_nbytes(
+        *,
+        tokens: int,
+        hidden: int,
+        q_cols: int,
+        qkvg_cols: int,
+        inter: int,
+        sw_rows: int,
+        element_size: int,
+        gu_aug_cols: int = 0,
+        o_aug_cols: int = 0,
+    ) -> int:
+        o_elems = tokens * (q_cols + o_aug_cols)
+        qkvg_end = tokens * (hidden + qkvg_cols)
+        gated_after_qkvg = (q_cols + o_aug_cols) > hidden
+        n_attn = (qkvg_end + o_elems) if gated_after_qkvg else max(qkvg_end, o_elems)
+        h2_elems = tokens * (hidden + gu_aug_cols)
+        n_mlp = tokens * hidden + h2_elems + sw_rows * inter
+        return max(n_attn, n_mlp) * element_size
 
     def __init__(
         self,
@@ -297,6 +329,7 @@ def resolve_partial_resident_tiles(
     tile_bytes: int,
     spare_bytes: int,
     offload_session: TileOffloadSession | None,
+    allow_single_tile: bool = False,
 ) -> list[tuple[int, ...]]:
     """Assign spare HBM tile slots directly to uncovered (replayed) MLP tiles on Tier-1 layers.
 
@@ -304,7 +337,8 @@ def resolve_partial_resident_tiles(
     one full MLP tile replay without overlapping any PCIe-offloaded tile."""
     num_layers = len(tiers)
     assigned: list[list[int]] = [[] for _ in range(num_layers)]
-    if spare_bytes < tile_bytes or tile_bytes <= 0 or tokens <= tile_rows:
+    too_few_tokens = tokens < tile_rows if allow_single_tile else tokens <= tile_rows
+    if spare_bytes < tile_bytes or tile_bytes <= 0 or too_few_tokens:
         return [() for _ in range(num_layers)]
     n_tiles = math.ceil(tokens / tile_rows)
     slots = spare_bytes // tile_bytes
@@ -349,6 +383,7 @@ def resolve_mixed_int8_tier0_cap(
     lora_rank: int = 64,
     invertible_post_mlp: frozenset[int] = frozenset(),
     save_tier1_lora_h: bool = True,
+    allow_single_tile: bool = False,
 ) -> tuple[int | None, int | None]:
     """Solve the HBM-first mixed-precision ``(tier0_cap, max_offload_layers)`` allocation on BF16 Tier-0 overflow.
 
@@ -358,9 +393,10 @@ def resolve_mixed_int8_tier0_cap(
     Returns ``(None, None)`` when greedy BF16 Tier 0 already fits or cannot be strictly improved.
     """
     n_layers = len(tiers)
+    too_few_tokens = tokens < tile_rows if allow_single_tile else tokens <= tile_rows
     if (
         n_layers <= 0
-        or tokens <= tile_rows
+        or too_few_tokens
         or all(t == TIER_FULL_SAVE for t in tiers)
         or any(t > TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers)
     ):
@@ -473,6 +509,7 @@ def _prefix_liveness_workspace_bytes(
     vocab_size: int,
     element_size: int,
     device: torch.device | None = None,
+    tile_rows: int = _MLP_TILE_TOKENS,
 ) -> int:
     """Peak transient scratch across time-disjoint CE, attention-backward, and tiled-MLP-backward phases."""
     ce_rows = _chunk_rows(tokens, vocab_size, total_tokens=tokens, device=device)
@@ -480,7 +517,7 @@ def _prefix_liveness_workspace_bytes(
     attn_bwd_scratch = tokens * (5 * q_dim + 2 * kv_dim) * element_size
     # With in-place d_h2=d_y_down and deferred terminal x_mid, peak tiled MLP holds tile d_sw+d_gu plus 2 hidden slabs.
     mlp_tile_scratch = (
-        min(tokens, _MLP_TILE_TOKENS) * 3 * inter_dim * element_size + 2 * tokens * hidden_size * element_size
+        min(tokens, tile_rows) * 3 * inter_dim * element_size + 2 * tokens * hidden_size * element_size
     )
     return max(ce_scratch, attn_bwd_scratch, mlp_tile_scratch)
 
@@ -496,6 +533,7 @@ def _available_activation_bytes(
     vocab_size: int,
     element_size: int,
     compact_margin: bool = False,
+    tile_rows: int = _MLP_TILE_TOKENS,
 ) -> int:
     if device.type != "cuda":
         return 1 << 60
@@ -510,6 +548,7 @@ def _available_activation_bytes(
         vocab_size=vocab_size,
         element_size=element_size,
         device=device,
+        tile_rows=tile_rows,
     )
     if compact_margin:
         base_margin = max(_COMPACT_MIN_HEADROOM_BYTES, int(total * _COMPACT_HEADROOM_FRACTION))
@@ -517,3 +556,53 @@ def _available_activation_bytes(
         base_margin = max(_MIN_HEADROOM_BYTES, int(total * _HEADROOM_FRACTION))
     headroom = base_margin + peak_scratch
     return max(0, total - allocated - headroom)
+
+
+def resolve_adaptive_mlp_tile_tokens(
+    requested_tile: int,
+    *,
+    n_layers: int,
+    layer_types: tuple[str, ...] | list[str],
+    tokens: int,
+    hidden_size: int,
+    q_dim: int,
+    kv_dim: int,
+    inter_dim: int,
+    n_q_heads: int,
+    element_size: int,
+    available_bytes_for_tile: int,
+    packed_tile_bytes: int,
+    lora_rank: int = 64,
+    invertible_post_mlp: frozenset[int] = frozenset(),
+    use_int4_gu: bool = False,
+) -> int:
+    """Promote ``mlp_tile`` to ``requested_tile`` (e.g. ``16384``) only when all layers fit resident in HBM with zero
+    PCIe offload and zero uneven tail tiles; otherwise fall back cleanly to ``_MLP_TILE_TOKENS`` (``8192``)."""
+    if (
+        requested_tile <= _MLP_TILE_TOKENS
+        or not use_int4_gu
+        or n_layers <= 0
+        or tokens < requested_tile
+        or tokens % requested_tile != 0
+        or packed_tile_bytes <= 0
+    ):
+        return _MLP_TILE_TOKENS
+    used_t1_all = used_tier_bytes(
+        [TIER_ATTN_KEPT_DOWN_EXEMPT] * n_layers,
+        layer_types,
+        tokens=tokens,
+        hidden_size=hidden_size,
+        q_dim=q_dim,
+        kv_dim=kv_dim,
+        inter_dim=inter_dim,
+        n_q_heads=n_q_heads,
+        element_size=element_size,
+        lora_rank=lora_rank,
+        invertible_post_mlp=invertible_post_mlp,
+        swa_fa_recompute=False,
+        save_tier1_lora_h=True,
+    )
+    raw_tile_bytes = requested_tile * 2 * inter_dim * element_size
+    n_tiles = tokens // requested_tile
+    total_needed = used_t1_all + raw_tile_bytes + n_layers * n_tiles * packed_tile_bytes
+    return requested_tile if available_bytes_for_tile >= total_needed else _MLP_TILE_TOKENS
