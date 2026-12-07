@@ -900,13 +900,14 @@ def cast_1x128_packed_ue8m0(x: torch.Tensor, *, floor: float = 0.0) -> tuple[tor
 
 
 def cast_rowwise_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize ``x [M, K]`` to rowwise E4M3 and ``[M, 1]`` fp32 scales (1-pass for ``K <= 8192``, wide L2-hot above)."""
+    """Quantize ``x [M, K]`` to rowwise E4M3 and ``[M, 1]`` fp32 scales (1-pass for ``K <= 16384``, wide L2-hot above)."""
     m, k = x.shape
     q = torch.empty((m, k), device=x.device, dtype=torch.float8_e4m3fn)
     s = torch.empty((m, 1), device=x.device, dtype=torch.float32)
-    if k <= 8192:
-        blk = 2048 if k <= 2048 else (4096 if k <= 4096 else 8192)
-        _cast_rowwise_fp8_1pass_kernel[(m,)](x, q, s, k, x.stride(0), BLOCK=blk, FMAX=E4M3_MAX, num_warps=8)
+    if k <= 16384:
+        blk = 2048 if k <= 2048 else (4096 if k <= 4096 else (8192 if k <= 8192 else 16384))
+        warps = 16 if blk > 8192 else 8
+        _cast_rowwise_fp8_1pass_kernel[(m,)](x, q, s, k, x.stride(0), BLOCK=blk, FMAX=E4M3_MAX, num_warps=warps)
     else:
         warps = 16 if k >= 16384 else 8
         _cast_rowwise_fp8_kernel[(m,)](x, q, s, k, x.stride(0), BLOCK=8192, FMAX=E4M3_MAX, num_warps=warps)

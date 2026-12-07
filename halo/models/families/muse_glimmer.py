@@ -5160,6 +5160,14 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff, write_h_next=False
             )
         x_mid_arg = x_2d if recomp_xmid_fused else x_mid
+        dyo_row_fp8 = (
+            _alloc_rowfp8_buf(tokens, hidden, x_2d.device)
+            if (
+                hidden <= 8192
+                and _can_hopper_rowfp8(binding, tokens, hidden, "o", x_2d.device, dt, is_bwd=True)
+            )
+            else None
+        )
         if deferred_dh_gu is not None:
             dh_gu_def, r_g_def = deferred_dh_gu
             d_x_mid, d_y_o = fused_sandwich_bwd(
@@ -5175,6 +5183,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 h_pre_drop_out=d_h2,
                 drop_p=binding.drop_gu,
                 drop_seed=seed_g,
+                row_fp8_out=dyo_row_fp8,
             )
             da_gu_dt = a_g.dtype if a_g.dtype == a_u.dtype else torch.float32
             d_a_gu = mm_fp32(dh_gu_def.t(), d_h2) if use_tiled_mlp else _mm_to_dtype(dh_gu_def.t(), d_h2, da_gu_dt)
@@ -5192,6 +5201,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 binding.w_post_attn,
                 rstd_post_attn,
                 recompute_x_mid=recomp_xmid_fused,
+                row_fp8_out=dyo_row_fp8,
             )
         del d_h2, x_mid, y_o, rstd_pre_ff, rstd_post_attn
 
@@ -5238,16 +5248,24 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
         elif o_fp8_aug is not None:
             assert binding.fp8 is not None
-            d_gated_raw = frozen_fp8_mm_nn(d_y_o, o_fp8_aug, binding.w_o, min_m=binding.fp8.min_m, want_aug=True)
+            if dyo_row_fp8 is not None:
+                d_gated_raw = frozen_fp8_mm_nn_prequant_rowwise(dyo_row_fp8[0], dyo_row_fp8[1], o_fp8_aug, want_aug=True)
+            else:
+                d_gated_raw = frozen_fp8_mm_nn(d_y_o, o_fp8_aug, binding.w_o, min_m=binding.fp8.min_m, want_aug=True)
             if d_gated_raw.shape[1] == o_fp8_aug.k + o_fp8_aug.n_bwd_aug_tail:
                 d_gated = d_gated_raw[:, :q_cols]
                 d_h_o = d_gated_raw[:, q_cols : q_cols + lc.a_o.shape[0]]
             else:
                 d_gated = d_gated_raw
                 d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
+        elif dyo_row_fp8 is not None:
+            assert binding.fp8 is not None and binding.fp8.o is not None
+            d_gated = frozen_fp8_mm_nn_prequant_rowwise(dyo_row_fp8[0], dyo_row_fp8[1], binding.fp8.o)
+            d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
         else:
             d_gated = _base_mm_nn(d_y_o, binding.w_o, binding.fp8, "o", nvfp4_mode=binding.nvfp4_bwd_mode)
             d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
+        del dyo_row_fp8
         use_fused_o_bwd = (
             d_gated.is_cuda
             and tokens <= 1024
@@ -6251,7 +6269,15 @@ def _static_bwd_layer(
     _dispatch_dw(_run_db_gu, d_gate_up)
     _add_dropped_mm_(d_h2, dh_gu, lc.a_gu_cat, binding.drop_gu, seed_gu)
 
-    # 2. Sandwich backward with in-place h2_drop
+    # 2. Sandwich backward with in-place h2_drop (+ zero-ULP Hopper rowwise FP8 d_y_o emission)
+    dyo_row_fp8 = (
+        _alloc_rowfp8_buf(tokens, hidden, grad_out.device)
+        if (
+            hidden <= 8192
+            and _can_hopper_rowfp8(binding, tokens, hidden, "o", grad_out.device, dt, is_bwd=True)
+        )
+        else None
+    )
     d_x_mid, d_y_o = fused_sandwich_bwd(
         d_h2,
         dx_out,
@@ -6264,6 +6290,7 @@ def _static_bwd_layer(
         h_pre_drop_out=d_h2,
         drop_p=binding.drop_gu,
         drop_seed=seed_gu,
+        row_fp8_out=dyo_row_fp8,
     )
 
     def _run_da_gu() -> None:
@@ -6314,16 +6341,24 @@ def _static_bwd_layer(
             d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
     elif o_fp8_aug is not None:
         assert binding.fp8 is not None
-        d_gated_raw = frozen_fp8_mm_nn(d_y_o, o_fp8_aug, binding.w_o, min_m=binding.fp8.min_m, want_aug=True)
+        if dyo_row_fp8 is not None:
+            d_gated_raw = frozen_fp8_mm_nn_prequant_rowwise(dyo_row_fp8[0], dyo_row_fp8[1], o_fp8_aug, want_aug=True)
+        else:
+            d_gated_raw = frozen_fp8_mm_nn(d_y_o, o_fp8_aug, binding.w_o, min_m=binding.fp8.min_m, want_aug=True)
         if d_gated_raw.shape[1] == o_fp8_aug.k + o_fp8_aug.n_bwd_aug_tail:
             d_gated = d_gated_raw[:, :q_cols]
             d_h_o = d_gated_raw[:, q_cols : q_cols + lc.a_o.shape[0]]
         else:
             d_gated = d_gated_raw
             d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
+    elif dyo_row_fp8 is not None:
+        assert binding.fp8 is not None and binding.fp8.o is not None
+        d_gated = frozen_fp8_mm_nn_prequant_rowwise(dyo_row_fp8[0], dyo_row_fp8[1], binding.fp8.o)
+        d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
     else:
         d_gated = _base_mm_nn(d_y_o, binding.w_o, binding.fp8, "o", nvfp4_mode=binding.nvfp4_bwd_mode)
         d_h_o = _scaled_mm_grad(d_y_o, lc.b_o, binding.lora_o.scaling, dt)
+    del dyo_row_fp8
     use_fused_o_bwd = (
         d_gated.is_cuda
         and tokens <= 1024

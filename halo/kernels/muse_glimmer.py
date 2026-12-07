@@ -690,6 +690,8 @@ def _sandwich_bwd_1pass(
     dy_o_out_ptr,
     h_pre_drop_ptr,
     seed_ptr,
+    out_q_ptr,
+    out_sf_ptr,
     stride_dh2,
     stride_row,
     stride_h_pre,
@@ -705,6 +707,8 @@ def _sandwich_bwd_1pass(
     EVEN_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
     RECOMPUTE_X_MID: tl.constexpr = False,
+    EMIT_ROW_FP8: tl.constexpr = False,
+    FMAX: tl.constexpr = 448.0,
 ):
     """Fused backward for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` (supports inverted/recomputed residual)."""
     row = tl.program_id(0).to(tl.int64)
@@ -758,7 +762,15 @@ def _sandwich_bwd_1pass(
     else:
         coeff_post = rstd_post * rstd_post * rstd_post * (tl.sum(dx_mid_w * y_o, axis=0) / hidden)
         dy_o = dx_mid_w * rstd_post - y_o * coeff_post
-    tl.store(dy_o_out_ptr + off, dy_o.to(dy_o_out_ptr.dtype.element_ty), mask=mask)
+    dy_o_dt = dy_o.to(dy_o_out_ptr.dtype.element_ty)
+    tl.store(dy_o_out_ptr + off, dy_o_dt, mask=mask)
+    if EMIT_ROW_FP8:
+        dy_o_f = tl.where(mask, dy_o_dt.to(tl.float32), 0.0)
+        amax = tl.max(tl.abs(dy_o_f), axis=0)
+        scale = tl.where(amax > 0.0, amax / FMAX, 1.0)
+        inv = tl.where(amax > 0.0, FMAX / amax, 1.0)
+        tl.store(out_q_ptr + row * hidden + cols, (dy_o_f * inv).to(tl.float8e4nv), mask=mask)
+        tl.store(out_sf_ptr + row, scale)
 
 
 def centered_rmsnorm_fwd(
@@ -1333,6 +1345,7 @@ def fused_sandwich_bwd(
     drop_p: float = 0.0,
     drop_seed: int | torch.Tensor = 0,
     base_row: int = 0,
+    row_fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(dx_mid, dy_o)`` for ``x_mid = x_in + post_norm(y_o); h2 = pre_norm(x_mid)`` in one pass.
 
@@ -1340,12 +1353,14 @@ def fused_sandwich_bwd(
     derivative is recovered from ``(x_mid - x_in) / (1 + w_post)`` without storing ``y_o``.
     When ``recompute_x_mid=True``, ``x_mid`` carries ``x_in`` and ``x_mid`` is recomputed bit-identically in-register.
     When ``h_pre_drop_out`` is given (may alias ``dh2`` in place), also emits dropped ``pre_norm(x_mid)``.
+    When ``row_fp8_out`` is given on CUDA (``hidden <= 8192``), also emits bit-identical rowwise E4M3 ``dy_o``.
     """
     if recompute_x_mid and from_residual:
         raise ValueError("recompute_x_mid and from_residual cannot both be True")
     rows, hidden = y_o.shape
     write_h_pre = h_pre_drop_out is not None
     has_drop_pre = write_h_pre and drop_p > 0.0
+    emit_row_fp8 = row_fp8_out is not None
     if y_o.is_cuda and hidden <= _MAX_SINGLE_PASS_HIDDEN:
         dh2_c = dh2 if dh2.stride(1) == 1 else dh2.contiguous()
         dx_res_c = dx_res.contiguous()
@@ -1354,6 +1369,7 @@ def fused_sandwich_bwd(
         dx_mid = torch.empty_like(y_o_c)
         dy_o = torch.empty_like(y_o_c)
         h_pre_arg = h_pre_drop_out if write_h_pre else y_o_c
+        out_q_arg, out_sf_arg = row_fp8_out if emit_row_fp8 else (rstd_post, rstd_post)
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, y_o.device)
         _sandwich_bwd_1pass[(rows,)](
             dh2_c,
@@ -1368,6 +1384,8 @@ def fused_sandwich_bwd(
             dy_o,
             h_pre_arg,
             seed_ptr,
+            out_q_arg,
+            out_sf_arg,
             dh2_c.stride(0),
             y_o_c.stride(0),
             h_pre_arg.stride(0),
@@ -1383,9 +1401,13 @@ def fused_sandwich_bwd(
             EVEN_WIDTH=(hidden % 2 == 0),
             BLOCK=_single_pass_block(hidden),
             RECOMPUTE_X_MID=recompute_x_mid,
+            EMIT_ROW_FP8=emit_row_fp8,
+            FMAX=E4M3_MAX,
             num_warps=(16 if hidden > 4096 else 8),
         )
         return dx_mid, dy_o
+    if emit_row_fp8:
+        raise ValueError("row_fp8_out requires CUDA with hidden <= 8192")
     if recompute_x_mid:
         x_mid, _ = fused_post_norm_res_pre_norm_recompute(
             x_mid, y_o, w_post, rstd_post, w_pre, rstd_pre, write_h_next=False
