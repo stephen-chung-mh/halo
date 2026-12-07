@@ -58,11 +58,12 @@ def _dequantize_packed_nvfp4(q_u8: torch.Tensor, scales_swiz: torch.Tensor, s_gl
 def test_env_mode_parsing_and_cpu_support():
     assert not supports_nvfp4_adjoint(torch.device("cpu"))
     with env_pinned("HALO_NVFP4_FROZEN_BWD", ""):
-        assert nvfp4_bwd_mode() == "off"
+        assert nvfp4_bwd_mode() == "auto"
     for raw, expected in [
         ("off", "off"),
         ("0", "off"),
         ("false", "off"),
+        ("auto", "auto"),
         ("1", "all"),
         ("on", "all"),
         ("all", "all"),
@@ -272,10 +273,11 @@ def test_nvfp4_fwd_mode_prefix_and_guards():
     )
 
     with env_pinned("HALO_NVFP4_FROZEN_FWD", ""):
-        assert nvfp4_fwd_mode() == "off"
+        assert nvfp4_fwd_mode() == "auto"
     for raw, expected in (
         ("off", "off"),
         ("0", "off"),
+        ("auto", "auto"),
         ("gu_prefix", "gu_prefix"),
         ("mlp_prefix", "mlp_prefix"),
         ("all", "mlp_prefix"),
@@ -416,6 +418,8 @@ def test_nvfp4_unused_activation_border(rows, pack_tail, monkeypatch):
 def test_nvfp4_w_aug_base_invariance_g_glob_cancellation_and_step1_parity() -> None:
     """Bi-scaled NVFP4 W_aug keeps base codes/scales/g_glob bit-identical and cancels g_glob on LoRA borders."""
     with env_pinned("HALO_NVFP4_W_AUG", ""):
+        assert nvfp4_w_aug_enabled()
+    with env_pinned("HALO_NVFP4_W_AUG", "0"):
         assert not nvfp4_w_aug_enabled()
     with env_pinned("HALO_NVFP4_W_AUG", "1"):
         assert nvfp4_w_aug_enabled()
@@ -487,6 +491,8 @@ def test_nvfp4_w_aug_base_invariance_g_glob_cancellation_and_step1_parity() -> N
 def test_nvfp4_w_bwd_aug_n_disjoint_base_invariance_and_block_diag(monkeypatch: pytest.MonkeyPatch) -> None:
     """N-augmented NVFP4 backward ``W_bwd_aug`` keeps base rows/scales bit-exact, zeros Step 1, and packs ``B_blkdiag``."""
     monkeypatch.delenv("HALO_NVFP4_W_BWD_AUG", raising=False)
+    assert nvfp4_w_bwd_aug_enabled() is True
+    monkeypatch.setenv("HALO_NVFP4_W_BWD_AUG", "0")
     assert nvfp4_w_bwd_aug_enabled() is False
     monkeypatch.setenv("HALO_NVFP4_W_BWD_AUG", "1")
     assert nvfp4_w_bwd_aug_enabled() is True

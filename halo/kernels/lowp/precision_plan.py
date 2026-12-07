@@ -250,6 +250,7 @@ def resolve_precision_plan(
     existing_mxfp8_pack_mode: str | None = None,
     existing_fp8_pack_mode: str | None = None,
     existing_nvfp4_fwd_mode: str | None = None,
+    existing_nvfp4_w_bwd_aug: bool = False,
     tile_rows: int = 8192,
     ce_pref: str = "auto",
     model_qualified: bool = True,
@@ -328,7 +329,8 @@ def resolve_precision_plan(
     )
     mxfp8_w_aug = bool(fp8_be == "mxfp8" and eff_fp8 == "all" and frozen_fp8.frozen_fp8_mxfp8_w_aug_enabled())
     nvfp4_w_aug = bool(eff_nvfp4_fwd != "off" and nvfp4_adjoint.nvfp4_w_aug_enabled())
-    nvfp4_w_bwd_aug = bool(has_nvfp4 and nvfp4_adjoint.nvfp4_w_bwd_aug_enabled())
+    nvfp4_w_bwd_aug_shape_ok = tokens is None or tokens > NVFP4_FWD_MIN_TOKENS or existing_nvfp4_w_bwd_aug
+    nvfp4_w_bwd_aug = bool(has_nvfp4 and nvfp4_w_bwd_aug_shape_ok and nvfp4_adjoint.nvfp4_w_bwd_aug_enabled())
     int4_gu = resolve_int4_gu_enabled(fp8_mode=eff_fp8, nvfp4_enabled=has_nvfp4)
 
     sticky_mxfp8 = has_existing_mxfp8_pack or (

@@ -440,9 +440,12 @@ def _nvfp4_bwd_aug_slot_tail(
     b_mats: tuple[torch.Tensor, ...],
     *,
     enabled: bool,
+    scalings: tuple[float, ...] | None = None,
 ) -> int:
     """Return 128-aligned NVFP4 backward W_bwd_aug N-tail (``128`` or ``256``) for ``w_kn`` + ``b_mats``, else ``0``."""
     if not enabled or not w_kn.is_cuda or w_kn.dtype != torch.bfloat16:
+        return 0
+    if scalings is not None and any(not (0.25 <= abs(float(s)) <= 4.0) for s in scalings):
         return 0
     k_dim, n_base = w_kn.shape
     if k_dim < 64 or n_base < 128 or (k_dim % 64 != 0) or (n_base % 128 != 0):
@@ -1260,6 +1263,12 @@ def _existing_nvfp4_fwd_mode(layers) -> str | None:
     return None
 
 
+def _existing_nvfp4_w_bwd_aug(layers) -> bool:
+    """Return True if layer 0 already holds an active NVFP4 backward W_bwd_aug pack (Rule 3(b) R19 sticky guard)."""
+    first_cached = getattr(layers[0], _FP8_PACK_ATTR, None) if layers else None
+    return bool(first_cached is not None and first_cached[1].nvfp4_w_bwd_aug)
+
+
 def _resolve_effective_nvfp4_fwd_mode(
     layers,
     *,
@@ -1300,6 +1309,7 @@ def _attach_frozen_fp8_packs(
             existing_mxfp8_pack_mode=_existing_mxfp8_pack_mode(layers),
             existing_fp8_pack_mode=_existing_fp8_pack_mode(layers),
             existing_nvfp4_fwd_mode=_existing_nvfp4_fwd_mode(layers),
+            existing_nvfp4_w_bwd_aug=_existing_nvfp4_w_bwd_aug(layers),
             tile_rows=_MLP_TILE_TOKENS,
             ce_pref=fused_ce_lowp_mode(),
             model_qualified=True,
@@ -1392,11 +1402,26 @@ def _attach_frozen_fp8_packs(
         layer_nvfp4_w_aug = any(t > 0 for t in nvfp4_aug_tails)
         nvfp4_bwd_aug_tails = (
             _nvfp4_bwd_aug_slot_tail(
-                binding.w_qkvg, (lc.b_q, lc.b_k, lc.b_v), enabled=(nvfp4_w_bwd_aug and nvfp4_qkvg_on)
+                binding.w_qkvg,
+                (lc.b_q, lc.b_k, lc.b_v),
+                enabled=(nvfp4_w_bwd_aug and nvfp4_qkvg_on),
+                scalings=(binding.lora_q.scaling, binding.lora_k.scaling, binding.lora_v.scaling),
             ),
-            _nvfp4_bwd_aug_slot_tail(binding.w_o, (lc.b_o,), enabled=(nvfp4_w_bwd_aug and nvfp4_o_on)),
-            _nvfp4_bwd_aug_slot_tail(binding.w_gu, (lc.b_g, lc.b_u), enabled=(nvfp4_w_bwd_aug and nvfp4_gu_on)),
-            _nvfp4_bwd_aug_slot_tail(binding.w_down, (lc.b_d,), enabled=(nvfp4_w_bwd_aug and nvfp4_down_on)),
+            _nvfp4_bwd_aug_slot_tail(
+                binding.w_o, (lc.b_o,), enabled=(nvfp4_w_bwd_aug and nvfp4_o_on), scalings=(binding.lora_o.scaling,)
+            ),
+            _nvfp4_bwd_aug_slot_tail(
+                binding.w_gu,
+                (lc.b_g, lc.b_u),
+                enabled=(nvfp4_w_bwd_aug and nvfp4_gu_on),
+                scalings=(binding.lora_g.scaling, binding.lora_u.scaling),
+            ),
+            _nvfp4_bwd_aug_slot_tail(
+                binding.w_down,
+                (lc.b_d,),
+                enabled=(nvfp4_w_bwd_aug and nvfp4_down_on),
+                scalings=(binding.lora_d.scaling,),
+            ),
         )
         layer_nvfp4_w_bwd_aug = any(t > 0 for t in nvfp4_bwd_aug_tails)
         cached = getattr(layer, _FP8_PACK_ATTR, None)
@@ -6340,6 +6365,7 @@ def _build_text_model_forward(original):
             existing_mxfp8_pack_mode=_existing_mxfp8_pack_mode(layers),
             existing_fp8_pack_mode=_existing_fp8_pack_mode(layers),
             existing_nvfp4_fwd_mode=_existing_nvfp4_fwd_mode(layers),
+            existing_nvfp4_w_bwd_aug=_existing_nvfp4_w_bwd_aug(layers),
             tile_rows=_MLP_TILE_TOKENS,
             ce_pref=fused_ce_lowp_mode(),
             model_qualified=True,
@@ -6615,7 +6641,7 @@ def _build_text_model_forward(original):
             and b0.inter_dim % 128 == 0
             and override is None
         )
-        req_mlp_tile = mlp_tile_tokens_pref()
+        req_mlp_tile = mlp_tile_tokens_pref(default_tile=(16384 if blackwell else _MLP_TILE_TOKENS))
         mlp_tile = _MLP_TILE_TOKENS
 
         def activation_budget(tile_rows: int) -> int:
@@ -7378,7 +7404,7 @@ def _warm_muse_glimmer(model: nn.Module) -> None:
     single_gpu = get_global_world_size() == 1
     warm_plan = resolve_precision_plan(
         w_q.device,
-        tokens=1024,
+        tokens=4096,
         auto_min_m=1024 if (static_decoder_graph_enabled() and single_gpu) else 2048,
         ce_pref=fused_ce_lowp_mode(),
         model_qualified=True,

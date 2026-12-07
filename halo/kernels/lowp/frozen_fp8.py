@@ -91,8 +91,8 @@ def frozen_fp8_reconstruct_bwd_mode() -> str:
 
 
 def frozen_fp8_mode() -> str:
-    """Return validated frozen-base FP8 mode (``'off'``, ``'bwd'``, ``'all'``, or ``'auto'``)."""
-    raw = env_str("HALO_MUSE_GLIMMER_FROZEN_FP8", "off").strip().lower()
+    """Return validated frozen-base FP8 mode (``'off'``, ``'bwd'``, ``'all'``, or ``'auto'``; default ``'auto'``)."""
+    raw = env_str("HALO_MUSE_GLIMMER_FROZEN_FP8", "auto").strip().lower()
     if raw in ("0", "false", "no", "none", ""):
         return "off"
     if raw not in _VALID_MODES:

@@ -322,8 +322,8 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     monkeypatch.setenv("HALO_MUSE_GLIMMER_INT4_GU", "auto")
     monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "all")
     monkeypatch.setenv("HALO_NVFP4_FROZEN_FWD", "mlp_prefix")
-    monkeypatch.delenv("HALO_NVFP4_W_AUG", raising=False)
-    monkeypatch.delenv("HALO_NVFP4_W_BWD_AUG", raising=False)
+    monkeypatch.setenv("HALO_NVFP4_W_AUG", "0")
+    monkeypatch.setenv("HALO_NVFP4_W_BWD_AUG", "0")
     monkeypatch.setattr(frozen_fp8, "_sm_cap_cache", {})
     monkeypatch.setattr(nvfp4_adjoint, "_device_support_cache", {})
     monkeypatch.setattr(frozen_fp8, "_mxfp8_available", lambda: True)
@@ -359,6 +359,8 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     assert plan_4k_waug.nvfp4_w_bwd_aug is False
 
     monkeypatch.setenv("HALO_NVFP4_W_BWD_AUG", "1")
+    assert resolve_precision_plan(dev, tokens=1024, auto_min_m=1024).nvfp4_w_bwd_aug is False
+    assert resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, existing_nvfp4_w_bwd_aug=True).nvfp4_w_bwd_aug is True
     plan_4k_bwd = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
     assert plan_4k_bwd.nvfp4_w_bwd_aug is True
     assert plan_4k_bwd.nvfp4_w_bwd_aug_for_tokens(4096) is True
@@ -618,7 +620,20 @@ def test_auto_mode_nvfp4_w_bwd_aug_isolation(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
 
     p_1k = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, single_gpu=True, model_qualified=True)
-    assert p_1k.nvfp4_mode == "all" and p_1k.nvfp4_w_bwd_aug is True and p_1k.nvfp4_w_bwd_aug_for_tokens(1024) is True
+    assert p_1k.nvfp4_mode == "all" and p_1k.nvfp4_w_bwd_aug is False
+    p_1k_sticky = resolve_precision_plan(
+        dev, tokens=1024, auto_min_m=1024, single_gpu=True, model_qualified=True, existing_nvfp4_w_bwd_aug=True
+    )
+    assert p_1k_sticky.nvfp4_w_bwd_aug is True and p_1k_sticky.nvfp4_w_bwd_aug_for_tokens(1024) is True
+    p_4k = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=True, model_qualified=True)
+    assert p_4k.nvfp4_mode == "all" and p_4k.nvfp4_w_bwd_aug is True and p_4k.nvfp4_w_bwd_aug_for_tokens(4096) is True
+
+    # Extreme Rule 3(b) LoRA scaling outside [0.25, 4.0] falls back cleanly from W_bwd_aug.
+    w_fake = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, shape=(256, 256), device=dev)
+    b_fake = SimpleNamespace(device=dev, dtype=torch.bfloat16, ndim=2, shape=(256, 64), is_contiguous=lambda: True)
+    assert muse_glimmer_family._nvfp4_bwd_aug_slot_tail(w_fake, (b_fake,), enabled=True, scalings=(2.0,)) == 128
+    assert muse_glimmer_family._nvfp4_bwd_aug_slot_tail(w_fake, (b_fake,), enabled=True, scalings=(0.125,)) == 0
+    assert muse_glimmer_family._nvfp4_bwd_aug_slot_tail(w_fake, (b_fake,), enabled=True, scalings=(8.0,)) == 0
 
     p_small = resolve_precision_plan(dev, tokens=512, auto_min_m=1024, single_gpu=True, model_qualified=True)
     assert p_small.nvfp4_mode == "off" and p_small.nvfp4_w_bwd_aug is False

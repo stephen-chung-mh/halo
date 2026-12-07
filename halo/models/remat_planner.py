@@ -29,10 +29,12 @@ _LARGE_VRAM_BYTES = 150 * 1024**3
 _MLP_TILE_TOKENS = 8192
 
 
-def mlp_tile_tokens_pref() -> int:
-    """Return configured MLP tile height (default ``8192``; opt-in ``16384`` halves weight reads on resident 16k/32k)."""
+def mlp_tile_tokens_pref(*, default_tile: int = _MLP_TILE_TOKENS) -> int:
+    """Return configured MLP tile height (default ``16384`` on Blackwell SM100, ``8192`` elsewhere; explicit overrides)."""
     raw = (env_str("HALO_MUSE_GLIMMER_MLP_TILE_TOKENS", "auto") or "auto").strip().lower()
-    if raw in ("", "auto", "0", "8192"):
+    if raw in ("", "auto", "0"):
+        return default_tile
+    if raw == "8192":
         return _MLP_TILE_TOKENS
     if raw == "16384":
         return 16384

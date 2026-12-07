@@ -43,8 +43,8 @@ class _TinyDenseMLP(nn.Module):
 
 def test_frozen_fp8_mode_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HALO_MUSE_GLIMMER_FROZEN_FP8", raising=False)
-    assert frozen_fp8_mode() == "off"
-    for val, expected in (("0", "off"), ("off", "off"), ("bwd", "bwd"), ("ALL", "all")):
+    assert frozen_fp8_mode() == "auto"
+    for val, expected in (("0", "off"), ("off", "off"), ("auto", "auto"), ("bwd", "bwd"), ("ALL", "all")):
         monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", val)
         assert frozen_fp8_mode() == expected
     monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "invalid_mode")

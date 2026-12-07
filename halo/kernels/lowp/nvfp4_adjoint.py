@@ -72,8 +72,8 @@ def _round_up(value: int, multiple: int) -> int:
 
 
 def nvfp4_bwd_mode() -> str:
-    """Normalized ``HALO_NVFP4_FROZEN_BWD`` setting: ``off``, ``auto``, ``down``, ``mlp``, ``all``, or ``*_dyn``."""
-    raw = (env_str(_ENV_NAME, "off") or "off").strip().lower()
+    """Normalized ``HALO_NVFP4_FROZEN_BWD`` setting: ``off``, ``auto`` (default), ``down``, ``mlp``, ``all``, or ``*_dyn``."""
+    raw = (env_str(_ENV_NAME, "auto") or "auto").strip().lower()
     if raw in _OFF_VALUES:
         return "off"
     if raw == "auto":
@@ -92,8 +92,8 @@ def nvfp4_bwd_mode() -> str:
 
 
 def nvfp4_fwd_mode() -> str:
-    """Normalized ``HALO_NVFP4_FROZEN_FWD`` setting: ``off``, ``auto``, ``gu_prefix``, or ``mlp_prefix``."""
-    raw = (env_str(_FWD_ENV_NAME, "off") or "off").strip().lower()
+    """Normalized ``HALO_NVFP4_FROZEN_FWD`` setting: ``off``, ``auto`` (default), ``gu_prefix``, or ``mlp_prefix``."""
+    raw = (env_str(_FWD_ENV_NAME, "auto") or "auto").strip().lower()
     if raw in _OFF_VALUES:
         return "off"
     if raw == "auto":
@@ -123,13 +123,13 @@ def nvfp4_fwd_enabled(device: torch.device) -> bool:
 
 
 def nvfp4_w_aug_enabled() -> bool:
-    """Whether Bi-Scaled Global-Scale-Invariant NVFP4 ``W_aug`` border fusion is enabled."""
-    return env_flag(_W_AUG_ENV_NAME, False)
+    """Whether Bi-Scaled Global-Scale-Invariant NVFP4 ``W_aug`` border fusion is enabled (default on when NVFP4 fwd active)."""
+    return env_flag(_W_AUG_ENV_NAME, True)
 
 
 def nvfp4_w_bwd_aug_enabled() -> bool:
-    """Whether N-Augmented NVFP4 backward adjoint ``W_bwd_aug`` border fusion is enabled."""
-    return env_flag(_W_BWD_AUG_ENV_NAME, False)
+    """Whether N-Augmented NVFP4 backward adjoint ``W_bwd_aug`` border fusion is enabled (default on for SM100 tokens > 1536)."""
+    return env_flag(_W_BWD_AUG_ENV_NAME, True)
 
 
 def nvfp4_fwd_uses(
