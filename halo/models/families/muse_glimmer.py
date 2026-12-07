@@ -3408,7 +3408,10 @@ def _mlp_tiled_backward(
                 else:
                     dh2_t.copy_(res_aug)
         elif gu_nvfp4_plan is not None and gu_nvfp4_entry is not None:
-            nvfp4_frozen_bwd_mm_prequant(gu_nvfp4_plan, gu_nvfp4_entry, dtype=dt, out=dh2_t)
+            if gu_nvfp4_entry.n_aug_tail > 0:
+                dh2_t.copy_(nvfp4_frozen_bwd_mm_prequant(gu_nvfp4_plan, gu_nvfp4_entry, dtype=dt)[:, :hidden])
+            else:
+                nvfp4_frozen_bwd_mm_prequant(gu_nvfp4_plan, gu_nvfp4_entry, dtype=dt, out=dh2_t)
             del gu_nvfp4_plan
         elif dgu_amax_t is not None:
             _hopper_regime3_gu_bwd(d_gu_t, dgu_amax_t, binding, out=dh2_t)
