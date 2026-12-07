@@ -72,7 +72,6 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     PackedNvfp4Weight,
     clear_nvfp4_bwd_cache,
     discard_nvfp4_weights,
-    nvfp4_bwd_enabled,
     nvfp4_bwd_uses,
     nvfp4_frozen_bwd_mm,
     nvfp4_frozen_bwd_mm_prequant,
@@ -92,7 +91,6 @@ from halo.kernels.lowp.precision_plan import (
     PrecisionGraphKey,
     ResolvedPrecisionPlan,
     resolve_effective_nvfp4_fwd_mode,
-    resolve_int4_gu_enabled,
     resolve_precision_plan,
     should_use_1k_deepgemm_sub,
 )
@@ -290,15 +288,6 @@ def int8_offload_enabled() -> bool:
     return int8_partial_tiles_enabled() and env_flag("HALO_MUSE_GLIMMER_INT8_OFFLOAD", True)
 
 
-def int4_gu_enabled(device: torch.device, fp8_mode: str) -> bool:
-    """Compress overflow/offloaded MLP ``gate_up`` tiles as Block-32 symmetric INT4 (9/32 of BF16)."""
-    return resolve_int4_gu_enabled(
-        fp8_mode=fp8_mode,
-        nvfp4_enabled=nvfp4_bwd_enabled(device),
-        int8_partial_tiles=int8_partial_tiles_enabled(),
-    )
-
-
 def _swa_host_first_enabled() -> bool:
     """Use ``(0, 1)`` host + ``(2, 3)`` device/replay SWA tile layout under partial-tile caching."""
     return env_flag("HALO_MUSE_GLIMMER_SWA_HOST_FIRST", True)
@@ -459,17 +448,21 @@ def _sync_mxfp8_w_aug_packs(bindings: list[_LayerBinding] | tuple[_LayerBinding,
     """Refresh disjoint MXFP8 LoRA-B border columns across all augmented layers in batched Triton launches."""
     if not bindings:
         return
+    if not any(b.fp8 is not None and b.fp8.mxfp8_w_aug for b in bindings):
+        return
     b0 = bindings[0]
     b_last = bindings[-1]
-    if b0.fp8 is None or b_last.fp8 is None or not b0.fp8.mxfp8_w_aug:
-        return
     cur_epoch = lora_optim_epoch()
-    fast_key = (b0.fp8.pack_gen, b_last.fp8.pack_gen, len(bindings))
+    fast_key = (
+        b0.fp8.pack_gen if b0.fp8 is not None else -1,
+        b_last.fp8.pack_gen if b_last.fp8 is not None else -1,
+        len(bindings),
+    )
     fast_hit = _mxfp8_w_aug_fast_cache.get(fast_key)
     if fast_hit is not None:
         fp8_lc_ids, saved_ptrs, saved_scalings, plan, last_state = fast_hit
         if all(
-            b.fp8 is not None and (b.fp8.pack_gen, id(b.lora_cache)) == ids
+            ((b.fp8.pack_gen, b.fp8.mxfp8_w_aug) if b.fp8 is not None else (-1, False), id(b.lora_cache)) == ids
             for b, ids in zip(bindings, fp8_lc_ids, strict=True)
         ):
             cur_ptrs = tuple(
@@ -692,7 +685,10 @@ def _sync_mxfp8_w_aug_packs(bindings: list[_LayerBinding] | tuple[_LayerBinding,
         )
     )
     _mxfp8_w_aug_fast_cache[fast_key] = (
-        tuple((b.fp8.pack_gen if b.fp8 is not None else 0, id(b.lora_cache)) for b in bindings),
+        tuple(
+            ((b.fp8.pack_gen, b.fp8.mxfp8_w_aug) if b.fp8 is not None else (-1, False), id(b.lora_cache))
+            for b in bindings
+        ),
         saved_ptrs_new,
         saved_scalings_new,
         plan,
@@ -5686,7 +5682,7 @@ def _build_text_model_forward(original):
                 nvfp4_bwd_mode=b0.fp8.nvfp4_mode,
                 nvfp4_fwd_mode=b0.fp8.nvfp4_fwd_mode,
                 mxfp8_w_aug_requested=cur_w_aug,
-                mxfp8_w_aug_active=b0.fp8.mxfp8_w_aug,
+                mxfp8_w_aug_active=any(b.fp8 is not None and b.fp8.mxfp8_w_aug for b in bindings),
                 reconstruct_bwd=b0.fp8.reconstruct_bwd,
                 qkvg_nt_ptr=b0.fp8.qkvg.data_nt.data_ptr() if (b0.fp8.qkvg and b0.fp8.qkvg.data_nt is not None) else 0,
                 qkvg_nn_ptr=b0.fp8.qkvg.data_nn.data_ptr() if (b0.fp8.qkvg and b0.fp8.qkvg.data_nn is not None) else 0,

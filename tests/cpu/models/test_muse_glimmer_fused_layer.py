@@ -1385,6 +1385,54 @@ def test_sync_mxfp8_w_aug_fast_cache_rebuilds_on_scaling_change(monkeypatch):
     assert packed_scalings[-1] == [float(new_lora_g.scaling), float(b2.lora_u.scaling)]
 
 
+def test_sync_mxfp8_w_aug_layer_selective_when_layer0_disabled(monkeypatch):
+    """Layer-selective MXFP8 W_aug packs later layers even when layer 0 has mxfp8_w_aug=False or fp8=None."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    muse_glimmer._mxfp8_w_aug_plan_cache.clear()
+    muse_glimmer._mxfp8_w_aug_sync_stamp.clear()
+    muse_glimmer._mxfp8_w_aug_fast_cache.clear()
+    packed_scalings: list[list[float]] = []
+
+    def _fake_pack(sp, qp, sfp, ro, co, rl, sc, *, sub_rows, k_base, r_pad):
+        packed_scalings.append([float(x) for x in sc.tolist()])
+
+    monkeypatch.setattr(muse_glimmer, "batched_pack_mxfp8_lora_b", _fake_pack)
+    layers = _build_peft_tiny_model().bfloat16().base_model.model.model.language_model.layers
+    b_l0 = muse_glimmer._bind_layer(layers[0], torch.bfloat16)
+    b_l1 = muse_glimmer._bind_layer(layers[1], torch.bfloat16)
+    assert b_l0 is not None and b_l1 is not None
+    dummy_wf = SimpleNamespace(
+        k=b_l1.w_gu.shape[1],
+        k_aug_tail=128,
+        data_nt=torch.empty((8, 8), dtype=torch.uint8),
+        sf_nt=torch.empty((8, 8), dtype=torch.uint8),
+    )
+    b0_off = muse_glimmer._LayerBinding(
+        **{**b_l0.__dict__, "fp8": muse_glimmer._FrozenFP8Pack(mode="all", mxfp8_w_aug=False)}
+    )
+    b0_none = muse_glimmer._LayerBinding(**{**b_l0.__dict__, "fp8": None})
+    b1_on = muse_glimmer._LayerBinding(
+        **{**b_l1.__dict__, "fp8": muse_glimmer._FrozenFP8Pack(mode="all", gu=dummy_wf, mxfp8_w_aug=True)}
+    )
+
+    muse_glimmer._sync_mxfp8_w_aug_packs([b0_off, b1_on])
+    assert len(packed_scalings) == 1
+    assert packed_scalings[-1] == [float(b1_on.lora_g.scaling), float(b1_on.lora_u.scaling)]
+
+    # Repeat call hits fast cache with zero extra launches.
+    muse_glimmer._sync_mxfp8_w_aug_packs([b0_off, b1_on])
+    assert len(packed_scalings) == 1
+
+    # Also handles b0.fp8=None cleanly without short-circuiting or crashing on pack_gen.
+    muse_glimmer._mxfp8_w_aug_sync_stamp.clear()
+    muse_glimmer._sync_mxfp8_w_aug_packs([b0_none, b1_on])
+    assert len(packed_scalings) == 2
+    assert packed_scalings[-1] == [float(b1_on.lora_g.scaling), float(b1_on.lora_u.scaling)]
+    muse_glimmer._sync_mxfp8_w_aug_packs([b0_none, b1_on])
+    assert len(packed_scalings) == 2
+
+
 def test_cpu_shadow_offload_serves_state_dict_zero_restore_and_lifecycle():
     layer = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
     w_orig = layer.weight.detach().clone()
