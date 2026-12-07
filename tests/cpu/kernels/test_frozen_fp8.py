@@ -17,8 +17,10 @@ from halo.kernels.lowp.frozen_fp8 import (
     frozen_fp8_mm_nn,
     frozen_fp8_mm_nt,
     frozen_fp8_mode,
+    frozen_fp8_reconstruct_bwd_mode,
     frozen_weight_version_key,
     pack_frozen_weight_fp8,
+    release_frozen_fp8_scratch,
 )
 from halo.kernels.muse_glimmer import fused_attn_sigmoid_gate_bwd, fused_o_dx_sigmoid_gate_dao
 
@@ -237,6 +239,43 @@ def test_fused_o_dx_sigmoid_gate_dao_cpu_fallback_parity() -> None:
         empty_q, empty_r, a_o, empty_q, empty_q, torch.empty_like(empty_q), dao_keep, accum_dao=False
     )
     assert torch.all(dao_keep == 0.0)
+
+
+def test_frozen_fp8_reconstruct_bwd_mode_and_has_bwd(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_FROZEN_FP8_RECONSTRUCT_BWD", raising=False)
+    assert frozen_fp8_reconstruct_bwd_mode() == "auto"
+    for val, expected in (("auto", "auto"), ("1", "on"), ("ON", "on"), ("0", "off"), ("off", "off")):
+        monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_RECONSTRUCT_BWD", val)
+        assert frozen_fp8_reconstruct_bwd_mode() == expected
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8_RECONSTRUCT_BWD", "bogus")
+    with pytest.raises(ValueError, match="HALO_MUSE_GLIMMER_FROZEN_FP8_RECONSTRUCT_BWD"):
+        frozen_fp8_reconstruct_bwd_mode()
+
+    recon_pack = FrozenFP8Weight(
+        backend="scaled_mm",
+        data_nt=torch.empty((32, 64), dtype=torch.int8),
+        sf_nt=torch.ones((1, 32), dtype=torch.float32),
+        data_nn=None,
+        sf_nn=torch.ones((1, 64), dtype=torch.float32),
+        n=32,
+        k=64,
+        version_key=(),
+        inv_sf_nn=torch.ones((64,), dtype=torch.float32),
+    )
+    assert recon_pack.has_bwd()
+    no_bwd_pack = FrozenFP8Weight(
+        backend="scaled_mm",
+        data_nt=torch.empty((32, 64), dtype=torch.int8),
+        sf_nt=torch.ones((1, 32), dtype=torch.float32),
+        data_nn=None,
+        sf_nn=torch.ones((1, 64), dtype=torch.float32),
+        n=32,
+        k=64,
+        version_key=(),
+        inv_sf_nn=None,
+    )
+    assert not no_bwd_pack.has_bwd()
+    release_frozen_fp8_scratch()
 
 
 if __name__ == "__main__":

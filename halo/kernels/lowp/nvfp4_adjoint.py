@@ -1188,6 +1188,22 @@ class Nvfp4DelayedPrequantPlan:
     headroom: float
     advance_step: bool
 
+    def slice_rows(self, t0: int, t1: int, *, advance_step: bool) -> Nvfp4DelayedPrequantPlan:
+        """Return a zero-copy ``SWIZZLE_32_4_4`` row-tile view for ``[t0:t1]`` (requires ``t0 % 128 == 0``)."""
+        if t0 % 128 != 0 or t0 < 0 or t1 < t0 or t1 > self.out_q.shape[0]:
+            raise ValueError(f"Invalid NVFP4 SWIZZLE_32_4_4 tile slice [{t0}:{t1}] for M={self.out_q.shape[0]}")
+        t1_pad = _round_up(t1, 128)
+        return Nvfp4DelayedPrequantPlan(
+            out_q=self.out_q[t0:t1],
+            out_sf=self.out_sf[t0:t1_pad],
+            ring=self.ring,
+            s_glob_buf=self.s_glob_buf,
+            step_ptr=self.step_ptr,
+            k_sf_pad=self.k_sf_pad,
+            headroom=self.headroom,
+            advance_step=advance_step,
+        )
+
 
 def prepare_nvfp4_delayed_prequant(
     entry: PackedNvfp4Weight | None,
