@@ -3945,6 +3945,9 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             ) = saved[17:]
             if ctx.keep_x_mid:
                 x_mid = x_mid_s
+            elif x_2d.is_cuda and not ctx.invert_post_ff and (binding.drop_gu <= 0.0 or _same_seed(*seeds_gu)):
+                # The sandwich can rebuild the midpoint while emitting the shared gate/up dropout input.
+                x_mid = None
             else:
                 x_mid, _ = fused_post_norm_res_pre_norm_recompute(
                     x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff, write_h_next=False
@@ -4288,7 +4291,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 del d_gate_up, d_h_g, d_h_u, h2, h_g, h_u
 
         # --- 3. Sandwich norm backward (pre_ff_norm + res + post_attn_norm) ---
-        recomp_xmid_fused = x_mid is None and x_2d.is_cuda and not _is_blackwell(x_2d.device)
+        recomp_xmid_fused = x_mid is None and x_2d.is_cuda and (tier == TIER_FULL_SAVE or not _is_blackwell(x_2d.device))
         if x_mid is None and not recomp_xmid_fused:
             x_mid, _ = fused_post_norm_res_pre_norm_recompute(
                 x_2d, y_o, binding.w_post_attn, rstd_post_attn, binding.w_pre_ff, rstd_pre_ff, write_h_next=False
