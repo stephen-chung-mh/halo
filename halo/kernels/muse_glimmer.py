@@ -200,6 +200,7 @@ def _centered_rmsnorm_bwd_dx_1pass(
     HEADROOM: tl.constexpr = 16.0,
     K_SF_PAD: tl.constexpr = 4,
     FMAX: tl.constexpr = 448.0,
+    residual_sources=None,
 ):
     row = tl.program_id(0).to(tl.int64)
     if EMIT_NVFP4:
@@ -244,7 +245,20 @@ def _centered_rmsnorm_bwd_dx_1pass(
         tl.store(h_drop_ptr + row * stride_h_drop + cols, h_dt, mask=mask)
     dy_w = dy * gain
     if FROM_RESIDUAL:
-        mid = tl.load(residual_ptr + row * stride_residual + cols, mask=mask, other=0.0).to(tl.float32)
+        if residual_sources is None:
+            mid = tl.load(residual_ptr + row * stride_residual + cols, mask=mask, other=0.0).to(tl.float32)
+        else:
+            res_ptr, y_ptr, w_post_ptr, rstd_post_ptr = residual_sources
+            off = row * stride_residual + cols
+            y = tl.load(y_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            rstd_post = tl.load(rstd_post_ptr + row)
+            res = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            dtype = residual_ptr.dtype.element_ty
+            normed = ((y * rstd_post) * (1.0 + w_post)).to(dtype).to(tl.float32)
+            mid_dt = (res + normed).to(dtype)
+            tl.store(residual_ptr + off, mid_dt, mask=mask, eviction_policy="evict_first")
+            mid = mid_dt.to(tl.float32)
         u = (x - mid) / tl.where(mask, gain, 1.0)
         u = u * tl.rsqrt(tl.maximum(tl.sum(u * u, axis=0) / hidden, 1.0))
         dx = rstd * (dy_w - u * (tl.sum(dy_w * u, axis=0) / hidden))
@@ -851,6 +865,7 @@ def centered_rmsnorm_bwd_dx(
     add_to: torch.Tensor | None = None,
     *,
     residual: torch.Tensor | None = None,
+    residual_sources: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     dy_add: torch.Tensor | None = None,
     dy_add_drop_p: float = 0.0,
     dy_add_seed: int | torch.Tensor = 0,
@@ -859,11 +874,18 @@ def centered_rmsnorm_bwd_dx(
     nvfp4_plan: Nvfp4DelayedPrequantPlan | None = None,
     row_fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Centered RMSNorm input gradient, optionally fusing ``dy += stateless_dropout(dy_add)``, emitting dropped ``h``,
-    or directly emitting Blackwell NVFP4 / Hopper rowwise FP8 quantizations from registers."""
+    """Centered RMSNorm input gradient with optional dropout, residual inversion and quantized outputs.
+
+    Given (skip, y, post_weight, post_rstd) in residual_sources, write the reconstructed midpoint to
+    residual and consume its rounded value in the inverse gradient.
+    """
     if nvfp4_plan is not None and row_fp8_out is not None:
         raise ValueError("nvfp4_plan and row_fp8_out cannot both be provided")
     rows, hidden = x.shape
+    if residual_sources is not None:
+        if residual is None or not residual.is_contiguous():
+            raise ValueError("reconstructing the midpoint requires a contiguous residual output")
+        residual_sources = tuple(t.contiguous() for t in residual_sources)
     has_dy_add = dy_add is not None
     write_h_drop = h_drop_out is not None
     dy_add_drop = (has_dy_add or write_h_drop) and dy_add_drop_p > 0.0
@@ -938,6 +960,7 @@ def centered_rmsnorm_bwd_dx(
             HEADROOM=headroom_arg,
             K_SF_PAD=k_sf_pad_arg,
             FMAX=E4M3_MAX,
+            residual_sources=residual_sources,
             num_warps=warps,
         )
         return dx
@@ -957,6 +980,9 @@ def centered_rmsnorm_bwd_dx(
         else:
             h_drop_out.copy_(h_val)
     if residual is not None:
+        if residual_sources is not None:
+            skip, y, w_post, rstd_post = residual_sources
+            residual.copy_(skip + centered_rmsnorm_recompute(y, w_post, rstd_post))
         u = (xf - residual.float()) / scale
         u = u * u.square().mean(-1, keepdim=True).clamp_min(1.0).rsqrt()
         dx = (rstd.unsqueeze(-1) * (dy_w - u * (dy_w * u).mean(-1, keepdim=True))).to(x.dtype)
