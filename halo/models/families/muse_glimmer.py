@@ -80,7 +80,6 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     nvfp4_frozen_bwd_mm_prequant,
     nvfp4_frozen_fwd_mm,
     nvfp4_frozen_prequant_mm_slice,
-    nvfp4_fwd_calib_sq_mode,
     nvfp4_fwd_enabled,
     nvfp4_fwd_mode,
     nvfp4_fwd_role_layers,
@@ -143,7 +142,11 @@ from halo.models.frozen_weight_shadow import (
     restore_module_bf16_shadow,
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
-from halo.models.host_embedding import maybe_offload_frozen_embedding
+from halo.models.host_embedding import (
+    lookup_staged_cpu_input_ids,
+    maybe_offload_frozen_embedding,
+    stage_cpu_input_ids,
+)
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -156,7 +159,6 @@ from halo.models.lora_cache import (
     _pack_frozen_group,
     _resolve_lora_cache,
     _sync_lora_caches,
-    lora_optim_epoch,
 )
 from halo.models.lowp_weight_packs import (
     BOUND_ATTR,
@@ -427,10 +429,6 @@ def _base_mm_nt(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if fp8 is not None and fp8.mode == "all" and slot not in fp8.bf16_fwd_roles:
-        if slot == "qkvg" and fp8.nvfp4_fwd_qkvg is not None:
-            if x.shape[0] >= fp8.min_m or w.numel() == 0:
-                return nvfp4_frozen_fwd_mm(x, fp8.nvfp4_fwd_qkvg, out=out)
-            return torch.mm(x, w.t(), out=out) if out is not None else torch.mm(x, w.t())
         if slot == "gu" and fp8.nvfp4_fwd_gu is not None:
             if x.shape[0] >= fp8.min_m or w.numel() == 0:
                 return nvfp4_frozen_fwd_mm(x, fp8.nvfp4_fwd_gu, out=out)
@@ -740,6 +738,7 @@ def _bind_layer_or_reason(
     fp8_mode_hint: str | None = None,
     use_gu_aug_hint: bool | None = None,
     use_o_aug_hint: bool | None = None,
+    need_b_gu_scaled_view_hint: bool = True,
 ) -> tuple[_LayerBinding | None, str | None]:
     has_shadow = has_bf16_shadow(layer)
     if has_shadow and (frozen_fp8_mode() if fp8_mode_hint is None else fp8_mode_hint) != "all":
@@ -747,11 +746,12 @@ def _bind_layer_or_reason(
         has_shadow = False
     cached = getattr(layer, _BINDING_CACHE_ATTR, None)
     if cached is not None:
-        c_dtype, c_mods, c_projs, c_adapter, c_ptrs, c_views, c_binding = cached
+        c_dtype, c_mods, c_projs, c_adapter, c_ptrs, c_views, c_need_b_gu, c_binding = cached
         want_gu_aug = _use_gu_w_aug(c_binding.w_gu.device) if use_gu_aug_hint is None else use_gu_aug_hint
         want_o_aug = _use_o_w_aug(c_binding.w_o.device) if use_o_aug_hint is None else use_o_aug_hint
         if (
             c_dtype is x_dtype
+            and c_need_b_gu == bool(need_b_gu_scaled_view_hint)
             and (c_binding.lora_cache.w_gu_aug is not None) == want_gu_aug
             and (c_binding.lora_cache.w_o_aug is not None) == want_o_aug
             and (has_shadow or c_binding.w_qkvg.data_ptr() == c_ptrs[0])
@@ -903,6 +903,7 @@ def _bind_layer_or_reason(
             w_o_aug=w_o_aug,
             inter_dim=g_base.out_features,
             q_dim=q_base.out_features,
+            need_b_gu_scaled_view=need_b_gu_scaled_view_hint,
         ),
     )
     watched_mods = (layer, attn, mlp, *norms, attn_gate, *projs)
@@ -916,7 +917,11 @@ def _bind_layer_or_reason(
     )
     # Snapshot view geometry so assigning a checkpoint slice is visible even if its storage is shared.
     views = tuple(base.weight.detach() for base in (q_base, k_base, v_base, attn_gate, g_base, u_base))
-    setattr(layer, _BINDING_CACHE_ATTR, (x_dtype, watched_mods, projs, adapter_name, ptrs, views, binding))
+    setattr(
+        layer,
+        _BINDING_CACHE_ATTR,
+        (x_dtype, watched_mods, projs, adapter_name, ptrs, views, bool(need_b_gu_scaled_view_hint), binding),
+    )
     return binding, None
 
 
@@ -1044,45 +1049,7 @@ def _qkv_lora_forward(
         pack_mxfp8_tail_slice(h_qkv, h1_q, h1_sf, k_base=hidden, r_pad=qkvg_tail)
         qkvg = _prequant_mm_nt((h1_q, h1_sf), binding.fp8.qkvg, out=out)
         return qkvg, h_q, h_k, h_v
-    nvfp4_qkvg_tail = _nvfp4_aug_tail(binding.fp8, "qkvg", rows)
-    if nvfp4_qkvg_tail > 0:
-        assert binding.fp8 is not None and binding.fp8.nvfp4_fwd_qkvg is not None
-        nf_qkvg = binding.fp8.nvfp4_fwd_qkvg
-        if h1_fp8 is not None and len(h1_fp8) == 3 and h1_fp8[0].shape[1] == (hidden + nvfp4_qkvg_tail) // 2:
-            h1_q, h1_sf, h1_sg = h1_fp8
-        else:
-            assert h1 is not None
-            h1_q, h1_sf, h1_sg = quantize_nvfp4_delayed_with_tail(h1, nf_qkvg)
-        if binding.drop_qkv <= 0.0 or _same_seed(*seeds_qkv):
-            if h1_dropped is not None:
-                h1_d = h1_dropped
-            else:
-                assert h1 is not None
-                h1_d = (
-                    stateless_dropout_(h1, binding.drop_qkv, seeds_qkv[0])
-                    if inplace_h1
-                    else stateless_dropout(h1, binding.drop_qkv, seeds_qkv[0])
-                )
-            h_qkv = torch.mm(h1_d, lc.a_qkv_cat.t())
-            r_q = lc.a_q.shape[0]
-            r_k = lc.a_k.shape[0]
-            h_q = h_qkv[:, :r_q]
-            h_k = h_qkv[:, r_q : r_q + r_k]
-            h_v = h_qkv[:, r_q + r_k :]
-        else:
-            assert h1 is not None
-            h_q, h_k, h_v = fused_masked_lora_a_fwd(
-                h1, (lc.a_q, lc.a_k, lc.a_v), drop_p=binding.drop_qkv, seeds=seeds_qkv
-            )
-            h_qkv = _concat_contiguous_h(h_q, h_k, h_v)
-        pack_nvfp4_tail_slice(h_qkv, h1_q, h1_sf, h1_sg, k_base=hidden, r_pad=nvfp4_qkvg_tail)
-        qkvg = nvfp4_frozen_prequant_mm_slice(h1_q, h1_sf, h1_sg, nf_qkvg, dtype=binding.w_qkvg.dtype, out=out)
-        return qkvg, h_q, h_k, h_v
-    if h1_fp8 is not None and binding.fp8 is not None and len(h1_fp8) == 3 and binding.fp8.nvfp4_fwd_qkvg is not None:
-        qkvg = nvfp4_frozen_prequant_mm_slice(
-            h1_fp8[0], h1_fp8[1], h1_fp8[2], binding.fp8.nvfp4_fwd_qkvg, dtype=binding.w_qkvg.dtype, out=out
-        )
-    elif h1_fp8 is not None and binding.fp8 is not None and binding.fp8.qkvg is not None:
+    if h1_fp8 is not None and binding.fp8 is not None and binding.fp8.qkvg is not None:
         qkvg = _prequant_mm_nt(h1_fp8, binding.fp8.qkvg, out=out)
     else:
         assert h1 is not None
@@ -2725,7 +2692,6 @@ def _in_norm_qkv_rope_fwd(
         if (
             h1 is not None
             and h1_fp8 is not None
-            and not (len(h1_fp8) == 3 and binding.fp8 is not None and binding.fp8.nvfp4_fwd_qkvg is not None)
             and _can_producer_fp8(binding, x_2d.shape[0], x_2d.shape[1], "qkvg", x_2d.device, x_2d.dtype) is None
         ):
             h1_fp8 = None
@@ -2736,18 +2702,6 @@ def _in_norm_qkv_rope_fwd(
             x_2d, binding.w_in, binding.eps_in, out=(fwd_arena.h1 if fwd_arena is not None else None),
             drop_out=h1_drop_pre, drop_p=(binding.drop_qkv if use_h1_dual else 0.0), drop_seed=seeds_qkv[0],
         )
-    if (
-        binding.fp8 is not None
-        and binding.fp8.calib_qkvg_box is not None
-        and not (x_2d.is_cuda and torch.cuda.is_current_stream_capturing())
-    ):
-        src_h1 = h1 if h1 is not None else h1_drop_pre
-        if src_h1 is not None:
-            scale_adj = (1.0 - binding.drop_qkv) if (src_h1 is h1_drop_pre and binding.drop_qkv > 0.0) else 1.0
-            cur_am = src_h1.detach().abs().amax(dim=0).float() * scale_adj
-            qbox = binding.fp8.calib_qkvg_box
-            qbox[0] = cur_am if qbox[0] is None else torch.maximum(qbox[0], cur_am)
-            qbox[1] = lora_optim_epoch()
     qkvg, h_q, h_k, h_v = _qkv_lora_forward(
         h1, binding, q_cols, k_cols, seeds_qkv=seeds_qkv, inplace_h1=not use_h1_dual,
         h1_dropped=h1_drop_pre, h1_fp8=h1_fp8, out=(fwd_arena.qkvg if fwd_arena is not None else None),
@@ -3048,17 +3002,6 @@ def _post_attn_pre_ff_norm_fwd(
             fp8_1x128_out=(h2_fp8 if h2_fp8_kind == "deepgemm" else None),
             fp8_1x128_tile_rows=h2_fp8_tile_rows,
         )
-    if (
-        binding.fp8 is not None
-        and binding.fp8.calib_gu_box is not None
-        and h2 is not None
-        and not (h2.is_cuda and torch.cuda.is_current_stream_capturing())
-    ):
-        scale_adj = (1.0 - binding.drop_gu) if (use_h2_dual and binding.drop_gu > 0.0) else 1.0
-        cur_am = h2.detach().abs().amax(dim=0).float() * scale_adj
-        box = binding.fp8.calib_gu_box
-        box[0] = cur_am if box[0] is None else torch.maximum(box[0], cur_am)
-        box[1] = lora_optim_epoch()
     return (
         x_mid, h2, (h2_in if use_gu_aug else h2), h2_drop_buf, h2_drop_tiled, h2_dual_buf, h2_fp8,
         use_gu_aug, arena_gu_ok, use_h2_dual, rstd_post_attn, rstd_pre_ff,
@@ -3094,45 +3037,6 @@ def _post_ff_norm_fwd(
             and fwd_arena.h1_drop_disjoint_from_ydown and not fwd_arena.y_down_disjoint
         )
         next_h1_drop = fwd_arena.h1_drop if next_use_h1_dual else None
-        next_nvfp4_qkvg = next_in_norm[7] if len(next_in_norm) > 7 else None
-        next_nvfp4_tail = int(next_in_norm[8]) if len(next_in_norm) > 8 else 0
-        if (
-            next_nvfp4_qkvg is not None
-            and x_mid.dtype == torch.bfloat16
-            and x_mid.shape[1] % 512 == 0
-        ):
-            nvfp4_h1_plan = prepare_nvfp4_delayed_prequant(
-                next_nvfp4_qkvg,
-                x_mid.shape[0],
-                device=x_mid.device,
-                check_bwd_role=False,
-                headroom=NVFP4_FWD_DELAYED_HEADROOM,
-                pack_tail=(next_nvfp4_tail > 0),
-            )
-            if nvfp4_h1_plan is not None:
-                h1_out_dst = next_h1_drop if next_use_h1_dual else fwd_arena.h1
-                x_out, rstd_post_ff, rstd_in_next = fused_post_norm_res_pre_norm_nvfp4_fwd(
-                    x_mid,
-                    y_down,
-                    binding.w_post_ff,
-                    binding.eps_post_ff,
-                    next_w_in,
-                    next_eps_in,
-                    plan=nvfp4_h1_plan,
-                    inv_sq=next_nvfp4_qkvg.inv_sq,
-                    h_next_drop_out=h1_out_dst,
-                    drop_p=(next_drop_qkv if next_use_h1_dual else 0.0),
-                    drop_seed=(next_seed_q if next_use_h1_dual else 0),
-                )
-                if nvfp4_h1_plan.advance_step:
-                    next_nvfp4_qkvg.slot.ring_step += 1
-                fwd_arena.prefetched_h1 = (
-                    (None if next_use_h1_dual else h1_out_dst),
-                    (h1_out_dst if next_use_h1_dual else None),
-                    rstd_in_next,
-                    (nvfp4_h1_plan.out_q, nvfp4_h1_plan.out_sf, nvfp4_h1_plan.s_glob_buf),
-                )
-                return x_out, rstd_post_ff
         if (
             next_use_h1_dual
             and (next_fp8_kind == "mxfp8" or (next_fp8_kind == "deepgemm" and x_mid.shape[0] <= 2048))
@@ -4761,6 +4665,7 @@ def _restore_vision_submodules(composite: nn.Module, target_device: torch.device
     mods = _offloadable_vision_submodules(composite)
     if mods is not None:
         for mod in mods:
+            restore_module_bf16_shadow(mod)
             mod.to(target_device)
     setattr(composite, _VISION_OFFLOAD_ATTR, None)
 
@@ -4787,7 +4692,9 @@ def _offload_unused_vision_submodules(composite: nn.Module) -> bool:
     if src_device is None:
         return False
     for mod in mods:
-        mod.to("cpu", non_blocking=False)
+        mod_params = tuple(mod.parameters())
+        if not mod_params or not offload_module_bf16_shadow(mod, mod_params):
+            mod.to("cpu", non_blocking=False)
     setattr(composite, _VISION_OFFLOAD_ATTR, src_device)
     tower = composite.vision_tower
     if getattr(composite, _VISION_HOOK_ATTR, None) is None:
@@ -4837,15 +4744,29 @@ def _build_composite_model_forward(original):
                 if self.training and input_ids.is_cuda:
                     n_tok = int(input_ids.numel())
                     large_vram = torch.cuda.get_device_properties(input_ids.device).total_memory >= _LARGE_VRAM_BYTES
-                    if n_tok >= 32768 or (n_tok >= 16384 and not large_vram):
+                    if n_tok >= 16384 and not large_vram:
                         had_emb = hasattr(embed_layer, "_halo_host_embedding_state")
                         if maybe_offload_frozen_embedding(embed_layer) and not had_emb:
                             freed_static = True
                 if freed_static and input_ids.is_cuda:
                     torch.cuda.empty_cache()
-                # Avoid upstream boolean-index assignment (syncing nonzero on CUDA) on text-only rows.
-                multimodal_mask = (input_ids == self.config.image_token_id) | (input_ids == self.config.video_token_id)
-                inputs_embeds = embed_layer(input_ids.masked_fill(multimodal_mask, 0))
+                # Skip upstream boolean-index assignment and GPU masked_fill on text-only rows, keeping CPU IDs valid.
+                img_id = self.config.image_token_id
+                vid_id = self.config.video_token_id
+                ids_cpu = lookup_staged_cpu_input_ids(input_ids)
+                if ids_cpu is not None:
+                    mm_cpu = (ids_cpu == img_id) | (ids_cpu == vid_id)
+                    if bool(mm_cpu.any().item()):
+                        multimodal_mask = (input_ids == img_id) | (input_ids == vid_id)
+                        masked_gpu = input_ids.masked_fill(multimodal_mask, 0)
+                        stage_cpu_input_ids(masked_gpu, ids_cpu.masked_fill(mm_cpu, 0).view(input_ids.shape))
+                        embed_in = masked_gpu
+                    else:
+                        embed_in = input_ids
+                else:
+                    multimodal_mask = (input_ids == img_id) | (input_ids == vid_id)
+                    embed_in = input_ids.masked_fill(multimodal_mask, 0)
+                inputs_embeds = embed_layer(embed_in)
                 input_ids = None
                 lm = getattr(self, "language_model", None)
                 embed_w = getattr(embed_layer, "weight", None)
@@ -5457,23 +5378,10 @@ def _static_bwd_layer(
         _dispatch_dw(lambda: _acc_da_qkv(h1_drop), dh_qkv, h1_drop)
         if needs_dx:
             d_h1 = d_h1_pre if d_h1_pre is not None else _qkvg_bwd_dx()
-            if (is_bw or tokens >= 2048) and binding.drop_qkv > 0.0:
-                tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
-                dx_in = centered_rmsnorm_bwd_dx(
-                    d_h1,
-                    save.x_in,
-                    binding.w_in,
-                    save.rstd_in,
-                    add_to=d_x_mid,
-                    dy_add=tmp_h1,
-                    dy_add_drop_p=binding.drop_qkv,
-                    dy_add_seed=seed_qkv,
-                ).view(batch, seq_len, hidden)
-            else:
-                _add_dropped_mm_(d_h1, dh_qkv, lc.a_qkv_cat, binding.drop_qkv, seed_qkv)
-                dx_in = centered_rmsnorm_bwd_dx(
-                    d_h1, save.x_in, binding.w_in, save.rstd_in, add_to=d_x_mid
-                ).view(batch, seq_len, hidden)
+            _add_dropped_mm_(d_h1, dh_qkv, lc.a_qkv_cat, binding.drop_qkv, seed_qkv)
+            dx_in = centered_rmsnorm_bwd_dx(
+                d_h1, save.x_in, binding.w_in, save.rstd_in, add_to=d_x_mid
+            ).view(batch, seq_len, hidden)
 
     if dw_stream is not None and overlap_mode == "all":
         ev_layer_done = torch.cuda.Event()
@@ -5621,7 +5529,7 @@ class _WholeModelPreludeState:
             b_cached = ld.get(_BINDING_CACHE_ATTR)
             if b_cached is None:
                 return None
-            _, c_mods, c_projs, c_adapter, _, _, _ = b_cached
+            _, c_mods, c_projs, c_adapter, _, _, _, _ = b_cached
             shadow = ld.get(_FP8_SHADOW_ATTR)
             fp8_cached = ld.get(_FP8_PACK_ATTR)
             _add_id(ld, _FP8_SHADOW_ATTR, shadow)
@@ -5791,8 +5699,9 @@ def _build_prelude_plan_sig(
     tokens: int,
     align_safe: bool,
     single_gpu: bool,
+    need_b_gu_scaled_view: bool = True,
 ) -> tuple:
-    """Build the whole-model prelude cache key capturing all precision, role, calibration, and alignment knobs."""
+    """Build the whole-model prelude cache key capturing all precision, role, and alignment knobs."""
     return (
         precision_plan.fp8_mode,
         precision_plan.fp8_backend,
@@ -5801,20 +5710,19 @@ def _build_prelude_plan_sig(
         precision_plan.nvfp4_fwd_mode,
         nvfp4_fwd_role_layers("gu", num_layers),
         nvfp4_fwd_role_layers("down", num_layers),
-        nvfp4_fwd_role_layers("qkvg", num_layers),
         precision_plan.mxfp8_w_aug,
         precision_plan.nvfp4_w_aug,
         precision_plan.nvfp4_w_bwd_aug,
         precision_plan.use_1k_deepgemm_sub,
         precision_plan.int4_gu,
         tuple(sorted(precision_plan.bf16_fwd_roles)),
-        nvfp4_fwd_calib_sq_mode(),
         nvfp4_weight_pack_mode(),
         tokens >= precision_plan.fp8_min_m,
         tokens <= 8192,
         tokens >= 32768,
         align_safe,
         single_gpu,
+        bool(need_b_gu_scaled_view),
         env_flag("HALO_MUSE_GLIMMER_FROZEN_FP8_OFFLOAD_BASE", True),
         frozen_fp8_reconstruct_bwd_mode(),
     )
@@ -5955,12 +5863,23 @@ def _build_text_model_forward(original):
             or (precision_plan.nvfp4_fwd_mode != "off")
         )
         align_safe = (not align16_req) or ((tokens % 16 == 0) and (tail_rows % 16 == 0))
+        need_b_gu_scaled_view_hint = not (
+            fp8_all_active
+            and cur_fp8_be == "mxfp8"
+            and cur_w_aug
+            and (cur_nvfp4_fwd == "off" or cur_nvfp4_w_aug)
+            and "gu" not in cur_bf16_fwd_roles
+            and precision_plan.nvfp4_uses("gu")
+            and cur_nvfp4_w_bwd_aug
+            and align_safe
+        )
         prelude_plan_sig = _build_prelude_plan_sig(
             precision_plan,
             num_layers=len(layers),
             tokens=tokens,
             align_safe=align_safe,
             single_gpu=single_gpu,
+            need_b_gu_scaled_view=need_b_gu_scaled_view_hint,
         )
         prelude_cache: _WholeModelPreludeState | None = (
             getattr(self, "_halo_prelude_cache", None)
@@ -6010,6 +5929,7 @@ def _build_text_model_forward(original):
                     fp8_mode_hint=fp8_mode,
                     use_gu_aug_hint=use_gu_aug_hint,
                     use_o_aug_hint=use_o_aug_hint,
+                    need_b_gu_scaled_view_hint=need_b_gu_scaled_view_hint,
                 )
                 if binding is None:
                     return _fallback(f"layer {idx}: {reason}", embeds=hidden_states)
@@ -6160,11 +6080,7 @@ def _build_text_model_forward(original):
             )
             if not prelude_hit and env_flag("HALO_MUSE_GLIMMER_PRELUDE_CACHE", True):
                 post_shadows = any(has_bf16_shadow(lyr) for lyr in layers)
-                calib_pending = any(
-                    b.fp8 is not None and (b.fp8.calib_gu_box is not None or b.fp8.calib_qkvg_box is not None)
-                    for b in bindings
-                )
-                if not (cur_fp8_mode == "off" and post_shadows) and not calib_pending:
+                if not (cur_fp8_mode == "off" and post_shadows):
                     static_sig = (
                         layer_weight_sig
                         if all(b.lora_cache.w_o_aug is None and b.lora_cache.w_gu_aug is None for b in bindings)
@@ -6257,6 +6173,14 @@ def _build_text_model_forward(original):
         req_mlp_tile = mlp_tile_tokens_pref(default_tile=(16384 if blackwell else _MLP_TILE_TOKENS))
         mlp_tile = _MLP_TILE_TOKENS
 
+        vocab_size = int(getattr(self.config, "vocab_size", 202048))
+        prefer_mxfp8_ce = (
+            precision_plan.fp8_backend == "mxfp8"
+            and precision_plan.ce_mode in ("fp8", "fp8_bwd")
+            and vocab_size >= 32
+            and vocab_size % 32 == 0
+        )
+
         def activation_budget(tile_rows: int) -> int:
             return _available_activation_bytes(
                 hidden_states.device,
@@ -6265,10 +6189,11 @@ def _build_text_model_forward(original):
                 q_dim=q_dim,
                 kv_dim=kv_dim,
                 inter_dim=b0.inter_dim,
-                vocab_size=int(getattr(self.config, "vocab_size", 202048)),
+                vocab_size=vocab_size,
                 element_size=hidden_states.element_size(),
                 compact_margin=compact_margin,
                 tile_rows=tile_rows,
+                prefer_mxfp8_chunk=prefer_mxfp8_ce,
             )
 
         def allocate_arena(tile_rows: int) -> _ForwardTransientArena | None:
@@ -6834,10 +6759,6 @@ def _build_text_model_forward(original):
             and tokens >= 1024
             and tokens <= static_graph_max_tokens(hidden_states.device)
             and _shared_lora_dropout_enabled()
-            and not any(
-                b.fp8 is not None and (b.fp8.calib_gu_box is not None or b.fp8.calib_qkvg_box is not None)
-                for b in bindings
-            )
             and all(
                 b.lora_g.a.shape[0] == b.lora_u.a.shape[0]
                 and b.lora_g.scaling == b.lora_u.scaling
@@ -6875,15 +6796,8 @@ def _build_text_model_forward(original):
                                 nb = bindings[li + 1]
                                 n_pfp8 = _can_producer_fp8(nb, tokens, hidden, "qkvg", cur.device, cur.dtype)
                                 n_qtail = _mxfp8_aug_tail(nb.fp8, "qkvg", tokens) if n_pfp8 == "mxfp8" else 0
-                                n_nvq = (
-                                    nb.fp8.nvfp4_fwd_qkvg
-                                    if (nb.fp8 is not None and nb.fp8.mode == "all")
-                                    else None
-                                )
-                                n_nvqt = _nvfp4_aug_tail(nb.fp8, "qkvg", tokens) if n_nvq is not None else 0
                                 nxt = (
-                                    nb.w_in, nb.eps_in, seeds_dev[li + 1, 0], nb.drop_qkv, True,
-                                    n_pfp8, n_qtail, n_nvq, n_nvqt,
+                                    nb.w_in, nb.eps_in, seeds_dev[li + 1, 0], nb.drop_qkv, True, n_pfp8, n_qtail
                                 )
                             else:
                                 nxt = None
@@ -6964,11 +6878,8 @@ def _build_text_model_forward(original):
                 ns = seeds[i + 1]
                 n_pfp8 = _can_producer_fp8(nb, tokens, hidden, "qkvg", hidden_states.device, hidden_states.dtype)
                 n_qtail = _mxfp8_aug_tail(nb.fp8, "qkvg", tokens) if n_pfp8 == "mxfp8" else 0
-                n_nvq = nb.fp8.nvfp4_fwd_qkvg if (nb.fp8 is not None and nb.fp8.mode == "all") else None
-                n_nvqt = _nvfp4_aug_tail(nb.fp8, "qkvg", tokens) if n_nvq is not None else 0
                 next_in_norm = (
-                    nb.w_in, nb.eps_in, ns[0], nb.drop_qkv, ns[0] == ns[1] == ns[2],
-                    n_pfp8, n_qtail, n_nvq, n_nvqt,
+                    nb.w_in, nb.eps_in, ns[0], nb.drop_qkv, ns[0] == ns[1] == ns[2], n_pfp8, n_qtail
                 )
             else:
                 next_in_norm = None
@@ -7041,18 +6952,18 @@ def _warm_muse_glimmer(model: nn.Module) -> None:
         model_qualified=True,
         single_gpu=single_gpu,
     )
-    warm_muse_glimmer_kernels(
-        w_q.device,
-        w_q.dtype,
-        layer0.input_layernorm.weight.dtype,
-        layer0.hidden_size,
-        q_mod.out_features // head_dim,
-        k_mod.out_features // head_dim,
-        head_dim,
-        gate_mod.out_features,
-        lora_rank=lora_rank,
-        precision_plan=warm_plan,
-    )
+    if not single_gpu:
+        warm_muse_glimmer_kernels(
+            w_q.device,
+            w_q.dtype,
+            layer0.input_layernorm.weight.dtype,
+            layer0.hidden_size,
+            q_mod.out_features // head_dim,
+            k_mod.out_features // head_dim,
+            head_dim,
+            gate_mod.out_features,
+            lora_rank=lora_rank,
+        )
     final_norm = getattr(backbone, "norm", None)
     if final_norm is not None and not _has_hooks(final_norm):
         dummy_x = torch.zeros((1, 1, layer0.hidden_size), device=w_q.device, dtype=w_q.dtype)

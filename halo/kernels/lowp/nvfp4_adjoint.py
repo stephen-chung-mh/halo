@@ -40,7 +40,7 @@ _VALID_MODES = {
 }
 _FWD_VALID_MODES = {
     "gu_prefix": frozenset({"gu"}),
-    "mlp_prefix": frozenset({"gu", "down", "qkvg"}),
+    "mlp_prefix": frozenset({"gu", "down"}),
 }
 
 _MSE_ALPHAS = (0.72, 0.80, 0.88, 0.94, 1.00)
@@ -116,16 +116,6 @@ def nvfp4_weight_pack_mode() -> str:
     return "prod5" if raw == "prod5" else "bi8"
 
 
-def nvfp4_fwd_calib_sq_mode() -> str:
-    """Normalized ``HALO_NVFP4_FWD_CALIB_SQ`` mode: ``'off'`` (norm SQ), ``'none'`` (no SQ), or ``'step1'`` (online SQ)."""
-    raw = (env_str("HALO_NVFP4_FWD_CALIB_SQ", "off") or "off").strip().lower()
-    if raw in ("1", "true", "on", "yes", "step1", "online"):
-        return "step1"
-    if raw in ("none", "nosq", "disable"):
-        return "none"
-    return "off"
-
-
 def nvfp4_fwd_prefix_layers(num_layers: int) -> int:
     """Early-depth prefix layer count (~30.8% of depth, e.g. 16 of 52 layers) for depth-selective forward NVFP4."""
     if num_layers <= 0:
@@ -152,7 +142,7 @@ def nvfp4_w_bwd_aug_enabled() -> bool:
 
 
 def nvfp4_fwd_role_layers(role: str, num_layers: int) -> int:
-    """Role-specific forward NVFP4 prefix layer count (defaults to :func:`nvfp4_fwd_prefix_layers`; ``qkvg`` defaults 0)."""
+    """Role-specific forward NVFP4 prefix layer count (defaults to :func:`nvfp4_fwd_prefix_layers`)."""
     if num_layers <= 0:
         return 0
     if role == "gu":
@@ -163,9 +153,6 @@ def nvfp4_fwd_role_layers(role: str, num_layers: int) -> int:
         ov = env_int("HALO_NVFP4_FWD_DOWN_LAYERS", -1)
         if ov >= 0:
             return min(num_layers, ov)
-    elif role == "qkvg":
-        ov = env_int("HALO_NVFP4_FWD_QKVG_LAYERS", 0)
-        return max(0, min(num_layers, ov))
     return nvfp4_fwd_prefix_layers(num_layers)
 
 
@@ -1094,13 +1081,12 @@ def pack_nvfp4_fwd_weight(
     *,
     norm_weight: torch.Tensor | None = None,
     norm_add_one: bool = True,
-    act_amax: torch.Tensor | None = None,
     k_aug_tail: int = 0,
 ) -> PackedNvfp4Weight | None:
     """Pack eligible ``[N, K]`` frozen BF16 weight for forward ``x @ W^T`` NVFP4 execution.
 
     Applies data-free spherical energy conservation ``g_glob = ||W||_F / ||W_hat||_F`` folded into ``global_scale``,
-    and SmoothQuant scaling from either observed per-channel ``act_amax`` (median-normalized) or static ``norm_weight``.
+    and data-free SmoothQuant scaling from static ``norm_weight`` when provided.
     When ``k_aug_tail > 0``, reserves ``k_aug_tail`` disjoint 64-aligned border columns for bi-scaled LoRA-B fusion.
     """
     if (
@@ -1116,14 +1102,7 @@ def pack_nvfp4_fwd_weight(
     if k_aug_tail < 0 or k_aug_tail % 64 != 0 or (k_aug_tail > 0 and k_dim % 64 != 0):
         k_aug_tail = 0
     inv_sq: torch.Tensor | None = None
-    if act_amax is not None and act_amax.numel() == k_dim:
-        w_amax = weight_nk.abs().amax(dim=0).float().clamp(min=1e-4)
-        x_amax = act_amax.detach().float().to(weight_nk.device).clamp(min=1e-3)
-        sq = (x_amax.sqrt() / w_amax.sqrt()).clamp(0.05, 20.0)
-        sq = (sq / sq.median().clamp(min=1e-6)).clamp(0.05, 20.0)
-        w_kn = (weight_nk.float() * sq).to(weight_nk.dtype).t()
-        inv_sq = (1.0 / sq).to(weight_nk.dtype).contiguous()
-    elif norm_weight is not None and norm_weight.numel() == k_dim and nvfp4_fwd_calib_sq_mode() != "none":
+    if norm_weight is not None and norm_weight.numel() == k_dim:
         w_amax = weight_nk.abs().amax(dim=0).float().clamp(min=1e-6)
         n_raw = norm_weight.detach().float()
         n_scale = (1.0 + n_raw if norm_add_one else n_raw).abs().clamp(min=1e-4)

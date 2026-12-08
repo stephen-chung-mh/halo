@@ -1057,6 +1057,92 @@ def _is_eligible_weight(w: torch.Tensor, backend: str | None) -> bool:
     return n >= align and k >= align and (n % align == 0) and (k % align == 0)
 
 
+@triton.jit
+def _cast_1x32_mxfp8_swizzled_t_kernel(
+    w_ptr,
+    q_ptr,
+    sf_i32_ptr,
+    N,
+    K,
+    stride_wn,
+    stride_wk,
+    stride_qk,
+    N_SF_PAD: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    FLOOR: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    """Zero-temp single-pass transpose + 1x32 UE8M0 MXFP8 quantizer writing SWIZZLE_32_4_4 scales."""
+    pid_k = tl.program_id(0)
+    pid_g = tl.program_id(1)
+    k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_mask = k_offs < K
+    k64 = k_offs.to(tl.int64)
+    n_offs = pid_g * 128 + tl.arange(0, 128)
+    n_mask = n_offs < N
+    n64 = n_offs.to(tl.int64)
+
+    w_nk = tl.load(
+        w_ptr + n64[:, None] * stride_wn + k64[None, :] * stride_wk,
+        mask=n_mask[:, None] & k_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    x_2d = tl.trans(w_nk)
+    x_blk = tl.reshape(x_2d, (BLOCK_K, 4, 32))
+    exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(x_blk), axis=2), FLOOR, FMAX)
+    q_2d = tl.reshape((x_blk * inv[:, :, None]).to(tl.float8e4nv), (BLOCK_K, 128))
+    tl.store(q_ptr + k64[:, None] * stride_qk + n64[None, :], q_2d, mask=k_mask[:, None] & n_mask[None, :])
+
+    blk_n_starts = pid_g * 128 + tl.arange(0, 4) * 32
+    exp_u32 = tl.where((blk_n_starts < N)[None, :], (exp & 0xFF).to(tl.uint32), 0)
+    even, odd = tl.split(tl.reshape(exp_u32, (BLOCK_K, 2, 2)))
+    lo16, hi16 = tl.split(even | (odd << 8))
+    sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
+    m_tile = k_offs // 128
+    m_sub = (k_offs % 128) // 32
+    m_in32 = k_offs % 32
+    sf_i32_idx = (m_tile * (N_SF_PAD // 4) + pid_g) * 128 + m_in32 * 4 + m_sub
+    tl.store(sf_i32_ptr + sf_i32_idx, sf_word, mask=k_mask & (pid_g < (N_SF_PAD // 4)))
+
+
+def cast_1x32_mxfp8_swizzled_transposed(
+    weight: torch.Tensor,
+    *,
+    floor: float = 1e-12,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``weight.t()`` directly to ``[K, N]`` MXFP8 + SWIZZLE_32_4_4 scales with 0 B transpose temp."""
+    n, k = weight.shape
+    if not weight.is_cuda or n % 32 != 0 or k % 32 != 0:
+        return cast_1x32_mxfp8_swizzled(weight.t().contiguous(), floor=floor)
+    k_pad = ((k + 127) // 128) * 128
+    n_sf_pad = ((n // 32 + 3) // 4) * 4
+    q = torch.empty((k, n), device=weight.device, dtype=torch.float8_e4m3fn)
+    sf_u8 = torch.empty((k_pad, n_sf_pad), device=weight.device, dtype=torch.uint8)
+    if n_sf_pad != (n // 32):
+        sf_u8.zero_()
+    elif k_pad != k:
+        sf_u8[(k // 128) * 128 :].zero_()
+    if k == 0 or n == 0:
+        return q, sf_u8.view(torch.float8_e8m0fnu)
+    block_k = 64
+    grid = (triton.cdiv(k, block_k), triton.cdiv(n, 128))
+    _cast_1x32_mxfp8_swizzled_t_kernel[grid](
+        weight,
+        q,
+        sf_u8.view(torch.int32),
+        n,
+        k,
+        weight.stride(0),
+        weight.stride(1),
+        q.stride(0),
+        N_SF_PAD=n_sf_pad,
+        BLOCK_K=block_k,
+        FLOOR=floor,
+        FMAX=E4M3_MAX,
+        num_warps=4,
+    )
+    return q, sf_u8.view(torch.float8_e8m0fnu)
+
 def pack_frozen_weight_fp8(
     weight: torch.Tensor,
     *,
@@ -1081,7 +1167,7 @@ def pack_frozen_weight_fp8(
                 weight, floor=1e-12, k_pad_tail=tail_eff, zero_tail=(tail_eff > 0)
             )
         if need_bwd:
-            data_nn, sf_nn = cast_1x32_mxfp8_swizzled(weight.t().contiguous(), floor=1e-12)
+            data_nn, sf_nn = cast_1x32_mxfp8_swizzled_transposed(weight, floor=1e-12)
         return FrozenFP8Weight(
             backend="mxfp8",
             data_nt=data_nt,

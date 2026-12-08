@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import types
 import weakref
 
 import torch
 import torch.nn as nn
+from transformers.modeling_utils import PreTrainedModel
 
 from halo.env import env_flag
 from halo.runtime.ranks import get_global_world_size
@@ -21,9 +23,17 @@ logger = logging.getLogger(__name__)
 _HOST_EMBED_STATE_ATTR = "_halo_host_embedding_state"
 _HOST_EMBED_ORIG_ATTR = "_halo_host_embedding_orig_forward"
 _MIN_VOCAB_FOR_OFFLOAD = 65536
-_DEFAULT_HOT_ROWS = 16384
+_DEFAULT_HOT_ROWS = 32768
 _MAX_STAGED_CPU_IDS = 4
 _PIN_RING_SLOTS = 4
+_HF_MAKE_INPUTS_REQUIRE_GRADS_CODE: types.CodeType | None = next(
+    (
+        c
+        for c in PreTrainedModel.enable_input_require_grads.__code__.co_consts
+        if isinstance(c, types.CodeType) and c.co_name == "make_inputs_require_grads"
+    ),
+    None,
+)
 _staged_cpu_input_ids: list[
     tuple[weakref.ref[torch.Tensor], int, tuple[int, ...], tuple[int, ...], int, torch.Tensor, int]
 ] = []
@@ -84,17 +94,31 @@ def _lookup_staged_cpu_input_ids(gpu_ids: torch.Tensor) -> torch.Tensor | None:
     return None
 
 
+lookup_staged_cpu_input_ids = _lookup_staged_cpu_input_ids
+
+
 def host_embedding_offload_enabled() -> bool:
     return env_flag("HALO_HOST_EMBEDDING_OFFLOAD", True)
 
 
+def _is_hf_make_inputs_require_grads_hook(hook: object) -> bool:
+    """True strictly for the exact unspoofable HuggingFace ``make_inputs_require_grads`` forward hook."""
+    code = getattr(hook, "__code__", None)
+    ref = _HF_MAKE_INPUTS_REQUIRE_GRADS_CODE
+    return code is not None and ref is not None and code is ref
+
+
 def _has_hooks(module: nn.Module) -> bool:
-    return bool(
-        getattr(module, "_forward_hooks", None)
-        or getattr(module, "_forward_pre_hooks", None)
+    if (
+        getattr(module, "_forward_pre_hooks", None)
         or getattr(module, "_backward_hooks", None)
         or getattr(module, "_backward_pre_hooks", None)
-    )
+    ):
+        return True
+    fwd_hooks = getattr(module, "_forward_hooks", None)
+    if not fwd_hooks:
+        return False
+    return not all(_is_hf_make_inputs_require_grads_hook(h) for h in fwd_hooks.values())
 
 
 def _weight_state_key(w: torch.Tensor) -> tuple[int, int | None, torch.dtype, tuple[int, ...]]:
@@ -271,36 +295,53 @@ def maybe_offload_frozen_embedding(
         cold_pos_cpu = (ids_cpu >= cur_hot_k).nonzero(as_tuple=False).squeeze(-1)
         n_cold = int(cold_pos_cpu.numel())
         if n_cold > 0:
-            pin_ring: list[tuple[torch.Tensor, torch.Tensor, torch.cuda.Event]] = state.setdefault("pin_ring", [])
-            chosen = next((idx for idx, (_, _, ev) in enumerate(pin_ring) if ev.query()), None)
+            cold_tok_cpu = ids_cpu.index_select(0, cold_pos_cpu)
+            uniq_tok_cpu, inv_cpu = torch.unique(cold_tok_cpu, sorted=False, return_inverse=True)
+            n_uniq = int(uniq_tok_cpu.numel())
+            pin_ring: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.cuda.Event]] = state.setdefault(
+                "pin_ring", []
+            )
+            chosen = next((idx for idx, (_, _, _, ev) in enumerate(pin_ring) if ev.query()), None)
             if chosen is None:
                 if len(pin_ring) < _PIN_RING_SLOTS:
-                    alloc_rows = max(n_cold, 4096)
+                    alloc_u = max(n_uniq, 2048)
+                    alloc_c = max(n_cold, 4096)
                     pin_ring.append(
                         (
-                            torch.empty((alloc_rows, cur_hidden), dtype=cur_dtype, pin_memory=True),
-                            torch.empty((alloc_rows,), dtype=torch.long, pin_memory=True),
+                            torch.empty((alloc_u, cur_hidden), dtype=cur_dtype, pin_memory=True),
+                            torch.empty((alloc_c,), dtype=torch.long, pin_memory=True),
+                            torch.empty((alloc_c,), dtype=torch.long, pin_memory=True),
                             torch.cuda.Event(),
                         )
                     )
                     chosen = len(pin_ring) - 1
                 else:
                     chosen = 0
-                    pin_ring[0][2].synchronize()
-            pin_emb, pin_pos, done_ev = pin_ring[chosen]
-            if pin_emb.shape[0] < n_cold or pin_emb.shape[1] != cur_hidden or pin_emb.dtype != cur_dtype:
-                alloc_rows = max(n_cold, pin_emb.shape[0] * 2, 4096)
-                pin_emb = torch.empty((alloc_rows, cur_hidden), dtype=cur_dtype, pin_memory=True)
-                pin_pos = torch.empty((alloc_rows,), dtype=torch.long, pin_memory=True)
-                pin_ring[chosen] = (pin_emb, pin_pos, done_ev)
-            cold_tok_cpu = ids_cpu.index_select(0, cold_pos_cpu)
-            cold_slice = pin_emb[:n_cold]
+                    pin_ring[0][3].synchronize()
+            pin_emb, pin_pos, pin_inv, done_ev = pin_ring[chosen]
+            if (
+                pin_emb.shape[0] < n_uniq
+                or pin_emb.shape[1] != cur_hidden
+                or pin_emb.dtype != cur_dtype
+                or pin_pos.shape[0] < n_cold
+                or pin_inv.shape[0] < n_cold
+            ):
+                alloc_u = max(n_uniq, pin_emb.shape[0] * 2, 2048)
+                alloc_c = max(n_cold, pin_pos.shape[0] * 2, 4096)
+                pin_emb = torch.empty((alloc_u, cur_hidden), dtype=cur_dtype, pin_memory=True)
+                pin_pos = torch.empty((alloc_c,), dtype=torch.long, pin_memory=True)
+                pin_inv = torch.empty((alloc_c,), dtype=torch.long, pin_memory=True)
+                pin_ring[chosen] = (pin_emb, pin_pos, pin_inv, done_ev)
+            cold_uniq_slice = pin_emb[:n_uniq]
             cold_pos_slice = pin_pos[:n_cold]
-            torch.index_select(w.data, 0, cold_tok_cpu, out=cold_slice)
+            cold_inv_slice = pin_inv[:n_cold]
+            torch.index_select(w.data, 0, uniq_tok_cpu, out=cold_uniq_slice)
             cold_pos_slice.copy_(cold_pos_cpu)
+            cold_inv_slice.copy_(inv_cpu)
             cold_pos_gpu = cold_pos_slice.to(device, non_blocking=True)
-            cold_emb_gpu = cold_slice.to(device, non_blocking=True)
-            out_2d.index_copy_(0, cold_pos_gpu, cold_emb_gpu)
+            cold_inv_gpu = cold_inv_slice.to(device, non_blocking=True)
+            cold_uniq_gpu = cold_uniq_slice.to(device, non_blocking=True)
+            out_2d.index_copy_(0, cold_pos_gpu, cold_uniq_gpu.index_select(0, cold_inv_gpu))
             done_ev.record(torch.cuda.current_stream(device))
             if chosen != len(pin_ring) - 1:
                 pin_ring.append(pin_ring.pop(chosen))

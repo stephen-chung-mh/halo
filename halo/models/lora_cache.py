@@ -17,6 +17,7 @@ from halo.kernels.lora_epilogues import (
     launch_pack_transpose_2d,
     launch_pack_w_aug_2d,
 )
+from halo.models.frozen_weight_shadow import ORIGIN_ATTR, preserve_checkpoint_origin
 
 _LORA_CACHE_ATTR = "_halo_lora_compute_cache"
 _GET_TENSOR_VER = attrgetter("_version")
@@ -193,11 +194,13 @@ def _pack_frozen_group(
                 weights[0].untyped_storage(), offset, (total, in_dim)
             )
             return packed, None
+    prev_origins = [(getattr(lin.weight, ORIGIN_ATTR, None), int(lin.weight._version)) for lin in linears]
     packed = torch.cat([w.detach() for w in weights], dim=0).contiguous()
     row = 0
-    for lin in linears:
+    for lin, (prev_origin, prev_ver) in zip(linears, prev_origins, strict=True):
         rows = lin.weight.shape[0]
         lin.weight.data = packed[row : row + rows]
+        preserve_checkpoint_origin(lin.weight, prev_origin, prev_ver)
         row += rows
     return packed, None
 
@@ -211,6 +214,7 @@ def _resolve_lora_cache(
     w_o_aug: torch.Tensor | None = None,
     inter_dim: int = 0,
     q_dim: int = 0,
+    need_b_gu_scaled_view: bool = True,
 ) -> _LoraComputeCache:
     """Return zero-copy views for same-dtype LoRA params (0 extra VRAM/copies on bf16 AdamWBF16), pre-allocated cast
     buffers only for mismatched-dtype master weights, and step-cached horizontal ``A``, ``K/V``, and ``W_aug`` slabs."""
@@ -219,7 +223,15 @@ def _resolve_lora_cache(
     aug_ptr = w_gu_aug.data_ptr() if w_gu_aug is not None else 0
     o_aug_ptr = w_o_aug.data_ptr() if w_o_aug is not None else 0
     scales_key = (lg.scaling, lu.scaling, lo.scaling)
-    key = (dtype, lq.a.device, aug_ptr, o_aug_ptr, scales_key, tuple((p.data_ptr(), p.shape, p.dtype) for p in params))
+    key = (
+        dtype,
+        lq.a.device,
+        aug_ptr,
+        o_aug_ptr,
+        bool(need_b_gu_scaled_view),
+        scales_key,
+        tuple((p.data_ptr(), p.shape, p.dtype) for p in params),
+    )
     cached = getattr(layer, _LORA_CACHE_ATTR, None)
     if cached is not None and cached.key == key:
         return cached
@@ -302,7 +314,7 @@ def _resolve_lora_cache(
                 (inter_dim * row_stride + r_g, row_stride, 1),
                 storage_offset=w_gu_aug.storage_offset() + hidden,
             )
-    elif device.type == "cuda" and r_g == r_u and b_g.shape == b_u.shape:
+    elif need_b_gu_scaled_view and device.type == "cuda" and r_g == r_u and b_g.shape == b_u.shape:
         b_gu_scaled_view = torch.empty((2, inter_dim, r_g), device=device, dtype=dtype)
         cat_dsts_l.extend((b_gu_scaled_view[0], b_gu_scaled_view[1]))
         cat_srcs_l.extend((b_g, b_u))

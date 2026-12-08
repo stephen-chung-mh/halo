@@ -512,9 +512,12 @@ def _prefix_liveness_workspace_bytes(
     element_size: int,
     device: torch.device | None = None,
     tile_rows: int = _MLP_TILE_TOKENS,
+    prefer_mxfp8_chunk: bool = False,
 ) -> int:
     """Peak transient scratch across time-disjoint CE, attention-backward, and tiled-MLP-backward phases."""
-    ce_rows = _chunk_rows(tokens, vocab_size, total_tokens=tokens, device=device)
+    ce_rows = _chunk_rows(
+        tokens, vocab_size, total_tokens=tokens, device=device, prefer_mxfp8_chunk=prefer_mxfp8_chunk
+    )
     ce_scratch = ce_rows * vocab_size * element_size + 2 * tokens * hidden_size * element_size
     attn_bwd_scratch = tokens * (5 * q_dim + 2 * kv_dim) * element_size
     # With in-place d_h2=d_y_down and deferred terminal x_mid, peak tiled MLP holds tile d_sw+d_gu plus 2 hidden slabs.
@@ -536,6 +539,7 @@ def _available_activation_bytes(
     element_size: int,
     compact_margin: bool = False,
     tile_rows: int = _MLP_TILE_TOKENS,
+    prefer_mxfp8_chunk: bool = False,
 ) -> int:
     if device.type != "cuda":
         return 1 << 60
@@ -551,6 +555,7 @@ def _available_activation_bytes(
         element_size=element_size,
         device=device,
         tile_rows=tile_rows,
+        prefer_mxfp8_chunk=prefer_mxfp8_chunk,
     )
     if compact_margin:
         base_margin = max(_COMPACT_MIN_HEADROOM_BYTES, int(total * _COMPACT_HEADROOM_FRACTION))

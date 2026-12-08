@@ -164,9 +164,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_NVFP4_FWD_PREFIX_LAYERS` | `-1` (auto) | Optional override for the number of early prefix layers using forward NVFP4 (`-1` derives ~30.8% prefix depth automatically). |
 | `HALO_NVFP4_FWD_GU_LAYERS` | `-1` (auto) | Optional per-role forward NVFP4 prefix-layer depth override for `gate_up` (`-1` inherits `HALO_NVFP4_FWD_PREFIX_LAYERS`). |
 | `HALO_NVFP4_FWD_DOWN_LAYERS` | `-1` (auto) | Optional per-role forward NVFP4 prefix-layer depth override for `down_proj` (`-1` inherits `HALO_NVFP4_FWD_PREFIX_LAYERS`). |
-| `HALO_NVFP4_FWD_QKVG_LAYERS` | `0` | Optional per-role forward NVFP4 prefix-layer depth override for attention `qkvg` (`0` keeps `qkvg` in FP8). |
 | `HALO_NVFP4_WEIGHT_PACK` | `bi8` | Selects the NVFP4 frozen-weight quantization grid search (`bi8` 8-point bimodal E4M3FN default or `prod5` 5-alpha baseline). |
-| `HALO_NVFP4_FWD_CALIB_SQ` | `off` | Forward NVFP4 SmoothQuant mode: `off` uses data-free norm-weight SQ, `none` disables SQ, and `step1` collects Step-1 online activation `amax` for Step-2+ SmoothQuant calibration. |
 | `HALO_1K_DEEPGEMM_SUB` | `1` | On SM100 standalone `<= 1024`-token runs using `mxfp8`, routes `o_proj`/`down_proj` to DeepGEMM `1x128` for tighter tolerance headroom while keeping wider packs sticky full-MXFP8 (`0` disables). |
 | `HALO_SM90_FP8_FAST_ACCUM` | `1` | Controls Hopper SM90 `torch._scaled_mm(..., use_fast_accum=...)` (`1`/`on` enables fast tensor-core accumulation, `0`/`off` disables, or an integer `K` ceiling). |
 | `HALO_SM90_OPROJ_BF16_MAX_TOKENS` | `1536` | Maximum token count on standalone SM90 runs where `o_proj` forward stays exact BF16 while `qkvg`/`gate_up`/`down_proj` run full RowFP8 with CPU shadow offload (`0` falls back to `bwd`-only guard). |

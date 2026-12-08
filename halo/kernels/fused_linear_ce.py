@@ -413,7 +413,18 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         logits_rows = min(n_active, chunk)
         if lowp_plan is not None and lowp_plan.fwd_backend == "deepgemm":
             logits_rows = deepgemm_head_bucket(logits_rows)
+        elif lowp_plan is not None and lowp_plan.fwd_backend == "scaled_mm":
+            logits_rows = ((logits_rows + 15) // 16) * 16
         logits_buf = w_eff.new_empty((logits_rows, logits_width)) if use_logits_buf else None
+        sf_mx_pool = (
+            torch.empty(
+                (((min(n_active, chunk) + 127) // 128) * 128, ((vocab_size // 32 + 3) // 4) * 4),
+                device=device,
+                dtype=torch.uint8,
+            )
+            if (lowp_plan is not None and lowp_plan.bwd_backend == "mxfp8")
+            else None
+        )
         for start in range(0, n_active, chunk):
             end = min(start + chunk, n_active)
             positions = full_idx[start:end]
@@ -453,6 +464,7 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
                     return_acc=return_acc,
                     block_v=_BLOCK_V,
                     dx_out=(chunk_grad if flat_grad_workspace is not None else None),
+                    sf_mx_pool=sf_mx_pool,
                 )
                 loss_sum += losses_c.sum()
                 if return_acc:
@@ -553,7 +565,7 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
                     db_eff += dz_c.float().sum(dim=0)
             del logits_c, dz_c
 
-        del logits_buf
+        del logits_buf, sf_mx_pool
         if compact_rows:
             grad_hidden = hidden_states.new_zeros(hidden_states.shape)
             grad_hidden.view(-1, hidden_dim).index_copy_(0, full_idx, flat_grad_workspace)

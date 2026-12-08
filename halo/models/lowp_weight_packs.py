@@ -33,7 +33,6 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     batched_pack_nvfp4_bwd_lora_b,
     batched_pack_nvfp4_lora_b,
     discard_nvfp4_weights,
-    nvfp4_fwd_calib_sq_mode,
     nvfp4_fwd_uses,
     pack_nvfp4_adjoint_weight,
     pack_nvfp4_fwd_weight,
@@ -73,8 +72,6 @@ __all__ = [
 
 PACK_ATTR = "_halo_frozen_fp8_pack"
 BOUND_ATTR = "_halo_frozen_fp8_bound"
-_CALIB_GU_AMAX_ATTR = "_halo_calib_gu_amax"
-_CALIB_QKVG_AMAX_ATTR = "_halo_calib_qkvg_amax"
 _GET_DATA_PTR = torch.Tensor.data_ptr
 _GET_TENSOR_VER = attrgetter("_version")
 _GET_SCALING = attrgetter("scaling")
@@ -106,7 +103,6 @@ class LayerLowpPack:
     nvfp4_o: PackedNvfp4Weight | None = None
     nvfp4_gu: PackedNvfp4Weight | None = None
     nvfp4_down: PackedNvfp4Weight | None = None
-    nvfp4_fwd_qkvg: PackedNvfp4Weight | None = None
     nvfp4_fwd_gu: PackedNvfp4Weight | None = None
     nvfp4_fwd_down: PackedNvfp4Weight | None = None
     reconstruct_bwd: bool = False
@@ -117,8 +113,6 @@ class LayerLowpPack:
     pack_gen: int = field(default_factory=next_pack_gen)
     # A graph key can outlive this pack; keep a unique token without pinning its weights.
     graph_token: object = field(default_factory=object, init=False, compare=False, repr=False)
-    calib_gu_box: list | None = field(default=None, compare=False, hash=False, repr=False)
-    calib_qkvg_box: list | None = field(default=None, compare=False, hash=False, repr=False)
 
 
 w_aug_plan_cache: dict[tuple, tuple[list, list, list]] = {}
@@ -138,9 +132,7 @@ def mxfp8_aug_tail(fp8: LayerLowpPack | None, slot: str, rows: int) -> int:
 def nvfp4_aug_tail(fp8: LayerLowpPack | None, slot: str, rows: int) -> int:
     if fp8 is None or fp8.mode != "all" or not fp8.nvfp4_w_aug or rows < fp8.min_m:
         return 0
-    if slot == "qkvg":
-        entry = fp8.nvfp4_fwd_qkvg
-    elif slot == "gu":
+    if slot == "gu":
         entry = fp8.nvfp4_fwd_gu
     elif slot == "down":
         entry = fp8.nvfp4_fwd_down
@@ -461,15 +453,6 @@ def sync_w_aug_packs(
                     (k_cols, b.lora_v, lc.b_v, q_cols + k_cols, r_q + r_k),
                 ),
             )
-        if fp8.nvfp4_fwd_qkvg is not None and fp8.nvfp4_fwd_qkvg.k_aug_tail > 0:
-            _add_nvfp4_fwd(
-                fp8.nvfp4_fwd_qkvg,
-                (
-                    (q_cols, b.lora_q, lc.b_q, 0, 0),
-                    (k_cols, b.lora_k, lc.b_k, q_cols, r_q),
-                    (k_cols, b.lora_v, lc.b_v, q_cols + k_cols, r_q + r_k),
-                ),
-            )
         if fp8.nvfp4_w_bwd_aug:
             if fp8.nvfp4_gu is not None and fp8.nvfp4_gu.n_aug_tail > 0:
                 nf = fp8.nvfp4_gu
@@ -568,10 +551,8 @@ def sync_w_aug_packs(
             w_aug_sync_stamp.clear()
         w_aug_sync_stamp[stamp_key] = ver_sig
     # Always evict prior binding tuples before caching a new pack generation so replaced LayerLowpPack weights
-    # are never pinned across Step-1 CalibSQ repacks, shape switches, or checkpoint reloads.
+    # are never pinned across shape switches or checkpoint reloads.
     w_aug_fast_cache.clear()
-    if any(b.fp8 is not None and (b.fp8.calib_gu_box is not None or b.fp8.calib_qkvg_box is not None) for b in bindings):
-        return
     ptr_tensors_new: list[torch.Tensor] = []
     ver_tensors_new: list[torch.Tensor] = []
     seen_ver_ids: set[int] = set()
@@ -714,48 +695,14 @@ def attach_frozen_lowp_packs(
         )
         sub_backends = (backend, o_be, backend, down_be)
         lc = binding.lora_cache
-        fwd_nvfp4_qkvg_on = nvfp4_fwd != "off" and nvfp4_fwd_uses(
-            "qkvg", layer_idx, num_layers, device, mode_override=nvfp4_fwd
-        )
         fwd_nvfp4_gu_on = nvfp4_fwd != "off" and nvfp4_fwd_uses(
             "gu", layer_idx, num_layers, device, mode_override=nvfp4_fwd
         )
-        calib_sq_mode = nvfp4_fwd_calib_sq_mode()
-        calib_qkvg_box: list | None = None
-        calib_qkvg_amax: torch.Tensor | None = None
-        calib_qkvg_ready = False
-        if calib_sq_mode == "step1" and fwd_nvfp4_qkvg_on:
-            qbox = getattr(layer, _CALIB_QKVG_AMAX_ATTR, None)
-            if qbox is None:
-                qbox = [None, -1]
-                setattr(layer, _CALIB_QKVG_AMAX_ATTR, qbox)
-            if qbox[0] is not None and lora_optim_epoch() > qbox[1]:
-                calib_qkvg_ready = True
-                calib_qkvg_amax = qbox[0]
-            else:
-                fwd_nvfp4_qkvg_on = False
-                calib_qkvg_box = qbox
-        calib_gu_box: list | None = None
-        calib_gu_amax: torch.Tensor | None = None
-        calib_gu_ready = False
-        if calib_sq_mode == "step1" and fwd_nvfp4_gu_on:
-            box = getattr(layer, _CALIB_GU_AMAX_ATTR, None)
-            if box is None:
-                box = [None, -1]
-                setattr(layer, _CALIB_GU_AMAX_ATTR, box)
-            if box[0] is not None and lora_optim_epoch() > box[1]:
-                calib_gu_ready = True
-                calib_gu_amax = box[0]
-            else:
-                fwd_nvfp4_gu_on = False
-                calib_gu_box = box
         fwd_nvfp4_down_on = nvfp4_fwd != "off" and nvfp4_fwd_uses(
             "down", layer_idx, num_layers, device, mode_override=nvfp4_fwd
         )
         aug_tails = (
-            mxfp8_w_aug_slot_tail(
-                binding.w_qkvg, (lc.b_q, lc.b_k, lc.b_v), backend=backend, enabled=(mxfp8_w_aug and not fwd_nvfp4_qkvg_on)
-            ),
+            mxfp8_w_aug_slot_tail(binding.w_qkvg, (lc.b_q, lc.b_k, lc.b_v), backend=backend, enabled=mxfp8_w_aug),
             mxfp8_w_aug_slot_tail(binding.w_o, (lc.b_o,), backend=o_be, enabled=mxfp8_w_aug),
             mxfp8_w_aug_slot_tail(
                 binding.w_gu, (lc.b_g, lc.b_u), backend=backend, enabled=(mxfp8_w_aug and not fwd_nvfp4_gu_on)
@@ -766,9 +713,6 @@ def attach_frozen_lowp_packs(
         )
         layer_w_aug = any(t > 0 for t in aug_tails)
         nvfp4_aug_tails = (
-            nvfp4_w_aug_slot_tail(
-                binding.w_qkvg, (lc.b_q, lc.b_k, lc.b_v), enabled=(nvfp4_w_aug and fwd_nvfp4_qkvg_on)
-            ),
             nvfp4_w_aug_slot_tail(binding.w_gu, (lc.b_g, lc.b_u), enabled=(nvfp4_w_aug and fwd_nvfp4_gu_on)),
             nvfp4_w_aug_slot_tail(binding.w_down, (lc.b_d,), enabled=(nvfp4_w_aug and fwd_nvfp4_down_on)),
         )
@@ -798,13 +742,7 @@ def attach_frozen_lowp_packs(
         )
         layer_nvfp4_w_bwd_aug = any(t > 0 for t in nvfp4_bwd_aug_tails)
         cached = getattr(layer, PACK_ATTR, None)
-        sq_norm_key = (
-            frozen_weight_version_key(binding.w_in) if fwd_nvfp4_qkvg_on else None,
-            frozen_weight_version_key(binding.w_pre_ff) if fwd_nvfp4_gu_on else None,
-            calib_sq_mode,
-            calib_qkvg_ready,
-            calib_gu_ready,
-        )
+        sq_norm_key = (frozen_weight_version_key(binding.w_pre_ff) if fwd_nvfp4_gu_on else None,)
         shadow_active = has_bf16_shadow(layer)
         shadow_valid = (
             shadow_active
@@ -828,7 +766,6 @@ def attach_frozen_lowp_packs(
             )
             == aug_tails
             and (
-                getattr(cached[1].nvfp4_fwd_qkvg, "k_aug_tail", 0),
                 getattr(cached[1].nvfp4_fwd_gu, "k_aug_tail", 0),
                 getattr(cached[1].nvfp4_fwd_down, "k_aug_tail", 0),
             )
@@ -889,7 +826,6 @@ def attach_frozen_lowp_packs(
                     nvfp4_o=old_p.nvfp4_o,
                     nvfp4_gu=old_p.nvfp4_gu,
                     nvfp4_down=old_p.nvfp4_down,
-                    nvfp4_fwd_qkvg=old_p.nvfp4_fwd_qkvg,
                     nvfp4_fwd_gu=old_p.nvfp4_fwd_gu,
                     nvfp4_fwd_down=old_p.nvfp4_fwd_down,
                     reconstruct_bwd=True,
@@ -957,10 +893,6 @@ def attach_frozen_lowp_packs(
                         continue
             else:
                 if cached is not None and cached[0][-2] != projection_keys:
-                    if hasattr(layer, _CALIB_GU_AMAX_ATTR):
-                        delattr(layer, _CALIB_GU_AMAX_ATTR)
-                    if hasattr(layer, _CALIB_QKVG_AMAX_ATTR):
-                        delattr(layer, _CALIB_QKVG_AMAX_ATTR)
                     previous = getattr(layer, BOUND_ATTR, None)
                     old = previous[5] if previous is not None else binding
                     weights = (old.w_qkvg, old.w_o, old.w_gu, old.w_down)
@@ -969,34 +901,22 @@ def attach_frozen_lowp_packs(
                         for w, before, after in zip(weights, cached[0][-2], projection_keys, strict=True)
                         if before != after
                     )
-                nvfp4_fwd_qkvg = (
-                    pack_nvfp4_fwd_weight(
-                        binding.w_qkvg,
-                        norm_weight=binding.w_in,
-                        norm_add_one=norm_add_one,
-                        act_amax=calib_qkvg_amax,
-                        k_aug_tail=nvfp4_aug_tails[0],
-                    )
-                    if fwd_nvfp4_qkvg_on
-                    else None
-                )
                 nvfp4_fwd_gu = (
                     pack_nvfp4_fwd_weight(
                         binding.w_gu,
                         norm_weight=binding.w_pre_ff,
                         norm_add_one=norm_add_one,
-                        act_amax=calib_gu_amax,
-                        k_aug_tail=nvfp4_aug_tails[1],
+                        k_aug_tail=nvfp4_aug_tails[0],
                     )
                     if fwd_nvfp4_gu_on
                     else None
                 )
                 nvfp4_fwd_down = (
-                    pack_nvfp4_fwd_weight(binding.w_down, k_aug_tail=nvfp4_aug_tails[2])
+                    pack_nvfp4_fwd_weight(binding.w_down, k_aug_tail=nvfp4_aug_tails[1])
                     if fwd_nvfp4_down_on
                     else None
                 )
-                need_fp8_qkvg_fwd = need_fwd and (nvfp4_fwd_qkvg is None) and ("qkvg" not in bf16_fwd_roles)
+                need_fp8_qkvg_fwd = need_fwd and ("qkvg" not in bf16_fwd_roles)
                 need_fp8_o_fwd = need_fwd and ("o" not in bf16_fwd_roles)
                 need_fp8_gu_fwd = need_fwd and (nvfp4_fwd_gu is None) and ("gu" not in bf16_fwd_roles)
                 need_fp8_down_fwd = need_fwd and (nvfp4_fwd_down is None) and ("down" not in bf16_fwd_roles)
@@ -1079,7 +999,6 @@ def attach_frozen_lowp_packs(
                         if nvfp4_down_on
                         else None
                     ),
-                    nvfp4_fwd_qkvg=nvfp4_fwd_qkvg,
                     nvfp4_fwd_gu=nvfp4_fwd_gu,
                     nvfp4_fwd_down=nvfp4_fwd_down,
                     reconstruct_bwd=reconstruct_bwd,
@@ -1087,8 +1006,6 @@ def attach_frozen_lowp_packs(
                     nvfp4_w_aug=layer_nvfp4_w_aug,
                     nvfp4_w_bwd_aug=layer_nvfp4_w_bwd_aug,
                     bf16_fwd_roles=bf16_fwd_roles,
-                    calib_gu_box=calib_gu_box,
-                    calib_qkvg_box=calib_qkvg_box,
                 )
                 setattr(layer, PACK_ATTR, (vkey, pack))
                 setattr(layer, BOUND_ATTR, None)
@@ -1109,7 +1026,7 @@ def attach_frozen_lowp_packs(
             if (
                 offload_base
                 and nvfp4_ready
-                and (pack.qkvg is not None or pack.nvfp4_fwd_qkvg is not None or "qkvg" in bf16_fwd_roles)
+                and (pack.qkvg is not None or "qkvg" in bf16_fwd_roles)
                 and (pack.o is not None or "o" in bf16_fwd_roles)
                 and (pack.gu is not None or pack.nvfp4_fwd_gu is not None or "gu" in bf16_fwd_roles)
                 and (pack.down is not None or pack.nvfp4_fwd_down is not None or "down" in bf16_fwd_roles)

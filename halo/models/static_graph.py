@@ -291,32 +291,42 @@ class StaticCompiledDecoderGraph:
 
             # Warmup on side stream to compile HAS_SEED_PTR=True kernels and initialize allocator/cuBLASLt state.
             nvfp4_snap = snapshot_nvfp4_rings(device)
+            before_init = sum(1 for _, _, _, init_v in nvfp4_snap[1] if init_v)
             s_cap = torch.cuda.Stream(device=device)
             s_cap.wait_stream(torch.cuda.current_stream(device))
-            with torch.cuda.stream(s_cap):
-                self.grad_slab.attach_and_zero()
-                h_tmp, saves_tmp = run_fwd_layers(
-                    self.static_x, self.static_cos, self.static_sin, self.static_seeds_dev
-                )
-                dx_tmp = run_bwd_layers(
-                    self.static_dy,
-                    saves_tmp,
-                    self.static_cos,
-                    self.static_sin,
-                    self.static_seeds_dev,
-                    self._dw_stream,
-                    self.overlap_mode,
-                )
-                if self._dw_stream is not None:
-                    ev_end = torch.cuda.Event()
-                    ev_end.record(self._dw_stream)
-                    s_cap.wait_event(ev_end)
-                del saves_tmp, h_tmp, dx_tmp
-            torch.cuda.current_stream(device).wait_stream(s_cap)
-            torch.cuda.synchronize(device)
-            del s_cap
+
+            def _run_side_warmup(stream: torch.cuda.Stream) -> None:
+                with torch.cuda.stream(stream):
+                    self.grad_slab.attach_and_zero()
+                    h_tmp, saves_tmp = run_fwd_layers(
+                        self.static_x, self.static_cos, self.static_sin, self.static_seeds_dev
+                    )
+                    dx_tmp = run_bwd_layers(
+                        self.static_dy,
+                        saves_tmp,
+                        self.static_cos,
+                        self.static_sin,
+                        self.static_seeds_dev,
+                        self._dw_stream,
+                        self.overlap_mode,
+                    )
+                    if self._dw_stream is not None:
+                        ev_end = torch.cuda.Event()
+                        ev_end.record(self._dw_stream)
+                        stream.wait_event(ev_end)
+                    del saves_tmp, h_tmp, dx_tmp
+                torch.cuda.current_stream(device).wait_stream(stream)
+                torch.cuda.synchronize(device)
+
+            _run_side_warmup(s_cap)
+            # If pass 1 newly seeded uninitialized NVFP4 rings (e.g. WARMUP_CALLS=0), run a 2nd side-stream pass
+            # BEFORE restoring nvfp4_snap so seeded delayed-scale Triton kernels compile while rings stay pristine.
+            after_snap = snapshot_nvfp4_rings(device)
+            if sum(1 for _, _, _, init_v in after_snap[1] if init_v) > before_init:
+                _run_side_warmup(s_cap)
             restore_nvfp4_rings(nvfp4_snap)
             nvfp4_restored = True
+            del s_cap
             gc.collect()
             torch.cuda.empty_cache()
 

@@ -13,6 +13,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
+from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
@@ -103,16 +104,19 @@ def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
 def _attach_fast_module_train(target: nn.Module) -> bool:
     """Attach a live non-recursive ``train()`` fast path to ``target`` with deferred writes and full fallback.
 
-    Preserves all PyTorch semantics: per-call type validation (detects late class edits to ``train``, ``children``,
-    ``named_children``, ``__setattr__``, or ``training`` descriptors), plain-dict/OrderedDict ``_modules`` checks,
-    hash-free traversal, and zero partial mutations before delegating to ``type(target).train(target, mode)`` on
-    any ``train``/iterator override."""
+    Preserves all PyTorch and HuggingFace ``PreTrainedModel`` semantics: per-call type validation (detects late
+    class edits to ``train``, ``children``, ``named_children``, ``__setattr__``, or ``training`` descriptors),
+    fail-closed delegation whenever ``use_kernels`` is active on any ``PreTrainedModel`` node, plain-dict/OrderedDict
+    ``_modules`` checks, hash-free traversal, and zero partial mutations before delegating to
+    ``type(target).train(target, mode)`` on any custom override."""
     base_train = nn.Module.train
+    pt_train = PreTrainedModel.train
+    allowed_trains = (base_train, pt_train)
     base_children = nn.Module.children
     base_named_children = nn.Module.named_children
     base_setattr = nn.Module.__setattr__
     plain_dict_types = (dict, OrderedDict)
-    if type(target).train is not base_train:
+    if type(target).train not in allowed_trains:
         return False
     if "train" in target.__dict__ or getattr(target, "_halo_fast_train_installed", False):
         return False
@@ -122,8 +126,10 @@ def _attach_fast_module_train(target: nn.Module) -> bool:
             raise ValueError("training mode is expected to be boolean")
         tcls = type(target)
         td = target.__dict__
+        t_train = tcls.train
         if (
-            tcls.train is not base_train
+            t_train not in allowed_trains
+            or (pt_train is not None and t_train is pt_train and getattr(target, "use_kernels", False))
             or tcls.children is not base_children
             or tcls.named_children is not base_named_children
             or "children" in td
@@ -146,7 +152,9 @@ def _attach_fast_module_train(target: nn.Module) -> bool:
         append_flip = to_flip.append
         append_setattr = setattr_nodes.append
         fast_types: set[type] = set()
+        pt_fast_types: set[type] = set()
         setattr_types: set[type] = set()
+        pt_setattr_types: set[type] = set()
         while stack:
             m = pop()
             if m is None:
@@ -158,21 +166,34 @@ def _attach_fast_module_train(target: nn.Module) -> bool:
             if cls in fast_types:
                 if d["training"] is not mode:
                     append_flip(d)
+            elif cls in pt_fast_types:
+                if getattr(m, "use_kernels", False):
+                    return tcls.train(target, mode)
+                if d["training"] is not mode:
+                    append_flip(d)
             elif cls in setattr_types:
                 append_setattr(m)
+            elif cls in pt_setattr_types:
+                if getattr(m, "use_kernels", False):
+                    return tcls.train(target, mode)
+                append_setattr(m)
             else:
+                c_train = cls.train
                 if (
-                    cls.train is not base_train
+                    c_train not in allowed_trains
                     or cls.children is not base_children
                     or cls.named_children is not base_named_children
                 ):
                     return tcls.train(target, mode)
+                is_pt = pt_train is not None and c_train is pt_train
+                if is_pt and getattr(m, "use_kernels", False):
+                    return tcls.train(target, mode)
                 if cls.__setattr__ is base_setattr and not any("training" in c.__dict__ for c in cls.__mro__):
-                    fast_types.add(cls)
+                    (pt_fast_types if is_pt else fast_types).add(cls)
                     if d["training"] is not mode:
                         append_flip(d)
                 else:
-                    setattr_types.add(cls)
+                    (pt_setattr_types if is_pt else setattr_types).add(cls)
                     append_setattr(m)
             mods = d.get("_modules")
             if mods is not None:
@@ -339,12 +360,14 @@ class GradientClippingMixin:
         model._halo_fast_zero_grad_installed = True
 
     def _install_fast_module_train(self) -> None:
-        """Install live non-recursive ``train()`` on large inner layer containers (so outer PEFT/Transformers ``train``
-        overrides remain untouched while accelerating thousands of decoder/vision submodules), or on root if small."""
+        """Install live non-recursive ``train()`` on root (accelerating HuggingFace ``PreTrainedModel`` and PEFT
+        model trees in one flat walk while delegating fail-closed on ``use_kernels`` or custom overrides), falling
+        back to patching large inner layer containers if root itself carries a custom ``train()`` override."""
         model = getattr(self, "model", None)
         if not isinstance(model, nn.Module):
             return
-        patched_containers = 0
+        if _attach_fast_module_train(model):
+            return
         seen: set[int] = set()
         stack: list[nn.Module] = [model]
         while stack:
@@ -356,15 +379,12 @@ class GradientClippingMixin:
             mods = m.__dict__.get("_modules")
             if type(mods) not in (dict, OrderedDict):
                 continue
-            if isinstance(m, nn.ModuleList | nn.ModuleDict | nn.Sequential) and len(mods) >= 8:
+            if m is not model and isinstance(m, nn.ModuleList | nn.ModuleDict | nn.Sequential) and len(mods) >= 8:
                 _attach_fast_module_train(m)
-                patched_containers += 1
                 continue
             for child in mods.values():
                 if child is not None:
                     stack.append(child)
-        if patched_containers == 0:
-            _attach_fast_module_train(model)
 
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the

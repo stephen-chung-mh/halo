@@ -12,7 +12,6 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from halo.kernels.fused_glu import GluCombine, _glu_forward
-from halo.kernels.lowp.frozen_fp8 import rowwise_fp8_from_amax_and_drop
 from halo.kernels.lowp.nvfp4_adjoint import Nvfp4DelayedPrequantPlan, nvfp4_emit_1d_block_vec4
 from halo.kernels.masked_lora import (
     cpu_philox_mask,
@@ -1229,8 +1228,8 @@ def fused_add_dropout_mm_(
             BLOCK_M=bm,
             BLOCK_N=128,
             BLOCK_K=block_k,
-            num_warps=4,
-            num_stages=(3 if (is_hopper or is_bw) else 2),
+            num_warps=(8 if is_hopper else 4),
+            num_stages=(2 if is_hopper else (3 if is_bw else 2)),
         )
         return dst
     if not dst.is_cuda and dh.dtype == torch.bfloat16:
@@ -2534,6 +2533,8 @@ def fused_b32_int4_swiglu_packed_bwd_with_out(
             EMIT_ROW_AMAX=emit_amax, num_warps=2, maxnreg=64,
         )
         return d_gate_up
+    if nvfp4_plan is not None:
+        raise ValueError("nvfp4_plan requires CUDA execution for packed SwiGLU backward")
     pk_g = q_view[:, : inter // 2]
     pk_u = q_view[:, inter // 2 :]
     qg = torch.stack(((pk_g & 0x0F).to(torch.int32) - 8, (pk_g >> 4).to(torch.int32) - 8), dim=-1).view(
@@ -2548,190 +2549,6 @@ def fused_b32_int4_swiglu_packed_bwd_with_out(
         g, u, d_swiglu, d_gate_up, write_swiglu_inplace=write_swiglu_inplace,
         has_drop=has_drop, drop_p=drop_p, drop_seed=drop_seed, base_row=base_row, row_amax_out=row_amax_out,
     )
-
-def warm_lora_epilogue_kernels(
-    device: torch.device,
-    dtype: torch.dtype,
-    hidden_size: int,
-    q_cols: int,
-    k_cols: int,
-    inter: int,
-    *,
-    lora_rank: int = 64,
-) -> None:
-    """Pre-compile architecture-appropriate LoRA epilogue and stateless dropout kernels once at model load."""
-    if device.type != "cuda":
-        return
-    is_blackwell = _is_blackwell(device)
-    x = torch.zeros((1, hidden_size), device=device, dtype=dtype)
-    y = torch.zeros((1, hidden_size), device=device, dtype=dtype)
-    gu = torch.zeros((16, 2 * inter), device=device, dtype=dtype)
-    if lora_rank >= 16 and dtype in (torch.bfloat16, torch.float16):
-        h_gu = torch.zeros((16, 2 * lora_rank), device=device, dtype=dtype)
-        b_gu = torch.zeros((inter, lora_rank), device=device, dtype=dtype)
-        fused_lora_b_swiglu_fwd(gu, h_gu[:, :lora_rank], b_gu, 1.0, h_gu[:, lora_rank:], b_gu, 1.0)
-        qkvg_16 = torch.zeros((16, q_cols + 2 * k_cols + q_cols), device=device, dtype=dtype)
-        h_r16 = torch.zeros((16, lora_rank), device=device, dtype=dtype)
-        b_q16 = torch.zeros((q_cols, lora_rank), device=device, dtype=dtype)
-        b_k16 = torch.zeros((k_cols, lora_rank), device=device, dtype=dtype)
-        fused_qkv_lora_b_add_(qkvg_16, h_r16, b_q16, 1.0, h_r16, b_k16, 1.0, h_r16, b_k16, 1.0, q_cols, k_cols)
-        if not is_blackwell:
-            amax_16 = torch.zeros((16,), device=device, dtype=torch.int32)
-            seed_dev = torch.ones((), device=device, dtype=torch.int32)
-            sw_amax = fused_lora_b_swiglu_fwd(
-                gu, h_gu[:, :lora_rank], b_gu, 1.0, h_gu[:, lora_rank:], b_gu, 1.0, row_amax_out=amax_16
-            )
-            rowwise_fp8_from_amax_and_drop(sw_amax, amax_16, drop_p=0.05, drop_seed=1)
-            rowwise_fp8_from_amax_and_drop(sw_amax, amax_16, drop_p=0.05, drop_seed=seed_dev)
-            rowwise_fp8_from_amax_and_drop(sw_amax, amax_16, drop_p=0.0, drop_seed=0)
-            y_h16 = torch.zeros((16, hidden_size), device=device, dtype=dtype)
-            b_h16 = torch.zeros((hidden_size, lora_rank), device=device, dtype=dtype)
-            fused_lora_b_add_(y_h16, h_r16, b_h16, 1.0, _force_triton=True)
-            a_i16 = torch.zeros((lora_rank, inter), device=device, dtype=dtype)
-            sw_16 = torch.zeros((16, inter), device=device, dtype=dtype)
-            fused_drop_mm_fwd(sw_16, a_i16, 0.05, 1, _force_triton=True)
-            fused_add_dropout_mm_(
-                y_h16,
-                torch.zeros((16, 3 * lora_rank), device=device, dtype=dtype),
-                torch.zeros((3 * lora_rank, hidden_size), device=device, dtype=dtype),
-                0.05,
-                1,
-            )
-            fused_add_dropout_mm_(
-                y_h16,
-                h_gu,
-                torch.zeros((2 * lora_rank, hidden_size), device=device, dtype=dtype),
-                0.05,
-                1,
-            )
-            fused_add_dropout_mm_(
-                torch.zeros((16, q_cols), device=device, dtype=dtype),
-                h_r16,
-                torch.zeros((lora_rank, q_cols), device=device, dtype=dtype),
-                0.05,
-                1,
-            )
-            fused_add_dropout_mm_(sw_16, h_r16, a_i16, 0.05, 1)
-            if _tma_available() and lora_rank == 64 and torch.cuda.get_device_capability(device)[0] >= 9:
-                _ensure_tma_allocator()
-                nsms = _device_num_sms(device)
-                seed_i, seed_ptr, has_seed_ptr = split_drop_seed(1, device)
-                for n_w, k_w, bm_w in ((inter, 64, 128), (q_cols, 64, 128), (hidden_size, 128, 64)):
-                    if n_w >= 256 and n_w % 8 == 0:
-                        d_w = torch.zeros((bm_w, n_w), device=device, dtype=dtype)
-                        h_w = torch.zeros((bm_w, k_w), device=device, dtype=dtype)
-                        a_w = torch.zeros((k_w, n_w), device=device, dtype=dtype)
-                        _tma_add_dropout_mm_kernel[(1,)](
-                            d_w, h_w, a_w, seed_ptr, bm_w, n_w, k_w, d_w.stride(0), h_w.stride(0), a_w.stride(0),
-                            0, drop_threshold_u16(0.05), 1.0 / 0.95, seed_i, HAS_SEED_PTR=has_seed_ptr,
-                            BLOCK_M=bm_w, BLOCK_N=128, BLOCK_K=k_w, PERSIST_SMS=nsms, LOOP_STAGES=3,
-                            WARP_SPEC=False, num_warps=8, num_stages=1,
-                        )
-        elif _tma_available() and lora_rank == 64:
-            _ensure_tma_allocator()
-            nsms = _device_num_sms(device)
-            seed_i, seed_ptr, has_seed_ptr = split_drop_seed(1, device)
-            sw_128 = torch.zeros((128, inter), device=device, dtype=dtype)
-            a_i64 = torch.zeros((64, inter), device=device, dtype=dtype)
-            h_r128 = torch.zeros((128, 64), device=device, dtype=dtype)
-            q_128 = torch.zeros((128, q_cols), device=device, dtype=dtype)
-            a_q64 = torch.zeros((64, q_cols), device=device, dtype=dtype)
-            y_h128 = torch.zeros((128, hidden_size), device=device, dtype=dtype)
-            h_gu128 = torch.zeros((128, 128), device=device, dtype=dtype)
-            a_gu128 = torch.zeros((128, hidden_size), device=device, dtype=dtype)
-            for d_w, h_w, a_w, n_w, k_w, bm_w, bn_w in (
-                (sw_128, h_r128, a_i64, inter, 64, 64, 256),
-                (q_128, h_r128, a_q64, q_cols, 64, 64, 256),
-                (q_128, h_r128, a_q64, q_cols, 64, 128, 128),
-                (y_h128, h_gu128, a_gu128, hidden_size, 128, 128, 128),
-            ):
-                if n_w >= 256 and n_w % 8 == 0:
-                    _tma_add_dropout_mm_kernel[(1,)](
-                        d_w, h_w, a_w, seed_ptr, 128, n_w, k_w, d_w.stride(0), h_w.stride(0), a_w.stride(0),
-                        0, drop_threshold_u16(0.05), 1.0 / 0.95, seed_i, HAS_SEED_PTR=has_seed_ptr,
-                        BLOCK_M=bm_w, BLOCK_N=bn_w, BLOCK_K=k_w, PERSIST_SMS=nsms, LOOP_STAGES=3,
-                        WARP_SPEC=True, num_warps=8, num_stages=1,
-                    )
-            if inter >= 8192 and inter % 128 == 0:
-                for sk, ws in ((1, True), (2, True), (4, True), (4, False)):
-                    _launch_tma_drop_mm_fwd(sw_128, a_i64, 0.05, 1, 0, block_m=64, split_k=sk, warp_spec=ws)
-            if q_cols >= 4096 and q_cols % 128 == 0:
-                _launch_tma_drop_mm_fwd(q_128, a_q64, 0.05, 1, 0, block_m=128, split_k=1, warp_spec=True)
-                _launch_tma_drop_mm_fwd(q_128, a_q64, 0.05, 1, 0, block_m=64, split_k=1, warp_spec=True)
-            if hidden_size >= 4096 and hidden_size % 128 == 0:
-                _launch_tma_drop_mm_fwd(y_h128, a_gu128, 0.05, 1, 0, block_m=64, block_n=128, split_k=1, warp_spec=True)
-    _glu_forward(gu[:2, :inter], gu[:2, inter:], GluCombine.silu())
-    _glu_forward(gu[:1, :inter], gu[:1, inter:], GluCombine.silu())
-    stateless_dropout_(x, 0.05, 1)
-    x_strided = torch.zeros((1, hidden_size + 2 * lora_rank), device=device, dtype=dtype)[:, :hidden_size]
-    stateless_dropout(x_strided, 0.05, 1)
-    stateless_dropout_add_(x_strided, y, 0.05, 1)
-    stateless_dropout_add_(x, y, 0.05, 1)
-    if inter >= _B128_GROUP and inter % _B128_GROUP == 0:
-        sw_1, packed_1 = fused_glu_fwd_and_quant_b128(gu[:1])
-        fused_b128_swiglu_packed_bwd_with_out(packed_1, sw_1, write_swiglu_inplace=True)
-        fused_b128_swiglu_packed_bwd_with_out(packed_1, sw_1, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1)
-        sw_b32_1, pk_b32_1 = fused_glu_fwd_and_quant_b32_int4(gu[:1])
-        fused_b32_int4_swiglu_packed_bwd_with_out(pk_b32_1, sw_b32_1, write_swiglu_inplace=True)
-        fused_b32_int4_swiglu_packed_bwd_with_out(
-            pk_b32_1, sw_b32_1, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1
-        )
-        if is_blackwell and dtype in (torch.bfloat16, torch.float16):
-            sw_16, packed_16 = fused_glu_fwd_and_quant_b128(gu[:16])
-            sw_b32_16, pk_b32_16 = fused_glu_fwd_and_quant_b32_int4(gu[:16])
-            k_sf_pad = (((2 * inter) // 16 + 3) // 4) * 4
-            dummy_plan = Nvfp4DelayedPrequantPlan(
-                out_q=torch.empty((16, inter), device=device, dtype=torch.uint8),
-                out_sf=torch.zeros((128, k_sf_pad), device=device, dtype=torch.float8_e4m3fn),
-                ring=torch.zeros((4,), device=device, dtype=torch.int32),
-                s_glob_buf=torch.empty((), device=device, dtype=torch.float32),
-                step_ptr=torch.zeros((1,), device=device, dtype=torch.int32),
-                k_sf_pad=k_sf_pad,
-                headroom=16.0,
-                advance_step=False,
-            )
-            fused_b128_swiglu_packed_bwd_with_out(
-                packed_16, sw_16.clone(), write_swiglu_inplace=True, nvfp4_plan=dummy_plan
-            )
-            fused_b128_swiglu_packed_bwd_with_out(
-                packed_16, sw_16, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1, nvfp4_plan=dummy_plan
-            )
-            fused_b32_int4_swiglu_packed_bwd_with_out(
-                pk_b32_16, sw_b32_16.clone(), write_swiglu_inplace=True, nvfp4_plan=dummy_plan
-            )
-            fused_b32_int4_swiglu_packed_bwd_with_out(
-                pk_b32_16, sw_b32_16, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1, nvfp4_plan=dummy_plan
-            )
-        if not is_blackwell:
-            amax_1 = torch.zeros((1,), device=device, dtype=torch.int32)
-            fused_b128_swiglu_packed_bwd_with_out(packed_1, sw_1, write_swiglu_inplace=True, row_amax_out=amax_1)
-            fused_b128_swiglu_packed_bwd_with_out(
-                packed_1, sw_1, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1, row_amax_out=amax_1
-            )
-            fused_b32_int4_swiglu_packed_bwd_with_out(
-                pk_b32_1, sw_b32_1, write_swiglu_inplace=True, row_amax_out=amax_1
-            )
-            fused_b32_int4_swiglu_packed_bwd_with_out(
-                pk_b32_1, sw_b32_1, write_swiglu_inplace=True, drop_p=0.05, drop_seed=1, row_amax_out=amax_1
-            )
-            if lora_rank >= 16 and dtype in (torch.bfloat16, torch.float16):
-                h_gu16 = torch.zeros((16, 2 * lora_rank), device=device, dtype=dtype)
-                b_gu16 = torch.zeros((inter, lora_rank), device=device, dtype=dtype)
-                fused_lora_b_swiglu_quant_b128(
-                    gu, h_gu16[:, :lora_rank], b_gu16, 1.0, h_gu16[:, lora_rank:], b_gu16, 1.0
-                )
-                fused_lora_b_swiglu_quant_b32_int4(
-                    gu, h_gu16[:, :lora_rank], b_gu16, 1.0, h_gu16[:, lora_rank:], b_gu16, 1.0
-                )
-    if lora_rank >= 16 and (lora_rank & (lora_rank - 1)) == 0 and dtype in (torch.bfloat16, torch.float16):
-        s_t = torch.zeros((16, lora_rank), device=device, dtype=dtype)
-        d_t = torch.zeros((16, lora_rank), device=device, dtype=dtype)
-        p_s = torch.tensor([s_t.data_ptr()], device=device, dtype=torch.int64)
-        p_d = torch.tensor([d_t.data_ptr()], device=device, dtype=torch.int64)
-        sc_t = torch.tensor([1.0], device=device, dtype=torch.float32)
-        launch_pack_w_aug_2d(p_s, p_d, sc_t, 16, lora_rank, lora_rank, dtype)
-        launch_pack_flat_slots(p_s, p_d, 16 * lora_rank, dtype)
-        launch_pack_transpose_2d(p_s, p_d, 16, lora_rank, dtype)
 
 
 @triton.jit
