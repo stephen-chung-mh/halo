@@ -1695,6 +1695,8 @@ def nvfp4_frozen_bwd_mm_prequant(
 def quantize_nvfp4_prefix(
     x_prefix: torch.Tensor,
     plan: Nvfp4DelayedPrequantPlan,
+    *,
+    clear_ring: bool = False,
 ) -> None:
     """Quantize contiguous prefix ``[M, K_prefix]`` into columns ``[0 : K_prefix]`` of a split-producer NVFP4 ``plan``.
 
@@ -1739,7 +1741,7 @@ def quantize_nvfp4_prefix(
         K_SF_PAD=int(plan.k_sf_pad),
         BLOCK_M=32,
         BLOCK_K_GRP=k_grp,
-        CLEAR_RING=False,
+        CLEAR_RING=clear_ring,
         USE_VEC4=True,
         num_warps=q_warps,
     )
@@ -1893,6 +1895,7 @@ def _batched_pack_nvfp4_lora_b_kernel(
     K_AUG: tl.constexpr,
     K_SF_PAD_AUG: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    PRUNE_ACTIVE: tl.constexpr = False,
 ):
     """Batched 1-launch NVFP4 quantizer updating disjoint bi-scaled LoRA-B border columns across layers."""
     item = tl.program_id(0)
@@ -1909,11 +1912,14 @@ def _batched_pack_nvfp4_lora_b_kernel(
     s_glob = tl.load(s_glob_base).to(tl.float32)
     inv_s_glob = 1.0 / tl.maximum(s_glob, 1e-12)
 
+    g_rel = (col_off // 64) + pid_g if PRUNE_ACTIVE else pid_g
+    if PRUNE_ACTIVE and g_rel * 64 >= col_off + r_live:
+        return
     m_rel = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     m_mask = m_rel < sub_rows
     m_rel64 = m_rel.to(tl.int64)
     m_abs64 = row_off + m_rel64
-    c_rel = pid_g * 64 + tl.arange(0, 64)
+    c_rel = g_rel * 64 + tl.arange(0, 64)
     c_src = c_rel - col_off
     src_mask = m_mask[:, None] & (c_src >= 0)[None, :] & (c_src < r_live)[None, :]
     x_2d = (
@@ -1937,13 +1943,13 @@ def _batched_pack_nvfp4_lora_b_kernel(
         pack=1,
     )
     packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_M, 32))
-    qk_offs = (K_BASE // 2) + pid_g * 32 + tl.arange(0, 32)
+    qk_offs = (K_BASE // 2) + g_rel * 32 + tl.arange(0, 32)
     tl.store(q_base + m_abs64[:, None] * (K_AUG // 2) + qk_offs[None, :], packed_2d, mask=m_mask[:, None])
 
     m_tile = m_abs64 // 128
     m_quad = (m_abs64 % 128) // 32
     m_in32 = m_abs64 % 32
-    g_tile = (K_BASE // 64) + pid_g
+    g_tile = (K_BASE // 64) + g_rel
     g4 = tl.arange(0, 4)
     sf_idx = (
         (m_tile[:, None] * (K_SF_PAD_AUG // 4) + g_tile) * 512
@@ -1967,6 +1973,7 @@ def batched_pack_nvfp4_lora_b(
     sub_rows: int,
     k_base: int,
     r_pad: int,
+    max_active_tiles: int | None = None,
 ) -> None:
     """Launch a single batched Triton kernel packing uniform-row LoRA-B slices into NVFP4 ``W_aug`` borders.
 
@@ -1978,7 +1985,10 @@ def batched_pack_nvfp4_lora_b(
         return
     k_aug = k_base + r_pad
     k_sf_pad_aug = _round_up(k_aug // 16, 4)
-    _batched_pack_nvfp4_lora_b_kernel[(n_items, triton.cdiv(sub_rows, 32), r_pad // 64)](
+    total_tiles = r_pad // 64
+    prune = max_active_tiles is not None and 0 < max_active_tiles < total_tiles
+    n_tiles = max_active_tiles if prune else total_tiles
+    _batched_pack_nvfp4_lora_b_kernel[(n_items, triton.cdiv(sub_rows, 32), n_tiles)](
         src_ptrs,
         q_ptrs,
         sf_ptrs,
@@ -1992,6 +2002,7 @@ def batched_pack_nvfp4_lora_b(
         K_AUG=k_aug,
         K_SF_PAD_AUG=k_sf_pad_aug,
         BLOCK_M=32,
+        PRUNE_ACTIVE=prune,
         num_warps=4,
     )
 

@@ -57,7 +57,6 @@ from halo.kernels.lowp.frozen_fp8 import (
     fused_post_norm_res_pre_norm_fp8_fwd,
     fused_post_norm_res_pre_norm_nvfp4_fwd,
     fused_swiglu_fwd_b32_int4_fp8_drop,
-    fused_swiglu_fwd_b128_fp8_drop,
     fused_swiglu_fwd_fp8_drop,
     fused_swiglu_fwd_nvfp4_drop,
     pack_frozen_weight_fp8,
@@ -1969,18 +1968,28 @@ def _mlp_tiled_forward(
                         )
                     else:
                         down_tail = _mxfp8_aug_tail(binding.fp8, "down", rows)
-                        fwd_mxfp8_fn = (
-                            fused_swiglu_fwd_b32_int4_fp8_drop if tile_is_int4 else fused_swiglu_fwd_b128_fp8_drop
-                        )
-                        sw_drop_t, sw_q_t, sw_sf_t, packed_u8 = fwd_mxfp8_fn(
-                            gu_t,
-                            sw_out=sw_dst,
-                            packed_out=host_slot,
-                            drop_p=binding.drop_d,
-                            drop_seed=seed_d,
-                            base_row=t0,
-                            k_pad_tail=down_tail,
-                        )
+                        if tile_is_int4:
+                            sw_drop_t, sw_q_t, sw_sf_t, packed_u8 = fused_swiglu_fwd_b32_int4_fp8_drop(
+                                gu_t,
+                                sw_out=sw_dst,
+                                packed_out=host_slot,
+                                drop_p=binding.drop_d,
+                                drop_seed=seed_d,
+                                base_row=t0,
+                                k_pad_tail=down_tail,
+                            )
+                        else:
+                            sw_t, packed_u8 = fused_glu_fwd_and_quant_b128(gu_t, packed_out=host_slot)
+                            sw_q_t, sw_sf_t = cast_1x32_mxfp8_swizzled(sw_t, floor=1e-4, k_pad_tail=down_tail)
+                            if binding.drop_d > 0.0:
+                                sw_drop_t = stateless_dropout(
+                                    sw_t, binding.drop_d, seed_d, base_row=t0, out=sw_dst
+                                )
+                            elif sw_dst is not None:
+                                sw_dst[:rows].copy_(sw_t)
+                                sw_drop_t = sw_dst[:rows]
+                            else:
+                                sw_drop_t = sw_t
                     if use_int8_host:
                         offload_session.commit_fwd_tile(layer_idx, ti, rows)
                     else:
@@ -2436,6 +2445,8 @@ def _mlp_tiled_backward(
         else:
             d_sw_t = _base_mm_nn(dyd_t, binding.w_down, fp8, "down", nvfp4_mode=binding.nvfp4_bwd_mode)
             d_hd_t = _scaled_mm_grad(dyd_t, lc.b_d, s_d, dt) if d_hd_all is None else d_hd_all[t0:t1]
+        # Release the full augmented down product once tile slices own their views.
+        d_sw_raw = None
         _add_dropped_mm_(d_sw_t, d_hd_t, lc.a_d, binding.drop_d, seed_d, base_row=t0)
         dgu_amax_t: torch.Tensor | None = None
         gu_nvfp4_entry = binding.fp8.nvfp4_gu if binding.fp8 is not None else None
@@ -3276,10 +3287,12 @@ def _qkvg_bwd_dx_mm(
     qkvg_nvfp4_entry: PackedNvfp4Weight | None,
     qkvg_nvfp4_plan: Nvfp4DelayedPrequantPlan | None,
     qkvg_bwd_aug: PackedNvfp4Weight | None,
+    prefix_prequantized: bool = False,
 ) -> torch.Tensor:
     if qkvg_nvfp4_plan is not None:
         assert qkvg_nvfp4_entry is not None
-        quantize_nvfp4_prefix(d_qkvg, qkvg_nvfp4_plan)
+        if not prefix_prequantized:
+            quantize_nvfp4_prefix(d_qkvg, qkvg_nvfp4_plan)
         res = nvfp4_frozen_bwd_mm_prequant(qkvg_nvfp4_plan, qkvg_nvfp4_entry, dtype=dt)
         return res[:, :hidden] if (qkvg_nvfp4_entry.n_aug_tail > 0 and qkvg_bwd_aug is None) else res
     if qkvg_bwd_aug is not None:
@@ -3309,6 +3322,7 @@ def _qkvg_bwd_dx_and_dh(
     qkvg_nvfp4_plan: Nvfp4DelayedPrequantPlan | None,
     qkvg_bwd_aug: PackedNvfp4Weight | None,
     use_bmm_kv_dh: bool,
+    prefix_prequantized: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
     """Compute shared-dropout ``qkvg`` backward ``(d_h1_pre, dh_qkv)`` across eager and static-graph paths."""
     lc = binding.lora_cache
@@ -3323,6 +3337,7 @@ def _qkvg_bwd_dx_and_dh(
             qkvg_nvfp4_entry=qkvg_nvfp4_entry,
             qkvg_nvfp4_plan=qkvg_nvfp4_plan,
             qkvg_bwd_aug=qkvg_bwd_aug,
+            prefix_prequantized=prefix_prequantized,
         )
         if d_h1_raw.shape[1] == qkvg_bwd_aug.n_dim:
             d_h1_pre = d_h1_raw[:, :hidden]
@@ -4350,9 +4365,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 attn_out, (q_leaf, k_leaf, v_leaf), d_attn_4d, retain_graph=tier <= TIER_ATTN_KEPT_DOWN_EXEMPT
             )
             del d_attn_2d, d_attn_4d, attn_out, v_leaf
-        fused_qkv_qk_norm_scale_rope_bwd(
+        qkvg_prefix_preq = fused_qkv_qk_norm_scale_rope_bwd(
             dq_rot, dk_rot, dv_out, q_leaf.detach(), k_leaf.detach(), q_rstd, k_rstd, cos, sin, d_qkvg,
             qk_scale=binding.qk_scale,
+            nvfp4_plan=qkvg_nvfp4_plan,
         )
         del dq_rot, dk_rot, dv_out, q_leaf, k_leaf, q_rstd, k_rstd
 
@@ -4424,6 +4440,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 qkvg_nvfp4_entry=qkvg_nvfp4_entry,
                 qkvg_nvfp4_plan=qkvg_nvfp4_plan,
                 qkvg_bwd_aug=qkvg_bwd_aug,
+                prefix_prequantized=qkvg_prefix_preq,
             )
 
         if shared_qkv:
@@ -4442,6 +4459,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 qkvg_nvfp4_plan=qkvg_nvfp4_plan,
                 qkvg_bwd_aug=qkvg_bwd_aug,
                 use_bmm_kv_dh=use_bmm_kv_dh,
+                prefix_prequantized=qkvg_prefix_preq,
             )
             da_qkv_dt = a_q.dtype if (a_q.dtype == a_k.dtype == a_v.dtype) else torch.float32
             use_fused_h1_drop = (
@@ -5284,8 +5302,19 @@ def _static_bwd_layer(
     if ev_o_done is not None:
         main_stream.wait_event(ev_o_done)
         _release_dw_temps()
-    fused_qkv_qk_norm_scale_rope_bwd(
-        dq_rot, dk_rot, dv_out, save.q_rot, save.k_rot, save.q_rstd, save.k_rstd, cos, sin, d_qkvg, qk_scale=binding.qk_scale
+    qkvg_prefix_preq = fused_qkv_qk_norm_scale_rope_bwd(
+        dq_rot,
+        dk_rot,
+        dv_out,
+        save.q_rot,
+        save.k_rot,
+        save.q_rstd,
+        save.k_rstd,
+        cos,
+        sin,
+        d_qkvg,
+        qk_scale=binding.qk_scale,
+        nvfp4_plan=qkvg_nvfp4_plan,
     )
 
     # 5. QKV LoRA backward + input_layernorm backward
@@ -5324,6 +5353,7 @@ def _static_bwd_layer(
             qkvg_nvfp4_entry=qkvg_nvfp4_entry,
             qkvg_nvfp4_plan=qkvg_nvfp4_plan,
             qkvg_bwd_aug=qkvg_bwd_aug,
+            prefix_prequantized=qkvg_prefix_preq,
         )
 
     d_h1_pre, dh_qkv = _qkvg_bwd_dx_and_dh(
@@ -5341,6 +5371,7 @@ def _static_bwd_layer(
         qkvg_nvfp4_plan=qkvg_nvfp4_plan,
         qkvg_bwd_aug=qkvg_bwd_aug,
         use_bmm_kv_dh=True,
+        prefix_prequantized=qkvg_prefix_preq,
     )
 
     def _acc_da_qkv(h_src: torch.Tensor) -> None:

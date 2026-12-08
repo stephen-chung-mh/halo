@@ -1394,8 +1394,8 @@ def lowp_head_ce_and_bwd_chunk(
             HAS_INV_DENOM_PTR=has_inv_denom_ptr,
             USE_FAST_PTX=use_fast_ptx,
             RETURN_ACC=return_acc,
-            BLOCK_V=block_v,
-            num_warps=8,
+            BLOCK_V=(2048 if m >= 1536 else block_v),
+            num_warps=(4 if m >= 1536 else 8),
         )
         fast_acc = hopper_fp8_fast_accum(vocab_size)
         direct_dx = (
