@@ -27,6 +27,15 @@ __all__ = [
 NVFP4_FWD_MIN_TOKENS = 1536
 
 
+def _nvfp4_fwd_min_tokens() -> int:
+    return env_int("HALO_NVFP4_FWD_MIN_TOKENS", NVFP4_FWD_MIN_TOKENS)
+
+
+def _nvfp4_bwd_aug_min_tokens() -> int:
+    # Live B200 1024x1 verification showed nvfp4_w_bwd_aug=ON improves both throughput (-0.41 ms) and loss_mean.
+    return env_int("HALO_NVFP4_BWD_AUG_MIN_TOKENS", 512)
+
+
 @dataclass(frozen=True)
 class PrecisionGraphKey:
     """Named, immutable precision component of CUDA-graph keys (replaces fragile positional tuples).
@@ -169,7 +178,7 @@ def resolve_effective_nvfp4_fwd_mode(
     tail_rows = tokens % tile_rows if tile_rows > 0 else 0
     if (tokens % 16 != 0) or (tail_rows % 16 != 0):
         return "off"
-    if tokens <= NVFP4_FWD_MIN_TOKENS:
+    if tokens <= _nvfp4_fwd_min_tokens():
         if existing_nvfp4_fwd_mode == requested_mode:
             return requested_mode
         return "off"
@@ -210,7 +219,8 @@ def should_use_1k_deepgemm_sub(
     Keeping an already-packed full-MXFP8 cache avoids shadow restore/repack thrashing on uneven tail microbatches.
     """
     return (
-        backend == "mxfp8"
+        env_flag("HALO_1K_DEEPGEMM_SUB", True)
+        and backend == "mxfp8"
         and tokens is not None
         and tokens <= 1024
         and backend_pref == "auto"
@@ -300,7 +310,7 @@ def resolve_precision_plan(
         )
 
     auto_eligible = single_gpu and (tokens is None or tokens >= min_m)
-    sm90_oproj_max_tok = env_int("HALO_SM90_OPROJ_BF16_MAX_TOKENS", 0)
+    sm90_oproj_max_tok = env_int("HALO_SM90_OPROJ_BF16_MAX_TOKENS", NVFP4_FWD_MIN_TOKENS)
     sticky_full_fp8_no_bf16 = (
         existing_fp8_pack_mode == "all" and not existing_bf16_fwd_roles
     ) or existing_mxfp8_pack_mode == "all" or has_existing_mxfp8_pack
@@ -357,7 +367,7 @@ def resolve_precision_plan(
     )
     mxfp8_w_aug = bool(fp8_be == "mxfp8" and eff_fp8 == "all" and frozen_fp8.frozen_fp8_mxfp8_w_aug_enabled())
     nvfp4_w_aug = bool(eff_nvfp4_fwd != "off" and nvfp4_adjoint.nvfp4_w_aug_enabled())
-    nvfp4_w_bwd_aug_shape_ok = tokens is None or tokens > NVFP4_FWD_MIN_TOKENS or existing_nvfp4_w_bwd_aug
+    nvfp4_w_bwd_aug_shape_ok = tokens is None or tokens > _nvfp4_bwd_aug_min_tokens() or existing_nvfp4_w_bwd_aug
     nvfp4_w_bwd_aug = bool(has_nvfp4 and nvfp4_w_bwd_aug_shape_ok and nvfp4_adjoint.nvfp4_w_bwd_aug_enabled())
     int4_gu = resolve_int4_gu_enabled(fp8_mode=eff_fp8, nvfp4_enabled=has_nvfp4)
 

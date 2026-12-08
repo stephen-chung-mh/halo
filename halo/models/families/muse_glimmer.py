@@ -149,6 +149,7 @@ from halo.models.lora_cache import (
     _pack_frozen_group,
     _resolve_lora_cache,
     _sync_lora_caches,
+    lora_optim_epoch,
 )
 from halo.models.lowp_weight_packs import (
     BOUND_ATTR,
@@ -2868,6 +2869,17 @@ def _post_attn_pre_ff_norm_fwd(
             fp8_1x128_out=(h2_fp8 if h2_fp8_kind == "deepgemm" else None),
             fp8_1x128_tile_rows=h2_fp8_tile_rows,
         )
+    if (
+        binding.fp8 is not None
+        and binding.fp8.calib_gu_box is not None
+        and h2 is not None
+        and not (h2.is_cuda and torch.cuda.is_current_stream_capturing())
+    ):
+        scale_adj = (1.0 - binding.drop_gu) if (use_h2_dual and binding.drop_gu > 0.0) else 1.0
+        cur_am = h2.detach().abs().amax(dim=0).float() * scale_adj
+        box = binding.fp8.calib_gu_box
+        box[0] = cur_am if box[0] is None else torch.maximum(box[0], cur_am)
+        box[1] = lora_optim_epoch()
     return (
         x_mid, h2, (h2_in if use_gu_aug else h2), h2_drop_buf, h2_drop_tiled, h2_dual_buf, h2_fp8,
         use_gu_aug, arena_gu_ok, use_h2_dual, rstd_post_attn, rstd_pre_ff,

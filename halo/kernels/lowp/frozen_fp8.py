@@ -55,6 +55,7 @@ __all__ = [
     "fused_swiglu_fwd_b32_int4_fp8_drop",
     "fused_swiglu_fwd_fp8_drop",
     "fused_swiglu_fwd_nvfp4_drop",
+    "hopper_fp8_fast_accum",
     "pack_frozen_weight_fp8",
     "pack_mxfp8_tail_slice",
     "prealloc_bwd_fp8_scratch",
@@ -204,6 +205,47 @@ def _mxfp8_mm_nt(
     return res
 
 
+def hopper_fp8_fast_accum(k_dim: int = 0) -> bool:
+    """Return whether Hopper rowwise ``torch._scaled_mm`` uses FP22 fast accumulation (default on for SM90).
+
+    Controlled by ``HALO_SM90_FP8_FAST_ACCUM`` (``'1'/'on'`` default, ``'0'/'off'``, or an integer K ceiling
+    such as ``'40000'`` so ultra-long-K sparse contractions keep FP32 accumulation).
+    """
+    raw = env_str("HALO_SM90_FP8_FAST_ACCUM", "1").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if raw in ("", "1", "true", "on", "yes", "all"):
+        return True
+    try:
+        return int(k_dim) <= int(raw)
+    except ValueError:
+        return True
+
+
+def _hopper_scaled_mm(
+    aq: torch.Tensor,
+    bq_t: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run Hopper rowwise ``torch._scaled_mm`` with optional zero-alloc ``out`` and fast accumulation."""
+    fa = hopper_fp8_fast_accum(int(aq.shape[1]))
+    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
+        torch._scaled_mm(
+            aq, bq_t, scale_a=scale_a, scale_b=scale_b, out_dtype=torch.bfloat16, use_fast_accum=fa, out=out
+        )
+        return out
+    res = torch._scaled_mm(
+        aq, bq_t, scale_a=scale_a, scale_b=scale_b, out_dtype=torch.bfloat16, use_fast_accum=fa
+    )
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
 def frozen_fp8_backend_pref() -> str:
     """Return validated FP8 backend preference (``'auto'``, ``'mxfp8'``, ``'deepgemm'``, or ``'scaled_mm'``)."""
     pref = env_str("HALO_MUSE_GLIMMER_FROZEN_FP8_BACKEND", "auto").strip().lower() or "auto"
@@ -250,7 +292,7 @@ def _ue8m0_exp_and_inv(amax, FLOOR: tl.constexpr, FMAX: tl.constexpr):
     return exp, inv
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _cast_1x128_packed_ue8m0_kernel(
     x_ptr,
     q_ptr,
@@ -459,7 +501,7 @@ def _cast_colwise_transposed_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _cast_1x32_mxfp8_swizzled_kernel(
     x_ptr,
     q_ptr,
@@ -1620,14 +1662,7 @@ def frozen_fp8_mm_nt_prequant_rowwise(
     assert w_fp8.backend == "scaled_mm" and w_fp8.data_nt is not None and w_fp8.sf_nt is not None
     if aq.shape[0] == 0:
         return out if out is not None else torch.empty((0, w_fp8.n), device=aq.device, dtype=torch.bfloat16)
-    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
-        torch._scaled_mm(aq, w_fp8.data_nt.t(), scale_a=asf, scale_b=w_fp8.sf_nt, out_dtype=torch.bfloat16, out=out)
-        return out
-    res = torch._scaled_mm(aq, w_fp8.data_nt.t(), scale_a=asf, scale_b=w_fp8.sf_nt, out_dtype=torch.bfloat16)
-    if out is not None:
-        out.copy_(res)
-        return out
-    return res
+    return _hopper_scaled_mm(aq, w_fp8.data_nt.t(), asf, w_fp8.sf_nt, out=out)
 
 
 def frozen_fp8_mm_nn_prequant_rowwise(
@@ -1645,14 +1680,7 @@ def frozen_fp8_mm_nn_prequant_rowwise(
         wq_kn, wsf = w_fp8.data_nn, w_fp8.sf_nn
     else:
         wq_kn, wsf = _reconstruct_scaled_mm_nn(w_fp8)
-    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
-        torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
-        return out
-    res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
-    if out is not None:
-        out.copy_(res)
-        return out
-    return res
+    return _hopper_scaled_mm(aq, wq_kn.t(), asf, wsf, out=out)
 
 
 @triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
@@ -2663,20 +2691,13 @@ def frozen_fp8_mm_nt(
         x_pad = torch.zeros((m_pad, k), device=x.device, dtype=x.dtype)
         x_pad[:m].copy_(x)
         aq, asf = cast_rowwise_fp8(x_pad)
-        res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)[:m]
+        res = _hopper_scaled_mm(aq, wq.t(), asf, wsf)[:m]
         if out is not None:
             out.copy_(res)
             return out
         return res
     aq, asf = cast_rowwise_fp8(x)
-    if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
-        torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
-        return out
-    res = torch._scaled_mm(aq, wq.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
-    if out is not None:
-        out.copy_(res)
-        return out
-    return res
+    return _hopper_scaled_mm(aq, wq.t(), asf, wsf, out=out)
 
 
 def frozen_fp8_mm_nn(
@@ -2749,17 +2770,13 @@ def frozen_fp8_mm_nn(
         dy_pad = torch.zeros((m_pad, n), device=dy.device, dtype=dy.dtype)
         dy_pad[:m].copy_(dy)
         aq, asf = cast_rowwise_fp8(dy_pad)
-        res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)[:m]
-    else:
-        aq, asf = cast_rowwise_fp8(dy)
-        if out is not None and out.is_contiguous() and out.dtype == torch.bfloat16:
-            torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16, out=out)
+        res = _hopper_scaled_mm(aq, wq_kn.t(), asf, wsf)[:m]
+        if out is not None:
+            out.copy_(res)
             return out
-        res = torch._scaled_mm(aq, wq_kn.t(), scale_a=asf, scale_b=wsf, out_dtype=torch.bfloat16)
-    if out is not None:
-        out.copy_(res)
-        return out
-    return res
+        return res
+    aq, asf = cast_rowwise_fp8(dy)
+    return _hopper_scaled_mm(aq, wq_kn.t(), asf, wsf, out=out)
 
 
 class _FrozenBaseFP8LinearFn(torch.autograd.Function):

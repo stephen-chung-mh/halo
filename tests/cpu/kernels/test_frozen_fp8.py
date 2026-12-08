@@ -23,6 +23,7 @@ from halo.kernels.lowp.frozen_fp8 import (
     frozen_fp8_reconstruct_bwd_mode,
     frozen_weight_version_key,
     fused_swiglu_fwd_nvfp4_drop,
+    hopper_fp8_fast_accum,
     pack_frozen_weight_fp8,
     release_frozen_fp8_scratch,
 )
@@ -300,6 +301,19 @@ def test_fused_swiglu_fwd_nvfp4_drop_b32_int4_contract() -> None:
     assert tuple(sw0.shape) == (0, inter)
     assert pk0 is not None and pk0.dtype == torch.uint8
     assert tuple(pk0.shape) == (0, b32_int4_packed_row_bytes(inter))
+
+
+def test_hopper_fp8_fast_accum_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Hopper SM90 fast-accum default-on toggle and optional K-ceiling threshold parsing."""
+    monkeypatch.delenv("HALO_SM90_FP8_FAST_ACCUM", raising=False)
+    assert hopper_fp8_fast_accum(6656) is True
+    for val, expected in (("1", True), ("on", True), ("0", False), ("off", False), ("bogus", True)):
+        monkeypatch.setenv("HALO_SM90_FP8_FAST_ACCUM", val)
+        assert hopper_fp8_fast_accum(6656) is expected
+    monkeypatch.setenv("HALO_SM90_FP8_FAST_ACCUM", "40000")
+    assert hopper_fp8_fast_accum(6656) is True
+    assert hopper_fp8_fast_accum(39936) is True
+    assert hopper_fp8_fast_accum(202048) is False
 
 
 if __name__ == "__main__":

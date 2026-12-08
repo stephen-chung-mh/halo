@@ -854,16 +854,16 @@ def _sandwich_bwd_tiled_kernel(
             tl.float32
         )
         gp = 1.0 + tl.load(w_pre_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        dx_from_h2 = (dh2 * gp) * rstd_pre - xm * coeff_pre
+        dx_res = tl.load(dx_res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first")
+        dx_mid_dt = dx_res + dx_from_h2.to(out_dt)
+        tl.store(dx_mid_out_ptr + off, dx_mid_dt, mask=mask, eviction_policy="evict_last")
         if WRITE_H_PRE_DROP:
             h_pre_dt = ((xm * rstd_pre) * gp).to(h_pre_drop_ptr.dtype.element_ty)
             if HAS_DROP_PRE:
                 keep = fmix32_pair_keep_row(base_row + row, c0, hidden, seed_u32, thr_u32, BLOCK_K, EVEN_WIDTH)
                 h_pre_dt = tl.where(keep, h_pre_dt.to(tl.float32) * drop_scale, 0.0).to(h_pre_drop_ptr.dtype.element_ty)
             tl.store(h_pre_drop_ptr + row * stride_h_pre + cols, h_pre_dt, mask=mask, eviction_policy="evict_first")
-        dx_from_h2 = (dh2 * gp) * rstd_pre - xm * coeff_pre
-        dx_res = tl.load(dx_res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first")
-        dx_mid_dt = dx_res + dx_from_h2.to(out_dt)
-        tl.store(dx_mid_out_ptr + off, dx_mid_dt, mask=mask, eviction_policy="evict_last")
         dx_mid = tl.where(mask, dx_mid_dt.to(tl.float32), 0.0)
         if FROM_RESIDUAL:
             acc_post += (dx_mid * gpost) * ((xm - yo) / tl.where(mask, gpost, 1.0))

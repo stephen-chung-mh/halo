@@ -18,7 +18,7 @@ import triton
 import triton.language as tl
 from torch.multiprocessing.reductions import StorageWeakRef
 
-from halo.env import env_flag, env_str
+from halo.env import env_flag, env_int, env_str
 
 logger = logging.getLogger(__name__)
 
@@ -110,10 +110,29 @@ def nvfp4_fwd_mode() -> str:
     return "off"
 
 
+def nvfp4_weight_pack_mode() -> str:
+    """Normalized ``HALO_NVFP4_WEIGHT_PACK`` selector: ``'prod5'`` (5-alpha) or ``'bi8'`` (8-pt bimodal E4M3FN)."""
+    raw = (env_str("HALO_NVFP4_WEIGHT_PACK", "prod5") or "prod5").strip().lower()
+    return "bi8" if raw == "bi8" else "prod5"
+
+
+def nvfp4_fwd_calib_sq_mode() -> str:
+    """Normalized ``HALO_NVFP4_FWD_CALIB_SQ`` mode: ``'off'`` (norm SQ), ``'none'`` (no SQ), or ``'step1'`` (online SQ)."""
+    raw = (env_str("HALO_NVFP4_FWD_CALIB_SQ", "off") or "off").strip().lower()
+    if raw in ("1", "true", "on", "yes", "step1", "online"):
+        return "step1"
+    if raw in ("none", "nosq", "disable"):
+        return "none"
+    return "off"
+
+
 def nvfp4_fwd_prefix_layers(num_layers: int) -> int:
     """Early-depth prefix layer count (~30.8% of depth, e.g. 16 of 52 layers) for depth-selective forward NVFP4."""
     if num_layers <= 0:
         return 0
+    override = env_int("HALO_NVFP4_FWD_PREFIX_LAYERS", -1)
+    if override >= 0:
+        return min(num_layers, override)
     return max(1, (num_layers * 4 + 6) // 13)
 
 
@@ -132,6 +151,21 @@ def nvfp4_w_bwd_aug_enabled() -> bool:
     return env_flag(_W_BWD_AUG_ENV_NAME, True)
 
 
+def nvfp4_fwd_role_layers(role: str, num_layers: int) -> int:
+    """Role-specific forward NVFP4 prefix layer count (defaults to :func:`nvfp4_fwd_prefix_layers`)."""
+    if num_layers <= 0:
+        return 0
+    if role == "gu":
+        ov = env_int("HALO_NVFP4_FWD_GU_LAYERS", -1)
+        if ov >= 0:
+            return min(num_layers, ov)
+    elif role == "down":
+        ov = env_int("HALO_NVFP4_FWD_DOWN_LAYERS", -1)
+        if ov >= 0:
+            return min(num_layers, ov)
+    return nvfp4_fwd_prefix_layers(num_layers)
+
+
 def nvfp4_fwd_uses(
     role: str,
     layer_idx: int,
@@ -144,7 +178,7 @@ def nvfp4_fwd_uses(
     mode = nvfp4_fwd_mode() if mode_override is None else mode_override
     if mode in ("off", "auto") or not supports_nvfp4_adjoint(device):
         return False
-    if layer_idx < 0 or layer_idx >= nvfp4_fwd_prefix_layers(num_layers):
+    if layer_idx < 0 or layer_idx >= nvfp4_fwd_role_layers(role, num_layers):
         return False
     return role in _FWD_VALID_MODES[mode]
 
@@ -283,6 +317,37 @@ def _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, alpha: tl.constexpr):
 
 
 @triton.jit
+def _eval_mse_e4m3_u8(w_e, w_o, base_u8, delta: tl.constexpr, s_glob):
+    """Evaluate exact discrete E4M3FN lattice neighbor ``clamp(base_u8 + delta, 1, 126)`` via Blackwell PTX."""
+    u8_c = tl.minimum(tl.maximum(base_u8 + delta, 1), 126).to(tl.uint8)
+    sf_c = u8_c.to(tl.float8e4nv, bitcast=True)
+    eff_s = tl.maximum(sf_c.to(tl.float32) * s_glob, 1e-12)
+    inv_eff_s = (1.0 / eff_s)[:, :, None]
+    packed_u32, pair_err = tl.inline_asm_elementwise(
+        asm=(
+            "{ .reg .b8 tmp; .reg .b32 h2; .reg .b16 h0, h1; .reg .f32 d0, d1, e0, e1;"
+            " cvt.rn.satfinite.e2m1x2.f32 tmp, $3, $2;"
+            " cvt.rn.f16x2.e2m1x2 h2, tmp;"
+            " mov.b32 {h0, h1}, h2;"
+            " cvt.f32.f16 d0, h0;"
+            " cvt.f32.f16 d1, h1;"
+            " sub.f32 e0, d0, $2;"
+            " sub.f32 e1, d1, $3;"
+            " mul.f32 e0, e0, e0;"
+            " fma.rn.f32 $1, e1, e1, e0;"
+            " cvt.u32.u8 $0, tmp; }"
+        ),
+        constraints="=r,=f,f,f",
+        args=[w_e * inv_eff_s, w_o * inv_eff_s],
+        dtype=(tl.uint32, tl.float32),
+        is_pure=True,
+        pack=1,
+    )
+    err = tl.sum(pair_err, axis=2) * (eff_s * eff_s)
+    return err, sf_c, packed_u32
+
+
+@triton.jit
 def _pack_nvfp4_weight_mse_kernel(
     w_ptr,
     out_q_ptr,
@@ -297,8 +362,9 @@ def _pack_nvfp4_weight_mse_kernel(
     TRANSPOSE: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K_GRP: tl.constexpr,
+    USE_BI8: tl.constexpr = False,
 ):
-    """Single-pass Blackwell PTX 5-alpha MSE weight packer writing ``[N, K_AUG/2]`` nibbles and ``SWIZZLE_32_4_4`` scales."""
+    """Single-pass Blackwell PTX MSE weight packer (5-alpha or bimodal 8-point E4M3FN lattice)."""
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
 
@@ -331,35 +397,61 @@ def _pack_nvfp4_weight_mse_kernel(
     w_e, w_o = tl.split(tl.reshape(w_2d, (BLOCK_N, BLOCK_K_GRP, 8, 2)))
     gmax = tl.maximum(tl.maximum(tl.max(tl.abs(w_e), axis=2), tl.max(tl.abs(w_o), axis=2)), 1e-12)
 
-    best_err, best_sf, best_pk = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 0.72)
+    if USE_BI8:
+        base_f8 = tl.minimum((gmax * (1.0 / 6.0)) * inv_s_glob, 448.0).to(tl.float8e4nv)
+        base_u8 = tl.minimum(tl.maximum(base_f8.to(tl.uint8, bitcast=True).to(tl.int32), 1), 126)
+        best_err, best_sf, best_pk = _eval_mse_e4m3_u8(w_e, w_o, base_u8, 0, s_glob)
+        ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, -1, s_glob)
+        bc = ec < best_err
+        best_err, best_sf, best_pk = tl.where(bc, ec, best_err), tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+        ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, 1, s_glob)
+        bc = ec < best_err
+        best_err, best_sf, best_pk = tl.where(bc, ec, best_err), tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+        ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, 4, s_glob)
+        bc = ec < best_err
+        best_err, best_sf, best_pk = tl.where(bc, ec, best_err), tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+        ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, 5, s_glob)
+        bc = ec < best_err
+        best_err, best_sf, best_pk = tl.where(bc, ec, best_err), tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+        ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, -2, s_glob)
+        bc = ec < best_err
+        best_err, best_sf, best_pk = tl.where(bc, ec, best_err), tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+        ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, 3, s_glob)
+        bc = ec < best_err
+        best_err, best_sf, best_pk = tl.where(bc, ec, best_err), tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+        ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, 6, s_glob)
+        bc = ec < best_err
+        best_sf, best_pk = tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+    else:
+        best_err, best_sf, best_pk = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 0.72)
 
-    err1, sf1, pk1 = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 0.80)
-    b1 = err1 < best_err
-    best_err = tl.where(b1, err1, best_err)
-    best_sf = tl.where(b1, sf1, best_sf)
-    best_pk = tl.where(b1[:, :, None], pk1, best_pk)
+        err1, sf1, pk1 = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 0.80)
+        b1 = err1 < best_err
+        best_err = tl.where(b1, err1, best_err)
+        best_sf = tl.where(b1, sf1, best_sf)
+        best_pk = tl.where(b1[:, :, None], pk1, best_pk)
 
-    err2, sf2, pk2 = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 0.88)
-    b2 = err2 < best_err
-    best_err = tl.where(b2, err2, best_err)
-    best_sf = tl.where(b2, sf2, best_sf)
-    best_pk = tl.where(b2[:, :, None], pk2, best_pk)
+        err2, sf2, pk2 = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 0.88)
+        b2 = err2 < best_err
+        best_err = tl.where(b2, err2, best_err)
+        best_sf = tl.where(b2, sf2, best_sf)
+        best_pk = tl.where(b2[:, :, None], pk2, best_pk)
 
-    err3, sf3, pk3 = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 0.94)
-    b3 = err3 < best_err
-    best_err = tl.where(b3, err3, best_err)
-    best_sf = tl.where(b3, sf3, best_sf)
-    best_pk = tl.where(b3[:, :, None], pk3, best_pk)
+        err3, sf3, pk3 = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 0.94)
+        b3 = err3 < best_err
+        best_err = tl.where(b3, err3, best_err)
+        best_sf = tl.where(b3, sf3, best_sf)
+        best_pk = tl.where(b3[:, :, None], pk3, best_pk)
 
-    err4, sf4, pk4 = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 1.00)
-    b4 = err4 < best_err
-    best_sf = tl.where(b4, sf4, best_sf)
-    best_pk = tl.where(b4[:, :, None], pk4, best_pk)
+        err4, sf4, pk4 = _eval_mse_alpha(w_e, w_o, gmax, inv_s_glob, s_glob, 1.00)
+        b4 = err4 < best_err
+        best_sf = tl.where(b4, sf4, best_sf)
+        best_pk = tl.where(b4[:, :, None], pk4, best_pk)
 
     packed_2d = tl.reshape(best_pk.to(tl.uint8), (BLOCK_N, BLOCK_K_GRP * 8))
     qk_offs = pid_k * (BLOCK_K_GRP * 8) + tl.arange(0, BLOCK_K_GRP * 8)
     tl.store(
-        out_q_ptr + n_offs[:, None] * (K_AUG // 2) + qk_offs[None, :],
+        out_q_ptr + n_offs[:, None].to(tl.int64) * (K_AUG // 2) + qk_offs[None, :],
         packed_2d,
         mask=n_mask[:, None] & (qk_offs[None, :] < (K // 2)),
     )
@@ -428,6 +520,7 @@ def pack_nvfp4_weight_mse(
             TRANSPOSE=transpose_load,
             BLOCK_N=32,
             BLOCK_K_GRP=4,
+            USE_BI8=(nvfp4_weight_pack_mode() == "bi8"),
             num_warps=4,
         )
         return q_u8, out_sf, s_glob
@@ -998,13 +1091,13 @@ def pack_nvfp4_fwd_weight(
     *,
     norm_weight: torch.Tensor | None = None,
     norm_add_one: bool = True,
+    act_amax: torch.Tensor | None = None,
     k_aug_tail: int = 0,
 ) -> PackedNvfp4Weight | None:
     """Pack eligible ``[N, K]`` frozen BF16 weight for forward ``x @ W^T`` NVFP4 execution.
 
     Applies data-free spherical energy conservation ``g_glob = ||W||_F / ||W_hat||_F`` folded into ``global_scale``,
-    and when ``norm_weight`` (length ``K``) is provided, applies data-free static Norm-Weight SmoothQuant
-    ``sq = clamp((|scale_norm| / max(|W_col|))^0.5, 0.25, 4.0)`` absorbed into ``W`` and returned as ``inv_sq``.
+    and SmoothQuant scaling from either observed per-channel ``act_amax`` (median-normalized) or static ``norm_weight``.
     When ``k_aug_tail > 0``, reserves ``k_aug_tail`` disjoint 64-aligned border columns for bi-scaled LoRA-B fusion.
     """
     if (
@@ -1020,7 +1113,14 @@ def pack_nvfp4_fwd_weight(
     if k_aug_tail < 0 or k_aug_tail % 64 != 0 or (k_aug_tail > 0 and k_dim % 64 != 0):
         k_aug_tail = 0
     inv_sq: torch.Tensor | None = None
-    if norm_weight is not None and norm_weight.numel() == k_dim:
+    if act_amax is not None and act_amax.numel() == k_dim:
+        w_amax = weight_nk.abs().amax(dim=0).float().clamp(min=1e-4)
+        x_amax = act_amax.detach().float().to(weight_nk.device).clamp(min=1e-3)
+        sq = (x_amax.sqrt() / w_amax.sqrt()).clamp(0.05, 20.0)
+        sq = (sq / sq.median().clamp(min=1e-6)).clamp(0.05, 20.0)
+        w_kn = (weight_nk * sq.to(weight_nk.dtype)).t()
+        inv_sq = (1.0 / sq).to(weight_nk.dtype).contiguous()
+    elif norm_weight is not None and norm_weight.numel() == k_dim and nvfp4_fwd_calib_sq_mode() != "none":
         w_amax = weight_nk.abs().amax(dim=0).float().clamp(min=1e-6)
         n_raw = norm_weight.detach().float()
         n_scale = (1.0 + n_raw if norm_add_one else n_raw).abs().clamp(min=1e-4)

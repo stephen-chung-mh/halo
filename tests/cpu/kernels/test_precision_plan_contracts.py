@@ -359,8 +359,13 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     assert plan_4k_waug.nvfp4_w_bwd_aug is False
 
     monkeypatch.setenv("HALO_NVFP4_W_BWD_AUG", "1")
+    # Default HALO_NVFP4_BWD_AUG_MIN_TOKENS=512 enables W_bwd_aug at 1024x1 (Pareto win) and disables at <=512.
+    assert resolve_precision_plan(dev, tokens=1024, auto_min_m=1024).nvfp4_w_bwd_aug is True
+    assert resolve_precision_plan(dev, tokens=512, auto_min_m=512).nvfp4_w_bwd_aug is False
+    monkeypatch.setenv("HALO_NVFP4_BWD_AUG_MIN_TOKENS", "1536")
     assert resolve_precision_plan(dev, tokens=1024, auto_min_m=1024).nvfp4_w_bwd_aug is False
     assert resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, existing_nvfp4_w_bwd_aug=True).nvfp4_w_bwd_aug is True
+    monkeypatch.delenv("HALO_NVFP4_BWD_AUG_MIN_TOKENS", raising=False)
     plan_4k_bwd = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
     assert plan_4k_bwd.nvfp4_w_bwd_aug is True
     assert plan_4k_bwd.nvfp4_w_bwd_aug_for_tokens(4096) is True
@@ -515,7 +520,17 @@ def test_auto_mode_isolates_small_tokens_multi_gpu_non_muse_and_standalone_calle
     assert ph2k.fp8_mode == "all" and ph2k.ce_mode == "fp8"
     for short_tok in (1024, 1536):
         phs = resolve_precision_plan(dev, tokens=short_tok, auto_min_m=1024, model_qualified=True, single_gpu=True)
-        assert phs.fp8_mode == "bwd" and phs.fp8_backend == "scaled_mm" and phs.ce_mode == "off"
+        assert (
+            phs.fp8_mode == "all"
+            and phs.fp8_backend == "scaled_mm"
+            and phs.bf16_fwd_roles == frozenset({"o"})
+            and phs.ce_mode == "off"
+        )
+    monkeypatch.setenv("HALO_SM90_OPROJ_BF16_MAX_TOKENS", "0")
+    for short_tok in (1024, 1536):
+        phs_bwd = resolve_precision_plan(dev, tokens=short_tok, auto_min_m=1024, model_qualified=True, single_gpu=True)
+        assert phs_bwd.fp8_mode == "bwd" and phs_bwd.fp8_backend == "scaled_mm" and phs_bwd.ce_mode == "off"
+    monkeypatch.delenv("HALO_SM90_OPROJ_BF16_MAX_TOKENS", raising=False)
     # Sticky R19: existing 'all' pack from a wider microbatch must not thrash back to 'bwd' on a 1024 tail.
     ph1k_sticky = resolve_precision_plan(
         dev, tokens=1024, auto_min_m=1024, model_qualified=True, single_gpu=True, existing_fp8_pack_mode="all"
@@ -620,11 +635,15 @@ def test_auto_mode_nvfp4_w_bwd_aug_isolation(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
 
     p_1k = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, single_gpu=True, model_qualified=True)
-    assert p_1k.nvfp4_mode == "all" and p_1k.nvfp4_w_bwd_aug is False
+    assert p_1k.nvfp4_mode == "all" and p_1k.nvfp4_w_bwd_aug is True
+    monkeypatch.setenv("HALO_NVFP4_BWD_AUG_MIN_TOKENS", "1536")
+    p_1k_gated = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, single_gpu=True, model_qualified=True)
+    assert p_1k_gated.nvfp4_mode == "all" and p_1k_gated.nvfp4_w_bwd_aug is False
     p_1k_sticky = resolve_precision_plan(
         dev, tokens=1024, auto_min_m=1024, single_gpu=True, model_qualified=True, existing_nvfp4_w_bwd_aug=True
     )
     assert p_1k_sticky.nvfp4_w_bwd_aug is True and p_1k_sticky.nvfp4_w_bwd_aug_for_tokens(1024) is True
+    monkeypatch.delenv("HALO_NVFP4_BWD_AUG_MIN_TOKENS", raising=False)
     p_4k = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024, single_gpu=True, model_qualified=True)
     assert p_4k.nvfp4_mode == "all" and p_4k.nvfp4_w_bwd_aug is True and p_4k.nvfp4_w_bwd_aug_for_tokens(4096) is True
 

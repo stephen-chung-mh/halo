@@ -694,7 +694,7 @@ def warm_fused_linear_ce_kernel(
             targets,
             losses,
             correct,
-            inv_denom,
+            inv_denom if has_ptr else logits,
             1.0,
             logits.stride(0),
             vocab_size,

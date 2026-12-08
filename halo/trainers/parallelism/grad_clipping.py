@@ -7,6 +7,7 @@ import math
 import types
 from collections import OrderedDict
 from collections.abc import Callable
+from operator import attrgetter
 
 import torch
 import torch.distributed as dist
@@ -298,26 +299,28 @@ class GradientClippingMixin:
         if "zero_grad" in model.__dict__ or getattr(model, "_halo_fast_zero_grad_installed", False):
             return
         orig_zero_grad = model.zero_grad
-        state: dict[str, object] = {"trainable": None, "frozen": ()}
+        get_rg = attrgetter("requires_grad")
+        state: dict[str, object] = {"trainable": None, "all_params": (), "grad_flags": ()}
 
         def fast_zero_grad(set_to_none: bool = True) -> None:
             trainable: tuple[nn.Parameter, ...] | None = state["trainable"]  # type: ignore[assignment]
-            frozen: tuple[nn.Parameter, ...] = state["frozen"]  # type: ignore[assignment]
             if trainable is None:
-                all_params = list(model.parameters())
+                all_params = tuple(model.parameters())
                 tr = tuple(p for p in all_params if p.requires_grad)
-                fr = tuple(p for p in all_params if not p.requires_grad)
-                if tr and len(tr) * 2 < len(all_params):
+                if tr:
                     state["trainable"] = tr
-                    state["frozen"] = fr
+                    state["all_params"] = all_params
+                    state["grad_flags"] = tuple(map(get_rg, all_params))
                 else:
                     state["trainable"] = ()
-                    state["frozen"] = ()
+                    state["all_params"] = ()
+                    state["grad_flags"] = ()
                 orig_zero_grad(set_to_none=set_to_none)
                 return
-            if not trainable or any(not p.requires_grad for p in trainable) or any(p.requires_grad for p in frozen):
+            if not trainable or tuple(map(get_rg, state["all_params"])) != state["grad_flags"]:  # type: ignore[arg-type]
                 state["trainable"] = None
-                state["frozen"] = ()
+                state["all_params"] = ()
+                state["grad_flags"] = ()
                 orig_zero_grad(set_to_none=set_to_none)
                 return
             for p in trainable:

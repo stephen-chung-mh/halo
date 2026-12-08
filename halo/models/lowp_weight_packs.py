@@ -32,6 +32,7 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     batched_pack_nvfp4_bwd_lora_b,
     batched_pack_nvfp4_lora_b,
     discard_nvfp4_weights,
+    nvfp4_fwd_calib_sq_mode,
     nvfp4_fwd_uses,
     pack_nvfp4_adjoint_weight,
     pack_nvfp4_fwd_weight,
@@ -71,6 +72,7 @@ __all__ = [
 
 PACK_ATTR = "_halo_frozen_fp8_pack"
 BOUND_ATTR = "_halo_frozen_fp8_bound"
+_CALIB_GU_AMAX_ATTR = "_halo_calib_gu_amax"
 
 _pack_seq = 0
 
@@ -109,6 +111,7 @@ class LayerLowpPack:
     pack_gen: int = field(default_factory=next_pack_gen)
     # A graph key can outlive this pack; keep a unique token without pinning its weights.
     graph_token: object = field(default_factory=object, init=False, compare=False, repr=False)
+    calib_gu_box: list | None = field(default=None, compare=False, hash=False, repr=False)
 
 
 w_aug_plan_cache: dict[tuple, tuple[list, list, list]] = {}
@@ -671,6 +674,21 @@ def attach_frozen_lowp_packs(
         fwd_nvfp4_gu_on = nvfp4_fwd != "off" and nvfp4_fwd_uses(
             "gu", layer_idx, num_layers, device, mode_override=nvfp4_fwd
         )
+        calib_sq_mode = nvfp4_fwd_calib_sq_mode()
+        calib_gu_box: list | None = None
+        calib_gu_amax: torch.Tensor | None = None
+        calib_gu_ready = False
+        if calib_sq_mode == "step1" and fwd_nvfp4_gu_on:
+            box = getattr(layer, _CALIB_GU_AMAX_ATTR, None)
+            if box is None:
+                box = [None, -1]
+                setattr(layer, _CALIB_GU_AMAX_ATTR, box)
+            if box[0] is not None and lora_optim_epoch() > box[1]:
+                calib_gu_ready = True
+                calib_gu_amax = box[0]
+            else:
+                fwd_nvfp4_gu_on = False
+                calib_gu_box = box
         fwd_nvfp4_down_on = nvfp4_fwd != "off" and nvfp4_fwd_uses(
             "down", layer_idx, num_layers, device, mode_override=nvfp4_fwd
         )
@@ -715,7 +733,11 @@ def attach_frozen_lowp_packs(
         )
         layer_nvfp4_w_bwd_aug = any(t > 0 for t in nvfp4_bwd_aug_tails)
         cached = getattr(layer, PACK_ATTR, None)
-        sq_norm_key = frozen_weight_version_key(binding.w_pre_ff) if fwd_nvfp4_gu_on else None
+        sq_norm_key = (
+            frozen_weight_version_key(binding.w_pre_ff) if fwd_nvfp4_gu_on else None,
+            calib_sq_mode,
+            calib_gu_ready,
+        )
         shadow_active = has_bf16_shadow(layer)
         shadow_valid = (
             shadow_active
@@ -879,6 +901,7 @@ def attach_frozen_lowp_packs(
                         binding.w_gu,
                         norm_weight=binding.w_pre_ff,
                         norm_add_one=norm_add_one,
+                        act_amax=calib_gu_amax,
                         k_aug_tail=nvfp4_aug_tails[0],
                     )
                     if fwd_nvfp4_gu_on
@@ -979,6 +1002,7 @@ def attach_frozen_lowp_packs(
                     nvfp4_w_aug=layer_nvfp4_w_aug,
                     nvfp4_w_bwd_aug=layer_nvfp4_w_bwd_aug,
                     bf16_fwd_roles=bf16_fwd_roles,
+                    calib_gu_box=calib_gu_box,
                 )
                 setattr(layer, PACK_ATTR, (vkey, pack))
                 setattr(layer, BOUND_ATTR, None)

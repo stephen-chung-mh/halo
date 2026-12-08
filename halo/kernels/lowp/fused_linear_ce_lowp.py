@@ -25,6 +25,7 @@ from halo.kernels.lowp.frozen_fp8 import (
     frozen_fp8_mm_nt,
     frozen_fp8_mode,
     frozen_weight_version_key,
+    hopper_fp8_fast_accum,
     pack_frozen_weight_fp8,
 )
 from halo.kernels.lowp.nvfp4_adjoint import (
@@ -1391,7 +1392,12 @@ def lowp_head_ce_and_bwd_chunk(
             num_warps=8,
         )
         dx_res = torch._scaled_mm(
-            q_f8, plan.fp8_bwd.data_nn.t(), scale_a=s_f8, scale_b=plan.fp8_bwd.sf_nn, out_dtype=torch.bfloat16
+            q_f8,
+            plan.fp8_bwd.data_nn.t(),
+            scale_a=s_f8,
+            scale_b=plan.fp8_bwd.sf_nn,
+            out_dtype=torch.bfloat16,
+            use_fast_accum=hopper_fp8_fast_accum(vocab_size),
         )[:m]
         del q_f8, s_f8
         if dx_out is not None:
