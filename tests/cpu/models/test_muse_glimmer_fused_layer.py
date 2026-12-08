@@ -1870,7 +1870,7 @@ def test_whole_model_prelude_cache_invalidation_and_lora_sync_fast_path():
     # 1) dtype / plan_sig (including bf16_fwd_roles flip) / aug hint mismatch
     assert not state.matches(layers, torch.float16, torch.device("cpu"), plan_sig, False, False)
     assert not state.matches(layers, torch.bfloat16, torch.device("cpu"), ("all",) + plan_sig[1:], False, False)
-    sig_o_bf16 = plan_sig[:12] + (("o",),) + plan_sig[13:]
+    sig_o_bf16 = plan_sig[:13] + (("o",),) + plan_sig[14:]
     assert not state.matches(layers, torch.bfloat16, torch.device("cpu"), sig_o_bf16, False, False)
     assert not state.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, True, False)
 

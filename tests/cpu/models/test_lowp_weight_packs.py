@@ -167,6 +167,18 @@ def test_sync_w_aug_packs_invalidates_on_lora_optim_epoch():
     sync_w_aug_packs([binding], batched_pack_mxfp8_fn=lambda *args, **kwargs: alt_calls.append(1))
     assert len(calls) == 2 and len(alt_calls) == 1
 
+    # Replacing pack_gen must evict prior binding/pack strong references immediately (preventing 33 GiB repack leaks)
+    import gc  # noqa: PLC0415
+    import weakref  # noqa: PLC0415
+
+    old_ref = weakref.ref(pack)
+    pack2 = LayerLowpPack(mode="all", gu=wf, mxfp8_w_aug=True, pack_gen=pack.pack_gen + 1)
+    binding2 = SimpleNamespace(**{**binding.__dict__, "fp8": pack2})
+    del pack, binding
+    sync_w_aug_packs([binding2], batched_pack_mxfp8_fn=_fake_mxfp8)
+    gc.collect()
+    assert old_ref() is None
+
 
 def test_attach_frozen_lowp_packs_cross_family_off_mode_restores_shadows():
     """Generic non-Muse decoder layers pass through attach_frozen_lowp_packs cleanly when mode='off'."""

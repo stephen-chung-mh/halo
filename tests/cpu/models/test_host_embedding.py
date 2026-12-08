@@ -9,10 +9,12 @@ import torch.nn as nn
 from halo.models.host_embedding import (
     _HOST_EMBED_ORIG_ATTR,
     _HOST_EMBED_STATE_ATTR,
+    _lookup_staged_cpu_input_ids,
     _sync_hot_cache_if_needed,
     _weight_state_key,
     maybe_offload_frozen_embedding,
     restore_frozen_embedding,
+    stage_cpu_input_ids,
 )
 from halo.models.remat_planner import (
     TIER_ATTN_KEPT_DOWN_EXEMPT,
@@ -98,6 +100,33 @@ def test_host_embedding_hot_cache_refreshes_on_parent_load_state_dict_and_inplac
     assert restore_frozen_embedding(emb) is True
     assert len(emb._load_state_dict_pre_hooks) == 0
     assert not hasattr(emb, _HOST_EMBED_STATE_ATTR)
+
+
+def test_host_embedding_staged_cpu_input_ids_hit_and_invalidation():
+    gpu_mock = torch.tensor([[1, 20000, 3], [4, 5, 30000]], dtype=torch.long)
+    cpu_src = gpu_mock.clone()
+    stage_cpu_input_ids(gpu_mock, cpu_src)
+    hit = _lookup_staged_cpu_input_ids(gpu_mock)
+    assert hit is not None
+    assert torch.equal(hit, cpu_src.reshape(-1))
+    # Shape/stride slice must miss.
+    assert _lookup_staged_cpu_input_ids(gpu_mock[:, :-1]) is None
+    # In-place mutation of staged CPU source must invalidate.
+    cpu_src[0, 1] = 7
+    assert _lookup_staged_cpu_input_ids(gpu_mock) is None
+    # Re-stage and verify in-place mutation of target tensor invalidates.
+    cpu_src2 = gpu_mock.clone()
+    stage_cpu_input_ids(gpu_mock, cpu_src2)
+    assert _lookup_staged_cpu_input_ids(gpu_mock) is not None
+    gpu_mock[0, 0] = 99
+    assert _lookup_staged_cpu_input_ids(gpu_mock) is None
+    # Non-contiguous CPU source stages cleanly as a contiguous 1D view.
+    nc_src = torch.arange(12, dtype=torch.long).view(3, 4).t()
+    assert not nc_src.is_contiguous()
+    tgt = nc_src.clone()
+    stage_cpu_input_ids(tgt, nc_src)
+    hit_nc = _lookup_staged_cpu_input_ids(tgt)
+    assert hit_nc is not None and torch.equal(hit_nc, nc_src.contiguous().reshape(-1))
 
 
 def test_resolve_layer_tiers_swa_fa_recompute_and_prefer_local_tier0():

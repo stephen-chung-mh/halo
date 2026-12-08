@@ -435,6 +435,204 @@ def _add_2spike_rows_kernel(
     tl.store(dx_ptr + dx_off, acc.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit
+def _ce_2spike_pass1_and_excise(
+    logits_ptr,
+    bias_ptr,
+    targets_ptr,
+    losses_ptr,
+    correct_ptr,
+    inv_denom_ptr,
+    inv_denom_scalar,
+    c_target_ptr,
+    argmax_idx_ptr,
+    c_argmax_ptr,
+    row,
+    row_offset,
+    vocab_size,
+    logit_scale,
+    softcap,
+    inv_softcap,
+    HAS_BIAS: tl.constexpr,
+    HAS_LOGIT_SCALE: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
+    HAS_INV_DENOM_PTR: tl.constexpr,
+    USE_FAST_PTX: tl.constexpr,
+    RETURN_ACC: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    TRACK_TOP2: tl.constexpr,
+):
+    """Shared Pass-1 online softmax + exact 2-spike excision (plus optional top-2 row-amax monoid)."""
+    target_idx = tl.load(targets_ptr + row).to(tl.int64)
+    valid_t = (target_idx >= 0) & (target_idx < vocab_size)
+
+    raw_t = tl.load(logits_ptr + row_offset + target_idx, mask=valid_t, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        raw_t += tl.load(bias_ptr + target_idx, mask=valid_t, other=0.0).to(tl.float32)
+    if HAS_LOGIT_SCALE:
+        raw_t = raw_t * logit_scale
+    if HAS_SOFTCAP:
+        t_t = libdevice.tanh(raw_t * inv_softcap)
+        z_t = softcap * t_t
+    else:
+        t_t = 0.0
+        z_t = raw_t
+
+    row_max = -float("inf")
+    row_sum = 0.0
+    best_val = -float("inf")
+    best_idx = tl.full((), 0, dtype=tl.int64)
+    if TRACK_TOP2:
+        v1 = 0.0
+        v2 = 0.0
+        i1 = tl.full((), -1, dtype=tl.int64)
+
+    for v_start in range(0, vocab_size, BLOCK_V):
+        cols = v_start + tl.arange(0, BLOCK_V)
+        mask = cols < vocab_size
+        raw = tl.load(logits_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_BIAS:
+            raw += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_LOGIT_SCALE:
+            raw = raw * logit_scale
+        if HAS_SOFTCAP:
+            arg = raw * inv_softcap
+            if USE_FAST_PTX:
+                tv = tl.inline_asm_elementwise(
+                    "tanh.approx.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
+                )
+            else:
+                tv = libdevice.tanh(arg)
+            z = softcap * tv
+        else:
+            if TRACK_TOP2:
+                tv = 0.0
+            z = raw
+        z_masked = tl.where(mask, z, -float("inf"))
+        b_max = tl.max(z_masked, axis=0)
+        new_max = tl.maximum(row_max, b_max)
+        if TRACK_TOP2:
+            if USE_FAST_PTX:
+                alpha = tl.math.exp2((row_max - new_max) * 1.4426950408889634)
+                e_block = tl.where(mask, tl.math.exp2((z_masked - new_max) * 1.4426950408889634), 0.0)
+            else:
+                alpha = tl.exp(row_max - new_max)
+                e_block = tl.where(mask, tl.exp(z_masked - new_max), 0.0)
+            row_sum = row_sum * alpha + tl.sum(e_block, axis=0)
+        elif USE_FAST_PTX:
+            row_sum = row_sum * tl.math.exp2((row_max - new_max) * 1.4426950408889634) + tl.sum(
+                tl.where(mask, tl.math.exp2((z_masked - new_max) * 1.4426950408889634), 0.0), axis=0
+            )
+        else:
+            row_sum = row_sum * tl.exp(row_max - new_max) + tl.sum(
+                tl.where(mask, tl.exp(z_masked - new_max), 0.0), axis=0
+            )
+        row_max = new_max
+        block_argmax = v_start + tl.argmax(z_masked, axis=0).to(tl.int64)
+        take = b_max > best_val
+        best_val = tl.where(take, b_max, best_val)
+        best_idx = tl.where(take, block_argmax, best_idx)
+
+        if TRACK_TOP2:
+            # Exact online top-2 monoid of g_j = exp(z_j - row_max) * (1 - t_j^2) over j != target_idx.
+            c64 = cols.to(tl.int64)
+            g_raw = tl.where(mask & (c64 != target_idx), e_block * (1.0 - tv * tv if HAS_SOFTCAP else 1.0), 0.0)
+            v1 = v1 * alpha
+            v2 = v2 * alpha
+            b_v1 = tl.max(g_raw, axis=0)
+            b_i1 = v_start + tl.argmax(g_raw, axis=0).to(tl.int64)
+            b_v2 = tl.max(tl.where(c64 == b_i1, 0.0, g_raw), axis=0)
+            take1 = b_v1 > v1
+            new_v2 = tl.where(take1, tl.maximum(v1, b_v2), tl.maximum(v2, b_v1))
+            new_v1 = tl.where(take1, b_v1, v1)
+            new_i1 = tl.where(take1, b_i1, i1)
+            v1, i1, v2 = new_v1, new_i1, new_v2
+
+    lse = row_max + tl.log(row_sum)
+    tl.store(losses_ptr + row, tl.where(valid_t, lse - z_t, 0.0))
+    if RETURN_ACC:
+        tl.store(correct_ptr + row, (valid_t & (best_idx == target_idx)).to(tl.int32))
+
+    inv_denom = tl.load(inv_denom_ptr).to(tl.float32) if HAS_INV_DENOM_PTR else inv_denom_scalar
+    eff_scale = tl.where(valid_t, inv_denom, 0.0)
+    l_mult = logit_scale if HAS_LOGIT_SCALE else 1.0
+    p_t = tl.exp(z_t - lse)
+    g_t = eff_scale * (1.0 - t_t * t_t if HAS_SOFTCAP else 1.0) * l_mult
+    tl.store(c_target_ptr + row, tl.where(valid_t, -(1.0 - p_t) * g_t, 0.0))
+
+    is_wrong = valid_t & (best_idx != target_idx)
+    raw_a = tl.load(logits_ptr + row_offset + best_idx, mask=is_wrong, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        raw_a += tl.load(bias_ptr + best_idx, mask=is_wrong, other=0.0).to(tl.float32)
+    if HAS_LOGIT_SCALE:
+        raw_a = raw_a * logit_scale
+    if HAS_SOFTCAP:
+        t_a = libdevice.tanh(raw_a * inv_softcap)
+        z_a = softcap * t_a
+    else:
+        t_a = 0.0
+        z_a = raw_a
+    p_a = tl.exp(z_a - lse)
+    g_a = eff_scale * (1.0 - t_a * t_a if HAS_SOFTCAP else 1.0) * l_mult
+    tl.store(argmax_idx_ptr + row, best_idx)
+    tl.store(c_argmax_ptr + row, tl.where(is_wrong, p_a * g_a, 0.0))
+
+    if TRACK_TOP2:
+        max_g_no_spikes = tl.where(i1 == best_idx, v2, v1)
+        row_amax = (max_g_no_spikes / tl.maximum(row_sum, 1e-30)) * eff_scale * l_mult
+    else:
+        row_amax = 0.0
+    return lse, eff_scale, target_idx, best_idx, row_amax
+
+
+@triton.jit
+def _ce_2spike_block_dz(
+    logits_ptr,
+    bias_ptr,
+    row_offset,
+    cols,
+    in_v,
+    target_idx,
+    best_idx,
+    lse,
+    eff_scale,
+    logit_scale,
+    softcap,
+    inv_softcap,
+    HAS_BIAS: tl.constexpr,
+    HAS_LOGIT_SCALE: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
+    USE_FAST_PTX: tl.constexpr,
+):
+    """Compute one ``BLOCK_V`` tile of excised dense softmax gradient ``dz`` for Pass-2 quantization."""
+    raw = tl.load(logits_ptr + row_offset + cols, mask=in_v, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        raw += tl.load(bias_ptr + cols, mask=in_v, other=0.0).to(tl.float32)
+    if HAS_LOGIT_SCALE:
+        raw = raw * logit_scale
+    if HAS_SOFTCAP:
+        arg = raw * inv_softcap
+        if USE_FAST_PTX:
+            tv = tl.inline_asm_elementwise(
+                "tanh.approx.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
+            )
+        else:
+            tv = libdevice.tanh(arg)
+        z = softcap * tv
+    else:
+        tv = 0.0
+        z = raw
+    p = tl.math.exp2((z - lse) * 1.4426950408889634) if USE_FAST_PTX else tl.exp(z - lse)
+    c64 = cols.to(tl.int64)
+    is_spike = (c64 == target_idx) | (c64 == best_idx)
+    dz = tl.where(in_v & (~is_spike), p * eff_scale, 0.0)
+    if HAS_SOFTCAP:
+        dz = dz * (1.0 - tv * tv)
+    if HAS_LOGIT_SCALE:
+        dz = dz * logit_scale
+    return dz
+
+
 @triton.jit(do_not_specialize=["inv_denom_scalar"])
 def _ce_2spike_nvfp4_kernel(
     logits_ptr,
@@ -467,90 +665,11 @@ def _ce_2spike_nvfp4_kernel(
     """Online softmax + 2-spike excision + fused Pass-2 Blackwell NVFP4 PTX emission with analytical ``s_glob``."""
     row = tl.program_id(0).to(tl.int64)
     row_offset = row * stride_row
-    target_idx = tl.load(targets_ptr + row).to(tl.int64)
-    valid_t = (target_idx >= 0) & (target_idx < vocab_size)
-
-    raw_t = tl.load(logits_ptr + row_offset + target_idx, mask=valid_t, other=0.0).to(tl.float32)
-    if HAS_BIAS:
-        raw_t += tl.load(bias_ptr + target_idx, mask=valid_t, other=0.0).to(tl.float32)
-    if HAS_LOGIT_SCALE:
-        raw_t = raw_t * logit_scale
-    if HAS_SOFTCAP:
-        t_t = libdevice.tanh(raw_t * inv_softcap)
-        z_t = softcap * t_t
-    else:
-        t_t = 0.0
-        z_t = raw_t
-
-    row_max = -float("inf")
-    row_sum = 0.0
-    best_val = -float("inf")
-    best_idx = tl.full((), 0, dtype=tl.int64)
-
-    for v_start in range(0, vocab_size, BLOCK_V):
-        cols = v_start + tl.arange(0, BLOCK_V)
-        mask = cols < vocab_size
-        raw = tl.load(logits_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_BIAS:
-            raw += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_LOGIT_SCALE:
-            raw = raw * logit_scale
-        if HAS_SOFTCAP:
-            arg = raw * inv_softcap
-            if USE_FAST_PTX:
-                tv = tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
-                )
-            else:
-                tv = libdevice.tanh(arg)
-            z = softcap * tv
-        else:
-            z = raw
-        z_masked = tl.where(mask, z, -float("inf"))
-        b_max = tl.max(z_masked, axis=0)
-        new_max = tl.maximum(row_max, b_max)
-        if USE_FAST_PTX:
-            row_sum = row_sum * tl.math.exp2((row_max - new_max) * 1.4426950408889634) + tl.sum(
-                tl.where(mask, tl.math.exp2((z_masked - new_max) * 1.4426950408889634), 0.0), axis=0
-            )
-        else:
-            row_sum = row_sum * tl.exp(row_max - new_max) + tl.sum(
-                tl.where(mask, tl.exp(z_masked - new_max), 0.0), axis=0
-            )
-        row_max = new_max
-        block_argmax = v_start + tl.argmax(z_masked, axis=0).to(tl.int64)
-        take = b_max > best_val
-        best_val = tl.where(take, b_max, best_val)
-        best_idx = tl.where(take, block_argmax, best_idx)
-
-    lse = row_max + tl.log(row_sum)
-    tl.store(losses_ptr + row, tl.where(valid_t, lse - z_t, 0.0))
-    if RETURN_ACC:
-        tl.store(correct_ptr + row, (valid_t & (best_idx == target_idx)).to(tl.int32))
-
-    inv_denom = tl.load(inv_denom_ptr).to(tl.float32) if HAS_INV_DENOM_PTR else inv_denom_scalar
-    eff_scale = tl.where(valid_t, inv_denom, 0.0)
-    p_t = tl.exp(z_t - lse)
-    g_t = eff_scale * (1.0 - t_t * t_t if HAS_SOFTCAP else 1.0) * (logit_scale if HAS_LOGIT_SCALE else 1.0)
-    tl.store(c_target_ptr + row, tl.where(valid_t, -(1.0 - p_t) * g_t, 0.0))
-
-    is_wrong = valid_t & (best_idx != target_idx)
-    raw_a = tl.load(logits_ptr + row_offset + best_idx, mask=is_wrong, other=0.0).to(tl.float32)
-    if HAS_BIAS:
-        raw_a += tl.load(bias_ptr + best_idx, mask=is_wrong, other=0.0).to(tl.float32)
-    if HAS_LOGIT_SCALE:
-        raw_a = raw_a * logit_scale
-    if HAS_SOFTCAP:
-        t_a = libdevice.tanh(raw_a * inv_softcap)
-        z_a = softcap * t_a
-    else:
-        t_a = 0.0
-        z_a = raw_a
-    p_a = tl.exp(z_a - lse)
-    g_a = eff_scale * (1.0 - t_a * t_a if HAS_SOFTCAP else 1.0) * (logit_scale if HAS_LOGIT_SCALE else 1.0)
-    tl.store(argmax_idx_ptr + row, best_idx)
-    tl.store(c_argmax_ptr + row, tl.where(is_wrong, p_a * g_a, 0.0))
-
+    lse, eff_scale, target_idx, best_idx, _ = _ce_2spike_pass1_and_excise(
+        logits_ptr, bias_ptr, targets_ptr, losses_ptr, correct_ptr, inv_denom_ptr, inv_denom_scalar,
+        c_target_ptr, argmax_idx_ptr, c_argmax_ptr, row, row_offset, vocab_size, logit_scale, softcap, inv_softcap,
+        HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, HAS_INV_DENOM_PTR, USE_FAST_PTX, RETURN_ACC, BLOCK_V, False,
+    )
     s_glob = tl.maximum(tl.load(s_glob_ptr).to(tl.float32), 1e-12)
     inv_s_glob = 1.0 / s_glob
 
@@ -563,33 +682,10 @@ def _ce_2spike_nvfp4_kernel(
     N_QUAD: tl.constexpr = BLOCK_V // 64
     for v_start in range(0, vocab_size, BLOCK_V):
         cols = v_start + tl.arange(0, BLOCK_V)
-        mask = cols < vocab_size
-        raw = tl.load(logits_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_BIAS:
-            raw += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_LOGIT_SCALE:
-            raw = raw * logit_scale
-        if HAS_SOFTCAP:
-            arg = raw * inv_softcap
-            if USE_FAST_PTX:
-                tv = tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
-                )
-            else:
-                tv = libdevice.tanh(arg)
-            z = softcap * tv
-        else:
-            tv = 0.0
-            z = raw
-        p = tl.math.exp2((z - lse) * 1.4426950408889634) if USE_FAST_PTX else tl.exp(z - lse)
-        c64 = cols.to(tl.int64)
-        is_spike = (c64 == target_idx) | (c64 == best_idx)
-        dz = tl.where(mask & (~is_spike), p * eff_scale, 0.0)
-        if HAS_SOFTCAP:
-            dz = dz * (1.0 - tv * tv)
-        if HAS_LOGIT_SCALE:
-            dz = dz * logit_scale
-
+        dz = _ce_2spike_block_dz(
+            logits_ptr, bias_ptr, row_offset, cols, cols < vocab_size, target_idx, best_idx, lse, eff_scale,
+            logit_scale, softcap, inv_softcap, HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, USE_FAST_PTX,
+        )
         x_e, x_o = tl.split(tl.reshape(dz, (N_GRP, 8, 2)))
         g_max = tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1))
         g_max = tl.maximum(g_max, 1e-12)
@@ -648,90 +744,11 @@ def _ce_2spike_fp8_1x128_kernel(
     """Online softmax + 2-spike excision + fused Pass-2 DeepGEMM 1x128 UE8M0 FP8 emission."""
     row = tl.program_id(0).to(tl.int64)
     row_offset = row * stride_row
-    target_idx = tl.load(targets_ptr + row).to(tl.int64)
-    valid_t = (target_idx >= 0) & (target_idx < vocab_size)
-
-    raw_t = tl.load(logits_ptr + row_offset + target_idx, mask=valid_t, other=0.0).to(tl.float32)
-    if HAS_BIAS:
-        raw_t += tl.load(bias_ptr + target_idx, mask=valid_t, other=0.0).to(tl.float32)
-    if HAS_LOGIT_SCALE:
-        raw_t = raw_t * logit_scale
-    if HAS_SOFTCAP:
-        t_t = libdevice.tanh(raw_t * inv_softcap)
-        z_t = softcap * t_t
-    else:
-        t_t = 0.0
-        z_t = raw_t
-
-    row_max = -float("inf")
-    row_sum = 0.0
-    best_val = -float("inf")
-    best_idx = tl.full((), 0, dtype=tl.int64)
-
-    for v_start in range(0, vocab_size, BLOCK_V):
-        cols = v_start + tl.arange(0, BLOCK_V)
-        mask = cols < vocab_size
-        raw = tl.load(logits_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_BIAS:
-            raw += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_LOGIT_SCALE:
-            raw = raw * logit_scale
-        if HAS_SOFTCAP:
-            arg = raw * inv_softcap
-            if USE_FAST_PTX:
-                tv = tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
-                )
-            else:
-                tv = libdevice.tanh(arg)
-            z = softcap * tv
-        else:
-            z = raw
-        z_masked = tl.where(mask, z, -float("inf"))
-        b_max = tl.max(z_masked, axis=0)
-        new_max = tl.maximum(row_max, b_max)
-        if USE_FAST_PTX:
-            row_sum = row_sum * tl.math.exp2((row_max - new_max) * 1.4426950408889634) + tl.sum(
-                tl.where(mask, tl.math.exp2((z_masked - new_max) * 1.4426950408889634), 0.0), axis=0
-            )
-        else:
-            row_sum = row_sum * tl.exp(row_max - new_max) + tl.sum(
-                tl.where(mask, tl.exp(z_masked - new_max), 0.0), axis=0
-            )
-        row_max = new_max
-        block_argmax = v_start + tl.argmax(z_masked, axis=0).to(tl.int64)
-        take = b_max > best_val
-        best_val = tl.where(take, b_max, best_val)
-        best_idx = tl.where(take, block_argmax, best_idx)
-
-    lse = row_max + tl.log(row_sum)
-    tl.store(losses_ptr + row, tl.where(valid_t, lse - z_t, 0.0))
-    if RETURN_ACC:
-        tl.store(correct_ptr + row, (valid_t & (best_idx == target_idx)).to(tl.int32))
-
-    inv_denom = tl.load(inv_denom_ptr).to(tl.float32) if HAS_INV_DENOM_PTR else inv_denom_scalar
-    eff_scale = tl.where(valid_t, inv_denom, 0.0)
-    p_t = tl.exp(z_t - lse)
-    g_t = eff_scale * (1.0 - t_t * t_t if HAS_SOFTCAP else 1.0) * (logit_scale if HAS_LOGIT_SCALE else 1.0)
-    tl.store(c_target_ptr + row, tl.where(valid_t, -(1.0 - p_t) * g_t, 0.0))
-
-    is_wrong = valid_t & (best_idx != target_idx)
-    raw_a = tl.load(logits_ptr + row_offset + best_idx, mask=is_wrong, other=0.0).to(tl.float32)
-    if HAS_BIAS:
-        raw_a += tl.load(bias_ptr + best_idx, mask=is_wrong, other=0.0).to(tl.float32)
-    if HAS_LOGIT_SCALE:
-        raw_a = raw_a * logit_scale
-    if HAS_SOFTCAP:
-        t_a = libdevice.tanh(raw_a * inv_softcap)
-        z_a = softcap * t_a
-    else:
-        t_a = 0.0
-        z_a = raw_a
-    p_a = tl.exp(z_a - lse)
-    g_a = eff_scale * (1.0 - t_a * t_a if HAS_SOFTCAP else 1.0) * (logit_scale if HAS_LOGIT_SCALE else 1.0)
-    tl.store(argmax_idx_ptr + row, best_idx)
-    tl.store(c_argmax_ptr + row, tl.where(is_wrong, p_a * g_a, 0.0))
-
+    lse, eff_scale, target_idx, best_idx, _ = _ce_2spike_pass1_and_excise(
+        logits_ptr, bias_ptr, targets_ptr, losses_ptr, correct_ptr, inv_denom_ptr, inv_denom_scalar,
+        c_target_ptr, argmax_idx_ptr, c_argmax_ptr, row, row_offset, vocab_size, logit_scale, softcap, inv_softcap,
+        HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, HAS_INV_DENOM_PTR, USE_FAST_PTX, RETURN_ACC, BLOCK_V, False,
+    )
     N_G512: tl.constexpr = BLOCK_V // 512
     n_blk_total = vocab_pad128 // 128
     n_g_total = (n_blk_total + 3) // 4
@@ -739,32 +756,10 @@ def _ce_2spike_fp8_1x128_kernel(
         cols = v_start + tl.arange(0, BLOCK_V)
         in_v = cols < vocab_size
         in_pad = cols < vocab_pad128
-        raw = tl.load(logits_ptr + row_offset + cols, mask=in_v, other=0.0).to(tl.float32)
-        if HAS_BIAS:
-            raw += tl.load(bias_ptr + cols, mask=in_v, other=0.0).to(tl.float32)
-        if HAS_LOGIT_SCALE:
-            raw = raw * logit_scale
-        if HAS_SOFTCAP:
-            arg = raw * inv_softcap
-            if USE_FAST_PTX:
-                tv = tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
-                )
-            else:
-                tv = libdevice.tanh(arg)
-            z = softcap * tv
-        else:
-            tv = 0.0
-            z = raw
-        p = tl.math.exp2((z - lse) * 1.4426950408889634) if USE_FAST_PTX else tl.exp(z - lse)
-        c64 = cols.to(tl.int64)
-        is_spike = (c64 == target_idx) | (c64 == best_idx)
-        dz = tl.where(in_v & (~is_spike), p * eff_scale, 0.0)
-        if HAS_SOFTCAP:
-            dz = dz * (1.0 - tv * tv)
-        if HAS_LOGIT_SCALE:
-            dz = dz * logit_scale
-
+        dz = _ce_2spike_block_dz(
+            logits_ptr, bias_ptr, row_offset, cols, in_v, target_idx, best_idx, lse, eff_scale,
+            logit_scale, softcap, inv_softcap, HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, USE_FAST_PTX,
+        )
         dz_3d = tl.reshape(dz, (N_G512, 4, 128))
         amax = tl.max(tl.abs(dz_3d), axis=2)
         exp, inv = _ue8m0_exp_and_inv(amax, 0.0, 448.0)
@@ -814,90 +809,11 @@ def _ce_2spike_mxfp8_1x32_kernel(
     """Online softmax + 2-spike excision + fused Pass-2 Blackwell MXFP8 1x32 SWIZZLE_32_4_4 emission."""
     row = tl.program_id(0).to(tl.int64)
     row_offset = row * stride_row
-    target_idx = tl.load(targets_ptr + row).to(tl.int64)
-    valid_t = (target_idx >= 0) & (target_idx < vocab_size)
-
-    raw_t = tl.load(logits_ptr + row_offset + target_idx, mask=valid_t, other=0.0).to(tl.float32)
-    if HAS_BIAS:
-        raw_t += tl.load(bias_ptr + target_idx, mask=valid_t, other=0.0).to(tl.float32)
-    if HAS_LOGIT_SCALE:
-        raw_t = raw_t * logit_scale
-    if HAS_SOFTCAP:
-        t_t = libdevice.tanh(raw_t * inv_softcap)
-        z_t = softcap * t_t
-    else:
-        t_t = 0.0
-        z_t = raw_t
-
-    row_max = -float("inf")
-    row_sum = 0.0
-    best_val = -float("inf")
-    best_idx = tl.full((), 0, dtype=tl.int64)
-
-    for v_start in range(0, vocab_size, BLOCK_V):
-        cols = v_start + tl.arange(0, BLOCK_V)
-        mask = cols < vocab_size
-        raw = tl.load(logits_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_BIAS:
-            raw += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_LOGIT_SCALE:
-            raw = raw * logit_scale
-        if HAS_SOFTCAP:
-            arg = raw * inv_softcap
-            if USE_FAST_PTX:
-                tv = tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
-                )
-            else:
-                tv = libdevice.tanh(arg)
-            z = softcap * tv
-        else:
-            z = raw
-        z_masked = tl.where(mask, z, -float("inf"))
-        b_max = tl.max(z_masked, axis=0)
-        new_max = tl.maximum(row_max, b_max)
-        if USE_FAST_PTX:
-            row_sum = row_sum * tl.math.exp2((row_max - new_max) * 1.4426950408889634) + tl.sum(
-                tl.where(mask, tl.math.exp2((z_masked - new_max) * 1.4426950408889634), 0.0), axis=0
-            )
-        else:
-            row_sum = row_sum * tl.exp(row_max - new_max) + tl.sum(
-                tl.where(mask, tl.exp(z_masked - new_max), 0.0), axis=0
-            )
-        row_max = new_max
-        block_argmax = v_start + tl.argmax(z_masked, axis=0).to(tl.int64)
-        take = b_max > best_val
-        best_val = tl.where(take, b_max, best_val)
-        best_idx = tl.where(take, block_argmax, best_idx)
-
-    lse = row_max + tl.log(row_sum)
-    tl.store(losses_ptr + row, tl.where(valid_t, lse - z_t, 0.0))
-    if RETURN_ACC:
-        tl.store(correct_ptr + row, (valid_t & (best_idx == target_idx)).to(tl.int32))
-
-    inv_denom = tl.load(inv_denom_ptr).to(tl.float32) if HAS_INV_DENOM_PTR else inv_denom_scalar
-    eff_scale = tl.where(valid_t, inv_denom, 0.0)
-    p_t = tl.exp(z_t - lse)
-    g_t = eff_scale * (1.0 - t_t * t_t if HAS_SOFTCAP else 1.0) * (logit_scale if HAS_LOGIT_SCALE else 1.0)
-    tl.store(c_target_ptr + row, tl.where(valid_t, -(1.0 - p_t) * g_t, 0.0))
-
-    is_wrong = valid_t & (best_idx != target_idx)
-    raw_a = tl.load(logits_ptr + row_offset + best_idx, mask=is_wrong, other=0.0).to(tl.float32)
-    if HAS_BIAS:
-        raw_a += tl.load(bias_ptr + best_idx, mask=is_wrong, other=0.0).to(tl.float32)
-    if HAS_LOGIT_SCALE:
-        raw_a = raw_a * logit_scale
-    if HAS_SOFTCAP:
-        t_a = libdevice.tanh(raw_a * inv_softcap)
-        z_a = softcap * t_a
-    else:
-        t_a = 0.0
-        z_a = raw_a
-    p_a = tl.exp(z_a - lse)
-    g_a = eff_scale * (1.0 - t_a * t_a if HAS_SOFTCAP else 1.0) * (logit_scale if HAS_LOGIT_SCALE else 1.0)
-    tl.store(argmax_idx_ptr + row, best_idx)
-    tl.store(c_argmax_ptr + row, tl.where(is_wrong, p_a * g_a, 0.0))
-
+    lse, eff_scale, target_idx, best_idx, _ = _ce_2spike_pass1_and_excise(
+        logits_ptr, bias_ptr, targets_ptr, losses_ptr, correct_ptr, inv_denom_ptr, inv_denom_scalar,
+        c_target_ptr, argmax_idx_ptr, c_argmax_ptr, row, row_offset, vocab_size, logit_scale, softcap, inv_softcap,
+        HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, HAS_INV_DENOM_PTR, USE_FAST_PTX, RETURN_ACC, BLOCK_V, False,
+    )
     m_tile = row // 128
     m_sub = (row % 128) // 32
     m_in32 = row % 32
@@ -907,32 +823,10 @@ def _ce_2spike_mxfp8_1x32_kernel(
     for v_start in range(0, vocab_size, BLOCK_V):
         cols = v_start + tl.arange(0, BLOCK_V)
         in_v = cols < vocab_size
-        raw = tl.load(logits_ptr + row_offset + cols, mask=in_v, other=0.0).to(tl.float32)
-        if HAS_BIAS:
-            raw += tl.load(bias_ptr + cols, mask=in_v, other=0.0).to(tl.float32)
-        if HAS_LOGIT_SCALE:
-            raw = raw * logit_scale
-        if HAS_SOFTCAP:
-            arg = raw * inv_softcap
-            if USE_FAST_PTX:
-                tv = tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
-                )
-            else:
-                tv = libdevice.tanh(arg)
-            z = softcap * tv
-        else:
-            tv = 0.0
-            z = raw
-        p = tl.math.exp2((z - lse) * 1.4426950408889634) if USE_FAST_PTX else tl.exp(z - lse)
-        c64 = cols.to(tl.int64)
-        is_spike = (c64 == target_idx) | (c64 == best_idx)
-        dz = tl.where(in_v & (~is_spike), p * eff_scale, 0.0)
-        if HAS_SOFTCAP:
-            dz = dz * (1.0 - tv * tv)
-        if HAS_LOGIT_SCALE:
-            dz = dz * logit_scale
-
+        dz = _ce_2spike_block_dz(
+            logits_ptr, bias_ptr, row_offset, cols, in_v, target_idx, best_idx, lse, eff_scale,
+            logit_scale, softcap, inv_softcap, HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, USE_FAST_PTX,
+        )
         dz_3d = tl.reshape(dz, (N_Q128, 4, 32))
         exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(dz_3d), axis=2), 0.0, 448.0)
         q_1d = tl.reshape((dz_3d * inv[:, :, None]).to(tl.float8e4nv), (BLOCK_V,))
@@ -977,111 +871,11 @@ def _ce_2spike_fp8_rowwise_kernel(
     """Online softmax + exact online top-2 scaled-gradient monoid + fused Pass-2 Hopper rowwise FP8 emission."""
     row = tl.program_id(0).to(tl.int64)
     row_offset = row * stride_row
-    target_idx = tl.load(targets_ptr + row).to(tl.int64)
-    valid_t = (target_idx >= 0) & (target_idx < vocab_size)
-
-    raw_t = tl.load(logits_ptr + row_offset + target_idx, mask=valid_t, other=0.0).to(tl.float32)
-    if HAS_BIAS:
-        raw_t += tl.load(bias_ptr + target_idx, mask=valid_t, other=0.0).to(tl.float32)
-    if HAS_LOGIT_SCALE:
-        raw_t = raw_t * logit_scale
-    if HAS_SOFTCAP:
-        t_t = libdevice.tanh(raw_t * inv_softcap)
-        z_t = softcap * t_t
-    else:
-        t_t = 0.0
-        z_t = raw_t
-
-    row_max = -float("inf")
-    row_sum = 0.0
-    best_val = -float("inf")
-    best_idx = tl.full((), 0, dtype=tl.int64)
-    v1 = 0.0
-    v2 = 0.0
-    i1 = tl.full((), -1, dtype=tl.int64)
-
-    for v_start in range(0, vocab_size, BLOCK_V):
-        cols = v_start + tl.arange(0, BLOCK_V)
-        mask = cols < vocab_size
-        raw = tl.load(logits_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_BIAS:
-            raw += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_LOGIT_SCALE:
-            raw = raw * logit_scale
-        if HAS_SOFTCAP:
-            arg = raw * inv_softcap
-            if USE_FAST_PTX:
-                tv = tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
-                )
-            else:
-                tv = libdevice.tanh(arg)
-            z = softcap * tv
-        else:
-            tv = 0.0
-            z = raw
-        z_masked = tl.where(mask, z, -float("inf"))
-        b_max = tl.max(z_masked, axis=0)
-        new_max = tl.maximum(row_max, b_max)
-        if USE_FAST_PTX:
-            alpha = tl.math.exp2((row_max - new_max) * 1.4426950408889634)
-            e_block = tl.where(mask, tl.math.exp2((z_masked - new_max) * 1.4426950408889634), 0.0)
-        else:
-            alpha = tl.exp(row_max - new_max)
-            e_block = tl.where(mask, tl.exp(z_masked - new_max), 0.0)
-        row_sum = row_sum * alpha + tl.sum(e_block, axis=0)
-        row_max = new_max
-
-        block_argmax = v_start + tl.argmax(z_masked, axis=0).to(tl.int64)
-        take_a = b_max > best_val
-        best_val = tl.where(take_a, b_max, best_val)
-        best_idx = tl.where(take_a, block_argmax, best_idx)
-
-        # Exact online top-2 monoid of g_j = exp(z_j - row_max) * (1 - t_j^2) over j != target_idx.
-        c64 = cols.to(tl.int64)
-        g_raw = tl.where(mask & (c64 != target_idx), e_block * (1.0 - tv * tv if HAS_SOFTCAP else 1.0), 0.0)
-        v1 = v1 * alpha
-        v2 = v2 * alpha
-        b_v1 = tl.max(g_raw, axis=0)
-        b_i1 = v_start + tl.argmax(g_raw, axis=0).to(tl.int64)
-        b_v2 = tl.max(tl.where(c64 == b_i1, 0.0, g_raw), axis=0)
-        take1 = b_v1 > v1
-        new_v2 = tl.where(take1, tl.maximum(v1, b_v2), tl.maximum(v2, b_v1))
-        new_v1 = tl.where(take1, b_v1, v1)
-        new_i1 = tl.where(take1, b_i1, i1)
-        v1, i1, v2 = new_v1, new_i1, new_v2
-
-    lse = row_max + tl.log(row_sum)
-    tl.store(losses_ptr + row, tl.where(valid_t, lse - z_t, 0.0))
-    if RETURN_ACC:
-        tl.store(correct_ptr + row, (valid_t & (best_idx == target_idx)).to(tl.int32))
-
-    inv_denom = tl.load(inv_denom_ptr).to(tl.float32) if HAS_INV_DENOM_PTR else inv_denom_scalar
-    eff_scale = tl.where(valid_t, inv_denom, 0.0)
-    l_mult = logit_scale if HAS_LOGIT_SCALE else 1.0
-    p_t = tl.exp(z_t - lse)
-    g_t = eff_scale * (1.0 - t_t * t_t if HAS_SOFTCAP else 1.0) * l_mult
-    tl.store(c_target_ptr + row, tl.where(valid_t, -(1.0 - p_t) * g_t, 0.0))
-
-    is_wrong = valid_t & (best_idx != target_idx)
-    raw_a = tl.load(logits_ptr + row_offset + best_idx, mask=is_wrong, other=0.0).to(tl.float32)
-    if HAS_BIAS:
-        raw_a += tl.load(bias_ptr + best_idx, mask=is_wrong, other=0.0).to(tl.float32)
-    if HAS_LOGIT_SCALE:
-        raw_a = raw_a * logit_scale
-    if HAS_SOFTCAP:
-        t_a = libdevice.tanh(raw_a * inv_softcap)
-        z_a = softcap * t_a
-    else:
-        t_a = 0.0
-        z_a = raw_a
-    p_a = tl.exp(z_a - lse)
-    g_a = eff_scale * (1.0 - t_a * t_a if HAS_SOFTCAP else 1.0) * l_mult
-    tl.store(argmax_idx_ptr + row, best_idx)
-    tl.store(c_argmax_ptr + row, tl.where(is_wrong, p_a * g_a, 0.0))
-
-    max_g_no_spikes = tl.where(i1 == best_idx, v2, v1)
-    row_amax = (max_g_no_spikes / tl.maximum(row_sum, 1e-30)) * eff_scale * l_mult
+    lse, eff_scale, target_idx, best_idx, row_amax = _ce_2spike_pass1_and_excise(
+        logits_ptr, bias_ptr, targets_ptr, losses_ptr, correct_ptr, inv_denom_ptr, inv_denom_scalar,
+        c_target_ptr, argmax_idx_ptr, c_argmax_ptr, row, row_offset, vocab_size, logit_scale, softcap, inv_softcap,
+        HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, HAS_INV_DENOM_PTR, USE_FAST_PTX, RETURN_ACC, BLOCK_V, True,
+    )
     scale_row = tl.where(row_amax > 0.0, row_amax / 448.0, 1.0)
     inv_scale_row = tl.where(row_amax > 0.0, 448.0 / row_amax, 1.0)
     tl.store(out_scale_ptr + row, scale_row)
@@ -1089,33 +883,11 @@ def _ce_2spike_fp8_rowwise_kernel(
     for v_start in range(0, vocab_size, BLOCK_V):
         cols = v_start + tl.arange(0, BLOCK_V)
         mask = cols < vocab_size
-        raw = tl.load(logits_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_BIAS:
-            raw += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_LOGIT_SCALE:
-            raw = raw * logit_scale
-        if HAS_SOFTCAP:
-            arg = raw * inv_softcap
-            if USE_FAST_PTX:
-                tv = tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
-                )
-            else:
-                tv = libdevice.tanh(arg)
-            z = softcap * tv
-        else:
-            tv = 0.0
-            z = raw
-        p = tl.math.exp2((z - lse) * 1.4426950408889634) if USE_FAST_PTX else tl.exp(z - lse)
-        c64 = cols.to(tl.int64)
-        is_spike = (c64 == target_idx) | (c64 == best_idx)
-        dz = tl.where(mask & (~is_spike), p * eff_scale, 0.0)
-        if HAS_SOFTCAP:
-            dz = dz * (1.0 - tv * tv)
-        if HAS_LOGIT_SCALE:
-            dz = dz * logit_scale
+        dz = _ce_2spike_block_dz(
+            logits_ptr, bias_ptr, row_offset, cols, mask, target_idx, best_idx, lse, eff_scale,
+            logit_scale, softcap, inv_softcap, HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, USE_FAST_PTX,
+        )
         tl.store(out_q_ptr + row * vocab_size + cols, (dz * inv_scale_row).to(tl.float8e4nv), mask=mask)
-
 
 def lowp_head_forward_chunk(
     x_c: torch.Tensor,

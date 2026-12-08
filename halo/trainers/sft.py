@@ -32,6 +32,7 @@ from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.packed_position_ids import no_position_restart_context
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.head_transform import HeadTransform, resolve_head_transform
+from halo.models.host_embedding import stage_cpu_input_ids
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
@@ -351,7 +352,16 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                     attended_int = int(attn_cpu.numel())
                 cpu_meta = (labels_cpu.shape, active_cpu, int(active_cpu.numel()), attended_int, all_ones_mask)
 
+        raw_input_ids_cpu = inputs.get("input_ids") if isinstance(inputs, Mapping) else None
         prepared = super()._prepare_inputs(inputs)
+        if (
+            isinstance(prepared, Mapping)
+            and isinstance(raw_input_ids_cpu, torch.Tensor)
+            and raw_input_ids_cpu.device.type == "cpu"
+        ):
+            input_ids_dev = prepared.get("input_ids")
+            if isinstance(input_ids_dev, torch.Tensor) and input_ids_dev.is_cuda:
+                stage_cpu_input_ids(input_ids_dev, raw_input_ids_cpu)
         if cpu_meta is not None and isinstance(prepared, Mapping):
             labels_shape, active_cpu, valid_int, attended_int, all_ones_mask = cpu_meta
             labels_dev = prepared.get("labels")

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import weakref
 
 import torch
 import torch.nn as nn
@@ -21,6 +22,66 @@ _HOST_EMBED_STATE_ATTR = "_halo_host_embedding_state"
 _HOST_EMBED_ORIG_ATTR = "_halo_host_embedding_orig_forward"
 _MIN_VOCAB_FOR_OFFLOAD = 65536
 _DEFAULT_HOT_ROWS = 16384
+_MAX_STAGED_CPU_IDS = 4
+_PIN_RING_SLOTS = 4
+_staged_cpu_input_ids: list[
+    tuple[weakref.ref[torch.Tensor], int, tuple[int, ...], tuple[int, ...], int, torch.Tensor, int]
+] = []
+
+
+def stage_cpu_input_ids(gpu_ids: torch.Tensor, cpu_ids: torch.Tensor) -> None:
+    """Record a CPU copy of ``gpu_ids`` (already on CPU before H2D) so host-embedding avoids a blocking D2H sync."""
+    if (
+        type(gpu_ids) is not torch.Tensor
+        or type(cpu_ids) is not torch.Tensor
+        or cpu_ids.device.type != "cpu"
+        or gpu_ids.shape != cpu_ids.shape
+        or gpu_ids.dtype != cpu_ids.dtype
+        or gpu_ids.is_inference()
+        or cpu_ids.is_inference()
+    ):
+        return
+    try:
+        gpu_ver = int(gpu_ids._version)
+        cpu_flat = (
+            cpu_ids.detach().reshape(-1) if cpu_ids.is_contiguous() else cpu_ids.detach().contiguous().reshape(-1)
+        )
+        cpu_ver = int(cpu_flat._version)
+    except RuntimeError:
+        return
+    entry = (
+        weakref.ref(gpu_ids),
+        int(gpu_ids.data_ptr()),
+        tuple(int(s) for s in gpu_ids.shape),
+        tuple(int(s) for s in gpu_ids.stride()),
+        gpu_ver,
+        cpu_flat,
+        cpu_ver,
+    )
+    _staged_cpu_input_ids[:] = [e for e in _staged_cpu_input_ids if e[0]() is not None][-(_MAX_STAGED_CPU_IDS - 1) :]
+    _staged_cpu_input_ids.append(entry)
+
+
+def _lookup_staged_cpu_input_ids(gpu_ids: torch.Tensor) -> torch.Tensor | None:
+    """Return the validated flat CPU copy for ``gpu_ids`` when staged and unmutated, else ``None``."""
+    if not _staged_cpu_input_ids or type(gpu_ids) is not torch.Tensor or gpu_ids.is_inference():
+        return None
+    try:
+        cur_ver = int(gpu_ids._version)
+    except RuntimeError:
+        return None
+    ptr = int(gpu_ids.data_ptr())
+    shape = tuple(int(s) for s in gpu_ids.shape)
+    stride = tuple(int(s) for s in gpu_ids.stride())
+    for ref, s_ptr, s_shape, s_stride, s_ver, cpu_flat, s_cpu_ver in reversed(_staged_cpu_input_ids):
+        if ref() is gpu_ids and s_ptr == ptr and s_shape == shape and s_stride == stride and s_ver == cur_ver:
+            try:
+                if int(cpu_flat._version) == s_cpu_ver:
+                    return cpu_flat
+            except RuntimeError:
+                return None
+            return None
+    return None
 
 
 def host_embedding_offload_enabled() -> bool:
@@ -69,6 +130,7 @@ def _sync_hot_cache_if_needed(module: nn.Module, state: dict, *, force: bool = F
     else:
         state["hot_gpu"] = w.data[:hot_k].detach().to(device=device, non_blocking=False).clone()
         state["pin_buf"] = None
+        state["pin_ring"] = []
     state["hot_k"] = hot_k
     state["hidden_dim"] = hidden_dim
     state["dtype"] = dtype
@@ -168,6 +230,7 @@ def maybe_offload_frozen_embedding(
         "hot_k": hot_k,
         "requested_hot_rows": hot_rows,
         "pin_buf": None,
+        "pin_ring": [],
         "hidden_dim": hidden_dim,
         "dtype": dtype,
         "post_norm": post_norm,
@@ -200,23 +263,47 @@ def maybe_offload_frozen_embedding(
         flat_gpu = input_ids.reshape(-1)
         n_tok = int(flat_gpu.numel())
         out_2d = torch.empty((n_tok, cur_hidden), device=device, dtype=cur_dtype)
-        # Blocking D2H on tiny int64 ids also synchronizes the default stream before reusing pin_buf.
-        ids_cpu = flat_gpu.detach().to("cpu", non_blocking=False)
-        cold_pos_cpu = (ids_cpu >= cur_hot_k).nonzero(as_tuple=False).squeeze(-1)
         torch.index_select(cur_hot_gpu, 0, flat_gpu.clamp(0, cur_hot_k - 1), out=out_2d)
+        ids_cpu = _lookup_staged_cpu_input_ids(input_ids)
+        if ids_cpu is None:
+            # Fail-closed blocking D2H fallback for direct/uncached GPU input_ids.
+            ids_cpu = flat_gpu.detach().to("cpu", non_blocking=False)
+        cold_pos_cpu = (ids_cpu >= cur_hot_k).nonzero(as_tuple=False).squeeze(-1)
         n_cold = int(cold_pos_cpu.numel())
         if n_cold > 0:
-            pin_buf: torch.Tensor | None = state["pin_buf"]
-            if pin_buf is None or pin_buf.shape[0] < n_cold or pin_buf.shape[1] != cur_hidden or pin_buf.dtype != cur_dtype:
-                alloc_rows = max(n_cold, 4096)
-                pin_buf = torch.empty((alloc_rows, cur_hidden), dtype=cur_dtype, pin_memory=True)
-                state["pin_buf"] = pin_buf
+            pin_ring: list[tuple[torch.Tensor, torch.Tensor, torch.cuda.Event]] = state.setdefault("pin_ring", [])
+            chosen = next((idx for idx, (_, _, ev) in enumerate(pin_ring) if ev.query()), None)
+            if chosen is None:
+                if len(pin_ring) < _PIN_RING_SLOTS:
+                    alloc_rows = max(n_cold, 4096)
+                    pin_ring.append(
+                        (
+                            torch.empty((alloc_rows, cur_hidden), dtype=cur_dtype, pin_memory=True),
+                            torch.empty((alloc_rows,), dtype=torch.long, pin_memory=True),
+                            torch.cuda.Event(),
+                        )
+                    )
+                    chosen = len(pin_ring) - 1
+                else:
+                    chosen = 0
+                    pin_ring[0][2].synchronize()
+            pin_emb, pin_pos, done_ev = pin_ring[chosen]
+            if pin_emb.shape[0] < n_cold or pin_emb.shape[1] != cur_hidden or pin_emb.dtype != cur_dtype:
+                alloc_rows = max(n_cold, pin_emb.shape[0] * 2, 4096)
+                pin_emb = torch.empty((alloc_rows, cur_hidden), dtype=cur_dtype, pin_memory=True)
+                pin_pos = torch.empty((alloc_rows,), dtype=torch.long, pin_memory=True)
+                pin_ring[chosen] = (pin_emb, pin_pos, done_ev)
             cold_tok_cpu = ids_cpu.index_select(0, cold_pos_cpu)
-            cold_slice = pin_buf[:n_cold]
+            cold_slice = pin_emb[:n_cold]
+            cold_pos_slice = pin_pos[:n_cold]
             torch.index_select(w.data, 0, cold_tok_cpu, out=cold_slice)
-            cold_pos_gpu = cold_pos_cpu.to(device, non_blocking=True)
+            cold_pos_slice.copy_(cold_pos_cpu)
+            cold_pos_gpu = cold_pos_slice.to(device, non_blocking=True)
             cold_emb_gpu = cold_slice.to(device, non_blocking=True)
             out_2d.index_copy_(0, cold_pos_gpu, cold_emb_gpu)
+            done_ev.record(torch.cuda.current_stream(device))
+            if chosen != len(pin_ring) - 1:
+                pin_ring.append(pin_ring.pop(chosen))
         out = out_2d.view(*orig_shape, cur_hidden)
         if post_norm is not None:
             out = post_norm(out)

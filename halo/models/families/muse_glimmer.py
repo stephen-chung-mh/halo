@@ -492,6 +492,7 @@ def _nvfp4_bwd_aug_entry(fp8: _FrozenFP8Pack | None, slot: str, device: torch.de
 
 def _release_layer_lowp_packs(layer: nn.Module, storages: tuple[torch.UntypedStorage, ...]) -> None:
     """Release cached GPU FP8/NVFP4 packs for ``layer`` before regrowing shadowed BF16 storages."""
+    w_aug_fast_cache.clear()
     clear_lowp_head_cache()
     discard_nvfp4_weights(storages)
     release_frozen_fp8_scratch()
@@ -518,6 +519,7 @@ def _restore_all_bf16_shadows(layers) -> bool:
     """Release all cached low-precision layer packs across ``layers`` before regrowing shadowed BF16 storages."""
 
     def _release_global() -> None:
+        w_aug_fast_cache.clear()
         clear_lowp_head_cache()
         clear_nvfp4_bwd_cache()
         release_frozen_fp8_scratch()
@@ -5990,6 +5992,9 @@ def _build_text_model_forward(original):
             fp8_key = prelude_cache.fp8_key
             layer_weight_sig = prelude_cache.layer_weight_sig
         else:
+            # Drop stale prelude bindings before repacking so replaced LayerLowpPack weights are not pinned transiently.
+            self._halo_prelude_cache = None
+            prelude_cache = None
             if (
                 not fp8_all_active
                 and graph_cache is not None
