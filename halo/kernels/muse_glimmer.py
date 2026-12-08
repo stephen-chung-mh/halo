@@ -724,21 +724,21 @@ def _sandwich_bwd_1pass(
 
     if RECOMPUTE_X_MID:
         rstd_post = tl.load(rstd_post_ptr + row)
-        y_o = tl.load(y_o_ptr + off, mask=mask, other=0.0).to(tl.float32)
+        y_o_dt = tl.load(y_o_ptr + off, mask=mask, other=0.0)
         w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         gain_post = 1.0 + w_post
-        normed = ((y_o * rstd_post) * gain_post).to(out_dt).to(tl.float32)
+        normed = ((y_o_dt.to(tl.float32) * rstd_post) * gain_post).to(out_dt).to(tl.float32)
         x_in = tl.load(x_mid_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        x_mid = (x_in + normed).to(out_dt).to(tl.float32)
+        x_mid_dt = (x_in + normed).to(out_dt)
     else:
-        x_mid = tl.load(x_mid_ptr + off, mask=mask, other=0.0).to(tl.float32)
+        x_mid_dt = tl.load(x_mid_ptr + off, mask=mask, other=0.0)
 
     rstd_pre = tl.load(rstd_pre_ptr + row)
-    dh2 = tl.load(dh2_ptr + row * stride_dh2 + cols, mask=mask, other=0.0).to(tl.float32)
+    dh2_dt = tl.load(dh2_ptr + row * stride_dh2 + cols, mask=mask, other=0.0)
     w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     gain_pre = 1.0 + w_pre
     if WRITE_H_PRE_DROP:
-        h_pre_dt = ((x_mid * rstd_pre) * gain_pre).to(h_pre_drop_ptr.dtype.element_ty)
+        h_pre_dt = ((x_mid_dt.to(tl.float32) * rstd_pre) * gain_pre).to(h_pre_drop_ptr.dtype.element_ty)
         if HAS_DROP_PRE:
             seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
             keep = fmix32_pair_keep_row(
@@ -746,9 +746,9 @@ def _sandwich_bwd_1pass(
             )
             h_pre_dt = tl.where(keep, h_pre_dt.to(tl.float32) * drop_scale, 0.0).to(h_pre_drop_ptr.dtype.element_ty)
         tl.store(h_pre_drop_ptr + row * stride_h_pre + cols, h_pre_dt, mask=mask)
-    dh2_w = dh2 * gain_pre
-    coeff_pre = rstd_pre * rstd_pre * rstd_pre * (tl.sum(dh2_w * x_mid, axis=0) / hidden)
-    dx_from_h2 = dh2_w * rstd_pre - x_mid * coeff_pre
+    dh2_w = dh2_dt.to(tl.float32) * gain_pre
+    coeff_pre = rstd_pre * rstd_pre * rstd_pre * (tl.sum(dh2_w * x_mid_dt.to(tl.float32), axis=0) / hidden)
+    dx_from_h2 = dh2_w * rstd_pre - x_mid_dt.to(tl.float32) * coeff_pre
 
     dx_res = tl.load(dx_res_ptr + off, mask=mask, other=0.0)
     dx_mid_dt = dx_res + dx_from_h2.to(out_dt)
@@ -757,16 +757,16 @@ def _sandwich_bwd_1pass(
     dx_mid = dx_mid_dt.to(tl.float32)
     if not RECOMPUTE_X_MID:
         rstd_post = tl.load(rstd_post_ptr + row)
-        y_o = tl.load(y_o_ptr + off, mask=mask, other=0.0).to(tl.float32)
+        y_o_dt = tl.load(y_o_ptr + off, mask=mask, other=0.0)
         w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         gain_post = 1.0 + w_post
     dx_mid_w = dx_mid * gain_post
     if FROM_RESIDUAL:
-        u = (x_mid - y_o) / gain_post
+        u = tl.where(mask, (x_mid_dt.to(tl.float32) - y_o_dt.to(tl.float32)) / tl.where(mask, gain_post, 1.0), 0.0)
         dy_o = rstd_post * (dx_mid_w - u * (tl.sum(dx_mid_w * u, axis=0) / hidden))
     else:
-        coeff_post = rstd_post * rstd_post * rstd_post * (tl.sum(dx_mid_w * y_o, axis=0) / hidden)
-        dy_o = dx_mid_w * rstd_post - y_o * coeff_post
+        coeff_post = rstd_post * rstd_post * rstd_post * (tl.sum(dx_mid_w * y_o_dt.to(tl.float32), axis=0) / hidden)
+        dy_o = dx_mid_w * rstd_post - y_o_dt.to(tl.float32) * coeff_post
     dy_o_dt = dy_o.to(dy_o_out_ptr.dtype.element_ty)
     tl.store(dy_o_out_ptr + off, dy_o_dt, mask=mask)
     if EMIT_ROW_FP8:
@@ -1528,7 +1528,15 @@ def fused_sandwich_bwd(
                 num_warps=(2 if from_residual else 4),
             )
             return dx_mid, dy_o
-        warps = 8 if (is_bw and from_residual and not emit_row_fp8 and hidden > 4096) else (16 if hidden > 4096 else 8)
+        warps = (
+            8
+            if hidden > 4096
+            and (
+                (not is_bw and not from_residual and not recompute_x_mid)
+                or (is_bw and from_residual and not emit_row_fp8)
+            )
+            else (16 if hidden > 4096 else 8)
+        )
         _sandwich_bwd_1pass[(rows,)](
             dh2_c,
             dx_res_c,
