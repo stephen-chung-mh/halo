@@ -818,7 +818,7 @@ def cast_rowwise_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         _cast_rowwise_fp8_1pass_kernel[(m,)](x, q, s, k, x.stride(0), BLOCK=blk, FMAX=E4M3_MAX, num_warps=warps)
     else:
         warps = 16 if k >= 16384 else 8
-        _cast_rowwise_fp8_kernel[(m,)](x, q, s, k, x.stride(0), BLOCK=8192, FMAX=E4M3_MAX, num_warps=warps)
+        _cast_rowwise_fp8_kernel[(m,)](x, q, s, k, x.stride(0), BLOCK=16384, FMAX=E4M3_MAX, num_warps=warps)
     return q, s
 
 

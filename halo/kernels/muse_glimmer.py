@@ -285,6 +285,80 @@ def _centered_rmsnorm_bwd_dx_1pass(
 
 
 @triton.jit
+def _centered_rmsnorm_bwd_dx_nvfp4_tiled_kernel(
+    dy_ptr,
+    x_ptr,
+    w_ptr,
+    rstd_ptr,
+    dx_ptr,
+    out_q_ptr,
+    out_sf_ptr,
+    ring_ptr,
+    out_s_glob_ptr,
+    step_ptr,
+    stride_dy,
+    stride_x,
+    stride_dx,
+    hidden,
+    BLOCK_K: tl.constexpr,
+    HEADROOM: tl.constexpr,
+    K_SF_PAD: tl.constexpr,
+):
+    """L1-hot 2-pass tiled centered RMSNorm backward + delayed NVFP4 emission (40 regs, 0 spills, 4 warps)."""
+    row = tl.program_id(0).to(tl.int64)
+    step = tl.load(step_ptr) & 0x7FFFFFFF
+    read_idx = step % 3
+    write_idx = (step + 1) % 3
+    clear_idx = (step + 2) % 3
+    prev_amax_i32 = tl.load(ring_ptr + read_idx)
+    prev_amax = prev_amax_i32.to(tl.float32, bitcast=True)
+    is_valid = (prev_amax > 1e-9) & (prev_amax < 1e30)
+    fb_i32 = tl.load(ring_ptr + 3, mask=~is_valid, other=0)
+    fb_amax = fb_i32.to(tl.float32, bitcast=True)
+    safe_amax = tl.where(is_valid, prev_amax, tl.where((fb_amax > 1e-9) & (fb_amax < 1e30), fb_amax, 1.0))
+    s_glob = tl.maximum(safe_amax * HEADROOM * (1.0 / (6.0 * 448.0)), 1e-12)
+    inv_s_glob = 1.0 / s_glob
+    if row == 0:
+        tl.store(out_s_glob_ptr, s_glob)
+        tl.store(ring_ptr + clear_idx, prev_amax_i32 & 0)
+        tl.store(ring_ptr + 3, prev_amax_i32, mask=is_valid)
+
+    rstd = tl.load(rstd_ptr + row)
+    out_dt = dx_ptr.dtype.element_ty
+    acc_dot = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    for c0 in tl.range(0, hidden, BLOCK_K, loop_unroll_factor=1):
+        cols = c0 + tl.arange(0, BLOCK_K)
+        mask = cols < hidden
+        dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        acc_dot += (dy * (1.0 + w)) * x
+    coeff = rstd * rstd * rstd * (tl.sum(acc_dot, axis=0) / hidden)
+
+    row_max = tl.full((), 0.0, dtype=tl.float32)
+    for c0 in tl.range(0, hidden, BLOCK_K, loop_unroll_factor=1):
+        cols = c0 + tl.arange(0, BLOCK_K)
+        mask = cols < hidden
+        dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        dx_dt = ((dy * (1.0 + w)) * rstd - x * coeff).to(out_dt)
+        tl.store(dx_ptr + row * stride_dx + cols, dx_dt, mask=mask, eviction_policy="evict_first")
+        dx_q_in = tl.where(mask, dx_dt.to(tl.float32), 0.0)
+        bm = nvfp4_emit_1d_block_vec4(
+            dx_q_in, row, c0, hidden, hidden, out_q_ptr, out_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, BLOCK_K
+        )
+        row_max = tl.maximum(row_max, bm)
+
+    row_max_safe = tl.where((row_max == row_max) & (row_max < 1e30), row_max, 0.0)
+    row_max_i32 = row_max_safe.to(tl.int32, bitcast=True)
+    if row_max_i32 > tl.load(ring_ptr + write_idx, cache_modifier=".cg"):
+        tl.atomic_max(ring_ptr + write_idx, row_max_i32)
+
+
+@triton.jit
 def _post_norm_res_fwd_1pass(
     res_ptr, y_ptr, w_ptr, out_ptr, rstd_ptr, stride_res, stride_y, stride_out, hidden, eps, BLOCK: tl.constexpr
 ):
@@ -961,6 +1035,37 @@ def centered_rmsnorm_bwd_dx(
             step_arg = nvfp4_plan.step_ptr
             headroom_arg = nvfp4_plan.headroom
             k_sf_pad_arg = nvfp4_plan.k_sf_pad
+            if (
+                not invert
+                and not has_add
+                and not has_dy_add
+                and not write_h_drop
+                and hidden > 4096
+                and hidden % 64 == 0
+                and dy.stride(1) == 1
+                and x.stride(1) == 1
+            ):
+                _centered_rmsnorm_bwd_dx_nvfp4_tiled_kernel[(rows,)](
+                    dy,
+                    x,
+                    weight.contiguous(),
+                    rstd.contiguous(),
+                    dx,
+                    out_q_arg,
+                    out_sf_arg,
+                    ring_arg,
+                    s_glob_arg,
+                    step_arg,
+                    dy.stride(0),
+                    x.stride(0),
+                    dx.stride(0),
+                    hidden,
+                    BLOCK_K=1024,
+                    HEADROOM=headroom_arg,
+                    K_SF_PAD=k_sf_pad_arg,
+                    num_warps=4,
+                )
+                return dx
         elif emit_row_fp8:
             out_q_arg, out_sf_arg = row_fp8_out
             ring_arg = step_arg = s_glob_arg = rstd
@@ -1401,7 +1506,7 @@ def fused_sandwich_bwd(
                 WRITE_H_PRE_DROP=write_h_pre,
                 HAS_DROP_PRE=has_drop_pre,
                 EVEN_WIDTH=(hidden % 2 == 0),
-                BLOCK_K=512,
+                BLOCK_K=(1024 if recompute_x_mid else 512),
                 num_warps=(2 if from_residual else 4),
             )
             return dx_mid, dy_o
@@ -3134,7 +3239,7 @@ def fused_swiglu_packed_bwd_with_out(
                 out_q_arg, out_sf_arg = nvfp4_plan.out_q, nvfp4_plan.out_sf
                 ring_arg, s_glob_arg, step_arg = nvfp4_plan.ring, nvfp4_plan.s_glob_buf, nvfp4_plan.step_ptr
                 headroom_v, k_sf_pad_v = float(nvfp4_plan.headroom), int(nvfp4_plan.k_sf_pad)
-                use_quad = (rows >= 16384 and rows % 128 == 0) if _force_quad is None else _force_quad
+                use_quad = (rows >= 4096 and rows % 128 == 0) if _force_quad is None else _force_quad
                 block_m = 4 if use_quad else 2
                 grid_m = (triton.cdiv(rows, 128) * 32) if use_quad else triton.cdiv(rows, block_m)
             else:

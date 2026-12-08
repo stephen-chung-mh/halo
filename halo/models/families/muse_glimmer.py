@@ -1869,7 +1869,6 @@ def _mlp_tiled_forward(
             use_hopper_b128_fused = (
                 not use_b128_nvfp4_down
                 and not use_b128_mxfp8_down
-                and not use_int8_host
                 and not has_gu_aug_cols
                 and h2.is_cuda
                 and not _is_blackwell(h2.device)
@@ -1901,6 +1900,7 @@ def _mlp_tiled_forward(
                         h2[t0:t1], (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
                     )
                 quant_lora_fn = fused_lora_b_swiglu_quant_b32_int4 if tile_is_int4 else fused_lora_b_swiglu_quant_b128
+                host_slot = offload_session.acquire_fwd_slot(layer_idx, ti, rows) if use_int8_host else None
                 sw_t, packed_u8 = quant_lora_fn(
                     gu_t,
                     hg_t,
@@ -1910,8 +1910,12 @@ def _mlp_tiled_forward(
                     lc.b_u,
                     binding.lora_u.scaling,
                     sw_out=sw_dst,
+                    packed_out=host_slot,
                 )
-                saved_res[ti] = packed_u8
+                if use_int8_host:
+                    offload_session.commit_fwd_tile(layer_idx, ti, rows)
+                else:
+                    saved_res[ti] = packed_u8
                 if h_gu_all is not None and h_gu_pre is not h_gu_all:
                     h_gu_all[t0:t1, :r_g].copy_(hg_t)
                     h_gu_all[t0:t1, r_g:].copy_(hu_t)
