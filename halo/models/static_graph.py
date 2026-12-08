@@ -325,13 +325,13 @@ class StaticCompiledDecoderGraph:
             g_fwd = torch.cuda.CUDAGraph()
             g_bwd = torch.cuda.CUDAGraph()
             with capture_nvfp4_graph_slots(device) as fwd_phase_table, torch.cuda.graph(
-                g_fwd, pool=self._pool
+                g_fwd, pool=self._pool, capture_error_mode="thread_local"
             ):
                 h_out, saves_cap = run_fwd_layers(
                     self.static_x, self.static_cos, self.static_sin, self.static_seeds_dev
                 )
             with capture_nvfp4_graph_slots(device) as phase_table, torch.cuda.graph(
-                g_bwd, pool=self._pool
+                g_bwd, pool=self._pool, capture_error_mode="thread_local"
             ):
                 dx_in = run_bwd_layers(
                     self.static_dy,

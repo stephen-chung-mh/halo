@@ -372,7 +372,7 @@ def sync_w_aug_packs(
             ):
                 try:
                     g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g):
+                    with torch.cuda.graph(g, capture_error_mode="thread_local"):
                         _run_w_aug_eager()
                     g.replay()
                     graph_box[0] = g

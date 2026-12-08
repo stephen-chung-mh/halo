@@ -597,7 +597,7 @@ def _try_fused_pack_lora_caches(caches: list[_LoraComputeCache]) -> bool:
     ):
         try:
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
+            with torch.cuda.graph(g, capture_error_mode="thread_local"):
                 _run_eager()
             g.replay()
             graph_box[0] = g
