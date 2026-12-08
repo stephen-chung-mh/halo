@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-_MAX_TENSORS_PER_LAUNCH = 512
+_MAX_TENSORS_PER_LAUNCH = 1024
 _BLOCK_SIZE = 2048
 _BLOCKS_PER_PROGRAM = 16
 _ELEMENTS_PER_PROGRAM = _BLOCK_SIZE * _BLOCKS_PER_PROGRAM

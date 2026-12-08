@@ -1,9 +1,6 @@
 """Cross-family zero-GPU-restore frozen BF16 weight shadow lifecycle.
 
-Backs up immutable frozen device storages once—zero-copy against verified read-only safetensors
-checkpoint shards when unmodified, or to CPU RAM fail-closed—serves zero-GPU-restore CPU views
-from ``state_dict()``, and performs two-pass peak-safe GPU restoration before ``load_state_dict()``,
-``keep_vars=True``, or ``merge()``.
+Backs up immutable frozen weights zero-copy from safetensors shards (or CPU RAM fail-closed) and restores lazily.
 """
 
 from __future__ import annotations

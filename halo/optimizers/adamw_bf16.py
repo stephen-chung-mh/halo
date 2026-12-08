@@ -16,6 +16,7 @@ import triton.language as tl
 from torch import Tensor
 
 from halo.env import env_flag
+from halo.kernels.compile_guard import select_l1_safe_triton_config
 from halo.models.vmm_compaction import (
     K_MIN_ALIGN_BYTES,
     check_two_slab_alignment,
@@ -74,7 +75,7 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 _BLOCKS_PER_PROGRAM = 16
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
-_ADAM_MAX_REGISTERS = 32
+_ADAM_MAX_REGISTERS = 64
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
@@ -319,7 +320,7 @@ def _launch_fused(
             f"{table_size} for {len(updates)} tensors"
         )
     p, grad, exp_avg, exp_avg_sq = updates[0].tensors
-    _adam_bf16_sr_kernel[(num_programs,)](
+    k_args = (
         p,
         grad,
         exp_avg,
@@ -329,15 +330,58 @@ def _launch_fused(
         len(updates),
         grad_scale if grad_scale is not None else grad,
         skip if skip is not None else grad,
-        HAS_GRAD_SCALE=grad_scale is not None,
-        HAS_SKIP=skip is not None,
-        TABLE_SIZE=table_size,
-        BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
-        BLOCK_SIZE=SR_BLOCK_SIZE,
-        num_warps=_ADAM_NUM_WARPS,
-        maxnreg=_ADAM_MAX_REGISTERS,
-        **_specialization(update.divisible for update in updates),
     )
+    k_kw = {
+        "HAS_GRAD_SCALE": grad_scale is not None,
+        "HAS_SKIP": skip is not None,
+        "TABLE_SIZE": table_size,
+        "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
+        "BLOCK_SIZE": SR_BLOCK_SIZE,
+        **_specialization(update.divisible for update in updates),
+    }
+    launch_opts = _select_adam_launch_opts(p.device, k_args, k_kw)
+    _adam_bf16_sr_kernel[(num_programs,)](*k_args, **k_kw, **launch_opts)
+
+
+_adam_launch_opts_cache: dict[tuple[Any, ...], dict[str, int]] = {}
+
+
+def _select_adam_launch_opts(
+    device: torch.device,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> dict[str, int]:
+    """Cache an L1-safe ``(num_warps, maxnreg)`` launch config via ``compile_guard`` (early-exits on Tier-0 hit)."""
+    fallback = {"num_warps": _ADAM_NUM_WARPS, "maxnreg": _ADAM_MAX_REGISTERS}
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return fallback
+    sig_key = (
+        device.index,
+        tuple(sorted(kwargs.items())),
+        tuple(getattr(a, "dtype", type(a)) for a in args),
+    )
+    cached = _adam_launch_opts_cache.get(sig_key)
+    if cached is not None:
+        return cached
+    sm_major = torch.cuda.get_device_capability(device)[0]
+    candidates = (
+        {"num_warps": _ADAM_NUM_WARPS},
+        {"num_warps": _ADAM_NUM_WARPS, "maxnreg": 48},
+        {"num_warps": _ADAM_NUM_WARPS, "maxnreg": _ADAM_MAX_REGISTERS},
+    )
+    try:
+        best, _ = select_l1_safe_triton_config(
+            _adam_bf16_sr_kernel,
+            args,
+            candidates,
+            warmup_kwargs=kwargs,
+            sm_major=sm_major,
+            early_exit=True,
+        )
+    except Exception:
+        best = fallback
+    _adam_launch_opts_cache[sig_key] = best
+    return best
 
 
 @functools.cache
@@ -663,7 +707,7 @@ def _try_step_cached_group(
         idx_gpu.copy_(idx_host, non_blocking=True)
         hp_gpu.copy_(hp_host, non_blocking=True)
         g0 = grads[0]
-        _adam_bf16_sr_kernel[(ch.num_programs,)](
+        k_args = (
             ch.params[0],
             g0,
             ch.eas[0],
@@ -673,19 +717,21 @@ def _try_step_cached_group(
             n_t,
             grad_scale if grad_scale is not None else g0,
             skip if skip is not None else g0,
-            HAS_GRAD_SCALE=grad_scale is not None,
-            HAS_SKIP=skip is not None,
-            NUMEL_DIVISIBLE=ch.numel_divisible,
-            P_ALIGNED=ch.p_aligned,
-            GRAD_ALIGNED=g_aln,
-            EA_ALIGNED=ch.ea_aligned,
-            EASQ_ALIGNED=ch.easq_aligned,
-            TABLE_SIZE=ch.table_size,
-            BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
-            BLOCK_SIZE=SR_BLOCK_SIZE,
-            num_warps=_ADAM_NUM_WARPS,
-            maxnreg=_ADAM_MAX_REGISTERS,
         )
+        k_kw = {
+            "HAS_GRAD_SCALE": grad_scale is not None,
+            "HAS_SKIP": skip is not None,
+            "NUMEL_DIVISIBLE": ch.numel_divisible,
+            "P_ALIGNED": ch.p_aligned,
+            "GRAD_ALIGNED": g_aln,
+            "EA_ALIGNED": ch.ea_aligned,
+            "EASQ_ALIGNED": ch.easq_aligned,
+            "TABLE_SIZE": ch.table_size,
+            "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
+            "BLOCK_SIZE": SR_BLOCK_SIZE,
+        }
+        launch_opts = _select_adam_launch_opts(ch.params[0].device, k_args, k_kw)
+        _adam_bf16_sr_kernel[(ch.num_programs,)](*k_args, **k_kw, **launch_opts)
         ring.finish_slot(slot)
         stepped.extend(ch.params)
     return stepped
