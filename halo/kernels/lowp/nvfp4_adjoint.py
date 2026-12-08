@@ -111,9 +111,9 @@ def nvfp4_fwd_mode() -> str:
 
 
 def nvfp4_weight_pack_mode() -> str:
-    """Normalized ``HALO_NVFP4_WEIGHT_PACK`` selector: ``'prod5'`` (5-alpha) or ``'bi8'`` (8-pt bimodal E4M3FN)."""
-    raw = (env_str("HALO_NVFP4_WEIGHT_PACK", "prod5") or "prod5").strip().lower()
-    return "bi8" if raw == "bi8" else "prod5"
+    """Normalized ``HALO_NVFP4_WEIGHT_PACK`` selector: ``'bi8'`` (8-pt bimodal E4M3FN default) or ``'prod5'`` (5-alpha)."""
+    raw = (env_str("HALO_NVFP4_WEIGHT_PACK", "bi8") or "bi8").strip().lower()
+    return "prod5" if raw == "prod5" else "bi8"
 
 
 def nvfp4_fwd_calib_sq_mode() -> str:

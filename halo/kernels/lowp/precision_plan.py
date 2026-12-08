@@ -25,7 +25,7 @@ __all__ = [
     "should_use_1k_deepgemm_sub",
 ]
 
-NVFP4_FWD_MIN_TOKENS = 1536
+NVFP4_FWD_MIN_TOKENS = 512
 SM90_SHORT_AUTO_MAX_TOKENS = 1536
 
 
@@ -170,8 +170,8 @@ def resolve_effective_nvfp4_fwd_mode(
 ) -> str:
     """Resolve effective forward NVFP4 mode with 16-alignment and small-token sticky R19 guard.
 
-    Standalone small-token steps (``tokens <= 1536``, e.g. ``1024x1``) stay on FP8 to preserve ``loss_mean``
-    headroom unless layers already hold matching shadowed NVFP4-fwd packs from a larger-token step.
+    Standalone small-token steps (``tokens <= HALO_NVFP4_FWD_MIN_TOKENS``, default ``512``) stay on FP8 to preserve
+    ``loss_mean`` headroom unless layers already hold matching shadowed NVFP4-fwd packs from a larger-token step.
     """
     if requested_mode == "off" or fp8_mode != "all" or not nvfp4_supported:
         return "off"

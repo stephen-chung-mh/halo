@@ -339,11 +339,13 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     )
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
 
-    # Standalone 1024x1 keeps nvfp4_fwd='off' while 4096x1 enables 'mlp_prefix'; sticky R19 preserves pack on 1024x1.
+    # Default HALO_NVFP4_FWD_MIN_TOKENS=512 enables 'mlp_prefix' at 1024x1 and 4096x1 while keeping <=512 'off';
+    # explicit override HALO_NVFP4_FWD_MIN_TOKENS=1536 gates 1024x1 unless sticky R19 preserves an existing pack.
     plan_1k = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024)
-    assert plan_1k.nvfp4_fwd_mode == "off"
+    assert plan_1k.nvfp4_fwd_mode == "mlp_prefix"
     assert plan_1k.mxfp8_w_aug is True
     assert plan_1k.int4_gu is True
+    assert resolve_precision_plan(dev, tokens=512, auto_min_m=512).nvfp4_fwd_mode == "off"
 
     plan_4k = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
     assert plan_4k.nvfp4_fwd_mode == "mlp_prefix"
@@ -351,7 +353,16 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     assert plan_4k.nvfp4_w_aug is False
 
     monkeypatch.setenv("HALO_NVFP4_W_AUG", "1")
+    assert resolve_precision_plan(dev, tokens=1024, auto_min_m=1024).nvfp4_w_aug is True
+    assert resolve_precision_plan(dev, tokens=512, auto_min_m=512).nvfp4_w_aug is False
+    monkeypatch.setenv("HALO_NVFP4_FWD_MIN_TOKENS", "1536")
+    assert resolve_precision_plan(dev, tokens=1024, auto_min_m=1024).nvfp4_fwd_mode == "off"
     assert resolve_precision_plan(dev, tokens=1024, auto_min_m=1024).nvfp4_w_aug is False
+    plan_1k_sticky_1536 = resolve_precision_plan(
+        dev, tokens=1024, auto_min_m=1024, existing_nvfp4_fwd_mode="mlp_prefix"
+    )
+    assert plan_1k_sticky_1536.nvfp4_fwd_mode == "mlp_prefix" and plan_1k_sticky_1536.nvfp4_w_aug is True
+    monkeypatch.delenv("HALO_NVFP4_FWD_MIN_TOKENS", raising=False)
     plan_4k_waug = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
     assert plan_4k_waug.nvfp4_w_aug is True
     assert plan_4k_waug.nvfp4_w_aug_for_tokens(4096) is True
@@ -491,7 +502,7 @@ def test_auto_mode_isolates_small_tokens_multi_gpu_non_muse_and_standalone_calle
 
     p1k = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, model_qualified=True, single_gpu=True)
     assert p1k.fp8_mode == "all" and p1k.nvfp4_mode == "all"
-    assert p1k.nvfp4_fwd_mode == "off" and p1k.ce_mode == "fp8"
+    assert p1k.nvfp4_fwd_mode == "mlp_prefix" and p1k.ce_mode == "fp8"
 
     for tiny in (64, 82, 512):
         pt = resolve_precision_plan(dev, tokens=tiny, auto_min_m=1024, model_qualified=True, single_gpu=True)
