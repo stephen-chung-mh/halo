@@ -1090,6 +1090,40 @@ def _qkv_lora_forward(
     return qkvg, h_q, h_k, h_v
 
 
+def _compute_h_gu_lora_a(
+    h2: torch.Tensor | None,
+    binding: _LayerBinding,
+    *,
+    seeds_gu: tuple[int, int],
+    base_row: int,
+    inplace_h2: bool,
+    h2_dropped: torch.Tensor | None,
+    precomputed_h_gu: tuple[torch.Tensor, torch.Tensor] | None,
+    need_cat: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Compute ``(h_g, h_u)`` LoRA-A projections (and optional contiguous ``[h_g | h_u]``) once."""
+    lc = binding.lora_cache
+    if precomputed_h_gu is not None:
+        h_g, h_u = precomputed_h_gu
+        return h_g, h_u, (_concat_contiguous_h(h_g, h_u) if need_cat else None)
+    if binding.drop_gu <= 0.0 or _same_seed(*seeds_gu):
+        if h2_dropped is not None:
+            h2_d = h2_dropped
+        else:
+            assert h2 is not None
+            h2_d = (
+                stateless_dropout_(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
+                if inplace_h2
+                else stateless_dropout(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
+            )
+        h_gu_cat = torch.mm(h2_d, lc.a_gu_cat.t())
+        r_g = lc.a_g.shape[0]
+        return h_gu_cat[:, :r_g], h_gu_cat[:, r_g:], (h_gu_cat if need_cat else None)
+    assert h2 is not None
+    h_g, h_u = fused_masked_lora_a_fwd(h2, (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=base_row)
+    return h_g, h_u, (_concat_contiguous_h(h_g, h_u) if need_cat else None)
+
+
 def _gu_lora_forward(
     h2: torch.Tensor | None,
     binding: _LayerBinding,
@@ -1159,29 +1193,16 @@ def _gu_lora_forward(
             assert h2 is not None
             h2_q, h2_sf = cast_1x32_mxfp8_swizzled(h2, floor=1e-4, k_pad_tail=gu_tail)
             aug_ready = False
-        if precomputed_h_gu is not None:
-            h_g, h_u = precomputed_h_gu
-            h_gu_cat = None if aug_ready else _concat_contiguous_h(h_g, h_u)
-        elif binding.drop_gu <= 0.0 or _same_seed(*seeds_gu):
-            if h2_dropped is not None:
-                h2_d = h2_dropped
-            else:
-                assert h2 is not None
-                h2_d = (
-                    stateless_dropout_(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
-                    if inplace_h2
-                    else stateless_dropout(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
-                )
-            h_gu_cat = torch.mm(h2_d, lc.a_gu_cat.t())
-            r_g = lc.a_g.shape[0]
-            h_g = h_gu_cat[:, :r_g]
-            h_u = h_gu_cat[:, r_g:]
-        else:
-            assert h2 is not None
-            h_g, h_u = fused_masked_lora_a_fwd(
-                h2, (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=base_row
-            )
-            h_gu_cat = None if aug_ready else _concat_contiguous_h(h_g, h_u)
+        h_g, h_u, h_gu_cat = _compute_h_gu_lora_a(
+            h2,
+            binding,
+            seeds_gu=seeds_gu,
+            base_row=base_row,
+            inplace_h2=inplace_h2,
+            h2_dropped=h2_dropped,
+            precomputed_h_gu=precomputed_h_gu,
+            need_cat=not aug_ready,
+        )
         if not aug_ready:
             assert h_gu_cat is not None
             pack_mxfp8_tail_slice(h_gu_cat, h2_q, h2_sf, k_base=hidden, r_pad=gu_tail)
@@ -1201,29 +1222,16 @@ def _gu_lora_forward(
             assert h2 is not None
             h2_q, h2_sf, h2_sg = quantize_nvfp4_delayed_with_tail(h2, nf_gu)
             aug_ready = False
-        if precomputed_h_gu is not None:
-            h_g, h_u = precomputed_h_gu
-            h_gu_cat = None if aug_ready else _concat_contiguous_h(h_g, h_u)
-        elif binding.drop_gu <= 0.0 or _same_seed(*seeds_gu):
-            if h2_dropped is not None:
-                h2_d = h2_dropped
-            else:
-                assert h2 is not None
-                h2_d = (
-                    stateless_dropout_(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
-                    if inplace_h2
-                    else stateless_dropout(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
-                )
-            h_gu_cat = torch.mm(h2_d, lc.a_gu_cat.t())
-            r_g = lc.a_g.shape[0]
-            h_g = h_gu_cat[:, :r_g]
-            h_u = h_gu_cat[:, r_g:]
-        else:
-            assert h2 is not None
-            h_g, h_u = fused_masked_lora_a_fwd(
-                h2, (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=base_row
-            )
-            h_gu_cat = None if aug_ready else _concat_contiguous_h(h_g, h_u)
+        h_g, h_u, h_gu_cat = _compute_h_gu_lora_a(
+            h2,
+            binding,
+            seeds_gu=seeds_gu,
+            base_row=base_row,
+            inplace_h2=inplace_h2,
+            h2_dropped=h2_dropped,
+            precomputed_h_gu=precomputed_h_gu,
+            need_cat=not aug_ready,
+        )
         if not aug_ready:
             assert h_gu_cat is not None
             pack_nvfp4_tail_slice(h_gu_cat, h2_q, h2_sf, h2_sg, k_base=hidden, r_pad=nvfp4_gu_tail)
@@ -1241,25 +1249,15 @@ def _gu_lora_forward(
     else:
         assert h2 is not None
         gate_up = _base_mm_nt(h2, binding.w_gu, binding.fp8, "gu", out=out)
-    if precomputed_h_gu is not None:
-        h_g, h_u = precomputed_h_gu
-    elif binding.drop_gu <= 0.0 or _same_seed(*seeds_gu):
-        if h2_dropped is not None:
-            h2_d = h2_dropped
-        else:
-            h2_d = (
-                stateless_dropout_(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
-                if inplace_h2
-                else stateless_dropout(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
-            )
-        h_gu = torch.mm(h2_d, lc.a_gu_cat.t())
-        r_g = lc.a_g.shape[0]
-        h_g = h_gu[:, :r_g]
-        h_u = h_gu[:, r_g:]
-    else:
-        h_g, h_u = fused_masked_lora_a_fwd(
-            h2, (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=base_row
-        )
+    h_g, h_u, _ = _compute_h_gu_lora_a(
+        h2,
+        binding,
+        seeds_gu=seeds_gu,
+        base_row=base_row,
+        inplace_h2=inplace_h2,
+        h2_dropped=h2_dropped,
+        precomputed_h_gu=precomputed_h_gu,
+    )
     if (
         gate_up.is_cuda
         and lc.b_gu_scaled_view is not None
@@ -1668,25 +1666,15 @@ def _gu_lora_and_swiglu_forward(
     else:
         assert h2 is not None
         gate_up = _base_mm_nt(h2, binding.w_gu, binding.fp8, "gu", out=out)
-    if precomputed_h_gu is not None:
-        h_g, h_u = precomputed_h_gu
-    elif binding.drop_gu <= 0.0 or _same_seed(*seeds_gu):
-        if h2_dropped is not None:
-            h2_d = h2_dropped
-        else:
-            h2_d = (
-                stateless_dropout_(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
-                if inplace_h2
-                else stateless_dropout(h2, binding.drop_gu, seeds_gu[0], base_row=base_row)
-            )
-        h_gu = torch.mm(h2_d, lc.a_gu_cat.t())
-        r_g = lc.a_g.shape[0]
-        h_g = h_gu[:, :r_g]
-        h_u = h_gu[:, r_g:]
-    else:
-        h_g, h_u = fused_masked_lora_a_fwd(
-            h2, (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=base_row
-        )
+    h_g, h_u, _ = _compute_h_gu_lora_a(
+        h2,
+        binding,
+        seeds_gu=seeds_gu,
+        base_row=base_row,
+        inplace_h2=inplace_h2,
+        h2_dropped=h2_dropped,
+        precomputed_h_gu=precomputed_h_gu,
+    )
     swiglu_out = fused_lora_b_swiglu_fwd(
         gate_up,
         h_g,
@@ -1882,23 +1870,15 @@ def _mlp_tiled_forward(
                     gu_t = _prequant_mm_nt(h2_fp8_t, binding.fp8.gu, out=gu_dst)
                 else:
                     gu_t = _base_mm_nt(h2[t0:t1], binding.w_gu, binding.fp8, "gu", out=gu_dst)
-                if pre_h_t is not None:
-                    hg_t, hu_t = pre_h_t
-                elif binding.drop_gu <= 0.0 or _same_seed(*seeds_gu):
-                    if h2_dropped_t is not None:
-                        h2_d_t = h2_dropped_t
-                    else:
-                        h2_d_t = (
-                            stateless_dropout_(h2[t0:t1], binding.drop_gu, seeds_gu[0], base_row=t0)
-                            if inplace_h2
-                            else stateless_dropout(h2[t0:t1], binding.drop_gu, seeds_gu[0], base_row=t0)
-                        )
-                    h_gu_t = torch.mm(h2_d_t, lc.a_gu_cat.t())
-                    hg_t, hu_t = h_gu_t[:, :r_g], h_gu_t[:, r_g:]
-                else:
-                    hg_t, hu_t = fused_masked_lora_a_fwd(
-                        h2[t0:t1], (lc.a_g, lc.a_u), drop_p=binding.drop_gu, seeds=seeds_gu, base_row=t0
-                    )
+                hg_t, hu_t, _ = _compute_h_gu_lora_a(
+                    h2[t0:t1],
+                    binding,
+                    seeds_gu=seeds_gu,
+                    base_row=t0,
+                    inplace_h2=inplace_h2,
+                    h2_dropped=h2_dropped_t,
+                    precomputed_h_gu=pre_h_t,
+                )
                 quant_lora_fn = fused_lora_b_swiglu_quant_b32_int4 if tile_is_int4 else fused_lora_b_swiglu_quant_b128
                 host_slot = offload_session.acquire_fwd_slot(layer_idx, ti, rows) if use_int8_host else None
                 sw_t, packed_u8 = quant_lora_fn(
