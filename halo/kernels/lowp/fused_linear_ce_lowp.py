@@ -376,7 +376,7 @@ def resolve_lowp_head_plan(
 
 
 def warm_lowp_head_weights(
-    w_eff: torch.Tensor, *, precision_plan: ResolvedPrecisionPlan | None = None
+    w_eff: torch.Tensor, *, n_active: int = _MIN_LOWP_CHUNK_ROWS, precision_plan: ResolvedPrecisionPlan | None = None
 ) -> None:
     """Pre-pack and cache frozen ``lm_head`` low-precision weights before backbone activation budgeting."""
     if (
@@ -394,7 +394,7 @@ def warm_lowp_head_weights(
         need_x_grad=True,
         need_w_grad=False,
         need_b_grad=False,
-        n_active=_MIN_LOWP_CHUNK_ROWS,
+        n_active=n_active,
         precision_plan=precision_plan,
     )
 

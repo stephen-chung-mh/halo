@@ -523,6 +523,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 )
                 warm_lowp_head_weights(
                     head_w if v_cut is None else head_w[:v_cut],
+                    n_active=active_indices.numel() if active_indices is not None else 0,
                     precision_plan=warm_plan,
                 )
         with no_position_restart_context(enabled=no_pos_restart):
