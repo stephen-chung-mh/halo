@@ -40,7 +40,7 @@ _VALID_MODES = {
 }
 _FWD_VALID_MODES = {
     "gu_prefix": frozenset({"gu"}),
-    "mlp_prefix": frozenset({"gu", "down"}),
+    "mlp_prefix": frozenset({"gu", "down", "qkvg"}),
 }
 
 _MSE_ALPHAS = (0.72, 0.80, 0.88, 0.94, 1.00)
@@ -152,7 +152,7 @@ def nvfp4_w_bwd_aug_enabled() -> bool:
 
 
 def nvfp4_fwd_role_layers(role: str, num_layers: int) -> int:
-    """Role-specific forward NVFP4 prefix layer count (defaults to :func:`nvfp4_fwd_prefix_layers`)."""
+    """Role-specific forward NVFP4 prefix layer count (defaults to :func:`nvfp4_fwd_prefix_layers`; ``qkvg`` defaults 0)."""
     if num_layers <= 0:
         return 0
     if role == "gu":
@@ -163,6 +163,9 @@ def nvfp4_fwd_role_layers(role: str, num_layers: int) -> int:
         ov = env_int("HALO_NVFP4_FWD_DOWN_LAYERS", -1)
         if ov >= 0:
             return min(num_layers, ov)
+    elif role == "qkvg":
+        ov = env_int("HALO_NVFP4_FWD_QKVG_LAYERS", 0)
+        return max(0, min(num_layers, ov))
     return nvfp4_fwd_prefix_layers(num_layers)
 
 
@@ -1118,14 +1121,14 @@ def pack_nvfp4_fwd_weight(
         x_amax = act_amax.detach().float().to(weight_nk.device).clamp(min=1e-3)
         sq = (x_amax.sqrt() / w_amax.sqrt()).clamp(0.05, 20.0)
         sq = (sq / sq.median().clamp(min=1e-6)).clamp(0.05, 20.0)
-        w_kn = (weight_nk * sq.to(weight_nk.dtype)).t()
+        w_kn = (weight_nk.float() * sq).to(weight_nk.dtype).t()
         inv_sq = (1.0 / sq).to(weight_nk.dtype).contiguous()
     elif norm_weight is not None and norm_weight.numel() == k_dim and nvfp4_fwd_calib_sq_mode() != "none":
         w_amax = weight_nk.abs().amax(dim=0).float().clamp(min=1e-6)
         n_raw = norm_weight.detach().float()
         n_scale = (1.0 + n_raw if norm_add_one else n_raw).abs().clamp(min=1e-4)
         sq = (n_scale / w_amax).sqrt().clamp(0.25, 4.0)
-        w_kn = (weight_nk * sq.to(weight_nk.dtype)).t()
+        w_kn = (weight_nk.float() * sq).to(weight_nk.dtype).t()
         inv_sq = (1.0 / sq).to(weight_nk.dtype).contiguous()
     else:
         w_kn = weight_nk.t()

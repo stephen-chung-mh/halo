@@ -427,6 +427,10 @@ def _base_mm_nt(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if fp8 is not None and fp8.mode == "all" and slot not in fp8.bf16_fwd_roles:
+        if slot == "qkvg" and fp8.nvfp4_fwd_qkvg is not None:
+            if x.shape[0] >= fp8.min_m or w.numel() == 0:
+                return nvfp4_frozen_fwd_mm(x, fp8.nvfp4_fwd_qkvg, out=out)
+            return torch.mm(x, w.t(), out=out) if out is not None else torch.mm(x, w.t())
         if slot == "gu" and fp8.nvfp4_fwd_gu is not None:
             if x.shape[0] >= fp8.min_m or w.numel() == 0:
                 return nvfp4_frozen_fwd_mm(x, fp8.nvfp4_fwd_gu, out=out)
@@ -1038,7 +1042,45 @@ def _qkv_lora_forward(
         pack_mxfp8_tail_slice(h_qkv, h1_q, h1_sf, k_base=hidden, r_pad=qkvg_tail)
         qkvg = _prequant_mm_nt((h1_q, h1_sf), binding.fp8.qkvg, out=out)
         return qkvg, h_q, h_k, h_v
-    if h1_fp8 is not None and binding.fp8 is not None and binding.fp8.qkvg is not None:
+    nvfp4_qkvg_tail = _nvfp4_aug_tail(binding.fp8, "qkvg", rows)
+    if nvfp4_qkvg_tail > 0:
+        assert binding.fp8 is not None and binding.fp8.nvfp4_fwd_qkvg is not None
+        nf_qkvg = binding.fp8.nvfp4_fwd_qkvg
+        if h1_fp8 is not None and len(h1_fp8) == 3 and h1_fp8[0].shape[1] == (hidden + nvfp4_qkvg_tail) // 2:
+            h1_q, h1_sf, h1_sg = h1_fp8
+        else:
+            assert h1 is not None
+            h1_q, h1_sf, h1_sg = quantize_nvfp4_delayed_with_tail(h1, nf_qkvg)
+        if binding.drop_qkv <= 0.0 or _same_seed(*seeds_qkv):
+            if h1_dropped is not None:
+                h1_d = h1_dropped
+            else:
+                assert h1 is not None
+                h1_d = (
+                    stateless_dropout_(h1, binding.drop_qkv, seeds_qkv[0])
+                    if inplace_h1
+                    else stateless_dropout(h1, binding.drop_qkv, seeds_qkv[0])
+                )
+            h_qkv = torch.mm(h1_d, lc.a_qkv_cat.t())
+            r_q = lc.a_q.shape[0]
+            r_k = lc.a_k.shape[0]
+            h_q = h_qkv[:, :r_q]
+            h_k = h_qkv[:, r_q : r_q + r_k]
+            h_v = h_qkv[:, r_q + r_k :]
+        else:
+            assert h1 is not None
+            h_q, h_k, h_v = fused_masked_lora_a_fwd(
+                h1, (lc.a_q, lc.a_k, lc.a_v), drop_p=binding.drop_qkv, seeds=seeds_qkv
+            )
+            h_qkv = _concat_contiguous_h(h_q, h_k, h_v)
+        pack_nvfp4_tail_slice(h_qkv, h1_q, h1_sf, h1_sg, k_base=hidden, r_pad=nvfp4_qkvg_tail)
+        qkvg = nvfp4_frozen_prequant_mm_slice(h1_q, h1_sf, h1_sg, nf_qkvg, dtype=binding.w_qkvg.dtype, out=out)
+        return qkvg, h_q, h_k, h_v
+    if h1_fp8 is not None and binding.fp8 is not None and len(h1_fp8) == 3 and binding.fp8.nvfp4_fwd_qkvg is not None:
+        qkvg = nvfp4_frozen_prequant_mm_slice(
+            h1_fp8[0], h1_fp8[1], h1_fp8[2], binding.fp8.nvfp4_fwd_qkvg, dtype=binding.w_qkvg.dtype, out=out
+        )
+    elif h1_fp8 is not None and binding.fp8 is not None and binding.fp8.qkvg is not None:
         qkvg = _prequant_mm_nt(h1_fp8, binding.fp8.qkvg, out=out)
     else:
         assert h1 is not None
@@ -2681,6 +2723,7 @@ def _in_norm_qkv_rope_fwd(
         if (
             h1 is not None
             and h1_fp8 is not None
+            and not (len(h1_fp8) == 3 and binding.fp8 is not None and binding.fp8.nvfp4_fwd_qkvg is not None)
             and _can_producer_fp8(binding, x_2d.shape[0], x_2d.shape[1], "qkvg", x_2d.device, x_2d.dtype) is None
         ):
             h1_fp8 = None
@@ -2691,6 +2734,18 @@ def _in_norm_qkv_rope_fwd(
             x_2d, binding.w_in, binding.eps_in, out=(fwd_arena.h1 if fwd_arena is not None else None),
             drop_out=h1_drop_pre, drop_p=(binding.drop_qkv if use_h1_dual else 0.0), drop_seed=seeds_qkv[0],
         )
+    if (
+        binding.fp8 is not None
+        and binding.fp8.calib_qkvg_box is not None
+        and not (x_2d.is_cuda and torch.cuda.is_current_stream_capturing())
+    ):
+        src_h1 = h1 if h1 is not None else h1_drop_pre
+        if src_h1 is not None:
+            scale_adj = (1.0 - binding.drop_qkv) if (src_h1 is h1_drop_pre and binding.drop_qkv > 0.0) else 1.0
+            cur_am = src_h1.detach().abs().amax(dim=0).float() * scale_adj
+            qbox = binding.fp8.calib_qkvg_box
+            qbox[0] = cur_am if qbox[0] is None else torch.maximum(qbox[0], cur_am)
+            qbox[1] = lora_optim_epoch()
     qkvg, h_q, h_k, h_v = _qkv_lora_forward(
         h1, binding, q_cols, k_cols, seeds_qkv=seeds_qkv, inplace_h1=not use_h1_dual,
         h1_dropped=h1_drop_pre, h1_fp8=h1_fp8, out=(fwd_arena.qkvg if fwd_arena is not None else None),
@@ -3037,6 +3092,45 @@ def _post_ff_norm_fwd(
             and fwd_arena.h1_drop_disjoint_from_ydown and not fwd_arena.y_down_disjoint
         )
         next_h1_drop = fwd_arena.h1_drop if next_use_h1_dual else None
+        next_nvfp4_qkvg = next_in_norm[7] if len(next_in_norm) > 7 else None
+        next_nvfp4_tail = int(next_in_norm[8]) if len(next_in_norm) > 8 else 0
+        if (
+            next_nvfp4_qkvg is not None
+            and x_mid.dtype == torch.bfloat16
+            and x_mid.shape[1] % 512 == 0
+        ):
+            nvfp4_h1_plan = prepare_nvfp4_delayed_prequant(
+                next_nvfp4_qkvg,
+                x_mid.shape[0],
+                device=x_mid.device,
+                check_bwd_role=False,
+                headroom=NVFP4_FWD_DELAYED_HEADROOM,
+                pack_tail=(next_nvfp4_tail > 0),
+            )
+            if nvfp4_h1_plan is not None:
+                h1_out_dst = next_h1_drop if next_use_h1_dual else fwd_arena.h1
+                x_out, rstd_post_ff, rstd_in_next = fused_post_norm_res_pre_norm_nvfp4_fwd(
+                    x_mid,
+                    y_down,
+                    binding.w_post_ff,
+                    binding.eps_post_ff,
+                    next_w_in,
+                    next_eps_in,
+                    plan=nvfp4_h1_plan,
+                    inv_sq=next_nvfp4_qkvg.inv_sq,
+                    h_next_drop_out=h1_out_dst,
+                    drop_p=(next_drop_qkv if next_use_h1_dual else 0.0),
+                    drop_seed=(next_seed_q if next_use_h1_dual else 0),
+                )
+                if nvfp4_h1_plan.advance_step:
+                    next_nvfp4_qkvg.slot.ring_step += 1
+                fwd_arena.prefetched_h1 = (
+                    (None if next_use_h1_dual else h1_out_dst),
+                    (h1_out_dst if next_use_h1_dual else None),
+                    rstd_in_next,
+                    (nvfp4_h1_plan.out_q, nvfp4_h1_plan.out_sf, nvfp4_h1_plan.s_glob_buf),
+                )
+                return x_out, rstd_post_ff
         if (
             next_use_h1_dual
             and (next_fp8_kind == "mxfp8" or (next_fp8_kind == "deepgemm" and x_mid.shape[0] <= 2048))
@@ -5705,6 +5799,7 @@ def _build_prelude_plan_sig(
         precision_plan.nvfp4_fwd_mode,
         nvfp4_fwd_role_layers("gu", num_layers),
         nvfp4_fwd_role_layers("down", num_layers),
+        nvfp4_fwd_role_layers("qkvg", num_layers),
         precision_plan.mxfp8_w_aug,
         precision_plan.nvfp4_w_aug,
         precision_plan.nvfp4_w_bwd_aug,
@@ -6060,7 +6155,10 @@ def _build_text_model_forward(original):
             )
             if not prelude_hit and env_flag("HALO_MUSE_GLIMMER_PRELUDE_CACHE", True):
                 post_shadows = any(has_bf16_shadow(lyr) for lyr in layers)
-                calib_pending = any(b.fp8 is not None and b.fp8.calib_gu_box is not None for b in bindings)
+                calib_pending = any(
+                    b.fp8 is not None and (b.fp8.calib_gu_box is not None or b.fp8.calib_qkvg_box is not None)
+                    for b in bindings
+                )
                 if not (cur_fp8_mode == "off" and post_shadows) and not calib_pending:
                     static_sig = (
                         layer_weight_sig
@@ -6731,6 +6829,10 @@ def _build_text_model_forward(original):
             and tokens >= 1024
             and tokens <= static_graph_max_tokens(hidden_states.device)
             and _shared_lora_dropout_enabled()
+            and not any(
+                b.fp8 is not None and (b.fp8.calib_gu_box is not None or b.fp8.calib_qkvg_box is not None)
+                for b in bindings
+            )
             and all(
                 b.lora_g.a.shape[0] == b.lora_u.a.shape[0]
                 and b.lora_g.scaling == b.lora_u.scaling
@@ -6768,7 +6870,16 @@ def _build_text_model_forward(original):
                                 nb = bindings[li + 1]
                                 n_pfp8 = _can_producer_fp8(nb, tokens, hidden, "qkvg", cur.device, cur.dtype)
                                 n_qtail = _mxfp8_aug_tail(nb.fp8, "qkvg", tokens) if n_pfp8 == "mxfp8" else 0
-                                nxt = (nb.w_in, nb.eps_in, seeds_dev[li + 1, 0], nb.drop_qkv, True, n_pfp8, n_qtail)
+                                n_nvq = (
+                                    nb.fp8.nvfp4_fwd_qkvg
+                                    if (nb.fp8 is not None and nb.fp8.mode == "all")
+                                    else None
+                                )
+                                n_nvqt = _nvfp4_aug_tail(nb.fp8, "qkvg", tokens) if n_nvq is not None else 0
+                                nxt = (
+                                    nb.w_in, nb.eps_in, seeds_dev[li + 1, 0], nb.drop_qkv, True,
+                                    n_pfp8, n_qtail, n_nvq, n_nvqt,
+                                )
                             else:
                                 nxt = None
                             cur, sv = _static_fwd_layer(
@@ -6848,7 +6959,12 @@ def _build_text_model_forward(original):
                 ns = seeds[i + 1]
                 n_pfp8 = _can_producer_fp8(nb, tokens, hidden, "qkvg", hidden_states.device, hidden_states.dtype)
                 n_qtail = _mxfp8_aug_tail(nb.fp8, "qkvg", tokens) if n_pfp8 == "mxfp8" else 0
-                next_in_norm = (nb.w_in, nb.eps_in, ns[0], nb.drop_qkv, ns[0] == ns[1] == ns[2], n_pfp8, n_qtail)
+                n_nvq = nb.fp8.nvfp4_fwd_qkvg if (nb.fp8 is not None and nb.fp8.mode == "all") else None
+                n_nvqt = _nvfp4_aug_tail(nb.fp8, "qkvg", tokens) if n_nvq is not None else 0
+                next_in_norm = (
+                    nb.w_in, nb.eps_in, ns[0], nb.drop_qkv, ns[0] == ns[1] == ns[2],
+                    n_pfp8, n_qtail, n_nvq, n_nvqt,
+                )
             else:
                 next_in_norm = None
             hidden_states = _MuseGlimmerFusedLayerFn.apply(
