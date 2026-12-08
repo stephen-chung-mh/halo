@@ -161,6 +161,12 @@ def test_sync_w_aug_packs_invalidates_on_lora_optim_epoch():
     sync_w_aug_packs([binding], batched_pack_mxfp8_fn=_fake_mxfp8)
     assert len(calls) == 2
 
+    # Swapping callback function must bypass fast cache instead of invoking stale callback
+    alt_calls: list[int] = []
+    _bump_lora_optim_epoch()
+    sync_w_aug_packs([binding], batched_pack_mxfp8_fn=lambda *args, **kwargs: alt_calls.append(1))
+    assert len(calls) == 2 and len(alt_calls) == 1
+
 
 def test_attach_frozen_lowp_packs_cross_family_off_mode_restores_shadows():
     """Generic non-Muse decoder layers pass through attach_frozen_lowp_packs cleanly when mode='off'."""

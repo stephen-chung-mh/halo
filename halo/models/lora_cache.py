@@ -4,12 +4,14 @@ for single-GPU 7-projection transformer decoder layers."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from operator import attrgetter, is_
 
 import torch
 from peft.tuners.lora.layer import Linear as LoraLinear
 from torch import nn
 from torch.optim.optimizer import register_optimizer_step_post_hook
 
+from halo.env import env_flag
 from halo.kernels.lora_epilogues import (
     launch_pack_flat_slots,
     launch_pack_transpose_2d,
@@ -17,7 +19,11 @@ from halo.kernels.lora_epilogues import (
 )
 
 _LORA_CACHE_ATTR = "_halo_lora_compute_cache"
+_GET_TENSOR_VER = attrgetter("_version")
+_GET_DATA_PTR = torch.Tensor.data_ptr
 _lora_pack_plan_cache: dict[tuple, tuple] = {}
+_lora_pack_fast_cache: dict[tuple[int, int, int], tuple] = {}
+_lora_sync_fast_cache: dict[tuple[int, int, int], tuple] = {}
 _lora_optim_epoch = 0
 _lora_optim_hook_registered = False
 
@@ -380,18 +386,34 @@ def _try_fused_pack_lora_caches(caches: list[_LoraComputeCache]) -> bool:
         return False
     hidden = c0.a_q.shape[1]
     a_numel = r_dim * hidden
-    plan_key = tuple(
-        (
-            c.key,
-            c.a_qkv_cat.data_ptr(),
-            c.a_gu_cat.data_ptr(),
-            c.b_kv_pair.data_ptr() if c.b_kv_pair is not None else 0,
-            c.b_kv_t_pair.data_ptr() if c.b_kv_t_pair is not None else 0,
-            c.b_gu_scaled_view.data_ptr() if c.b_gu_scaled_view is not None else 0,
+    fast_id = (id(c0), id(caches[-1]), len(caches))
+    fast_entry = _lora_pack_fast_cache.get(fast_id)
+    plan = None
+    graph_box = None
+    if fast_entry is not None:
+        exp_caches, ptr_tensors, saved_ptrs, cached_plan, cached_gbox = fast_entry
+        if (
+            len(caches) == len(exp_caches)
+            and all(map(is_, caches, exp_caches))
+            and tuple(map(_GET_DATA_PTR, ptr_tensors)) == saved_ptrs
+        ):
+            plan = cached_plan
+            graph_box = cached_gbox
+    if plan is None:
+        plan_key = tuple(
+            (
+                c.key,
+                c.a_qkv_cat.data_ptr(),
+                c.a_gu_cat.data_ptr(),
+                c.b_kv_pair.data_ptr() if c.b_kv_pair is not None else 0,
+                c.b_kv_t_pair.data_ptr() if c.b_kv_t_pair is not None else 0,
+                c.b_gu_scaled_view.data_ptr() if c.b_gu_scaled_view is not None else 0,
+            )
+            for c in caches
         )
-        for c in caches
-    )
-    plan = _lora_pack_plan_cache.get(plan_key)
+        cached_pair = _lora_pack_plan_cache.get(plan_key)
+        if cached_pair is not None:
+            plan, graph_box = cached_pair
     if plan is None:
         a_src_p: list[int] = []
         a_dst_p: list[int] = []
@@ -510,9 +532,27 @@ def _try_fused_pack_lora_caches(caches: list[_LoraComputeCache]) -> bool:
             torch.tensor(kv_t_dst_p, device=dev, dtype=torch.int64) if kv_t_dst_p else None,
             kv_rows,
         )
+        graph_box = [None, 0]
         if len(_lora_pack_plan_cache) >= 8:
             _lora_pack_plan_cache.clear()
-        _lora_pack_plan_cache[plan_key] = plan
+            _lora_pack_fast_cache.clear()
+        _lora_pack_plan_cache[plan_key] = (plan, graph_box)
+    if fast_entry is None or fast_entry[3] is not plan:
+        ptr_tensors_l: list[torch.Tensor] = []
+        for c in caches:
+            ptr_tensors_l.extend((c.a_q, c.a_k, c.a_v, c.a_g, c.a_u, c.a_qkv_cat, c.a_gu_cat))
+            if c.w_gu_aug is not None:
+                ptr_tensors_l.extend((c.b_g, c.b_u, c.w_gu_aug))
+            elif c.b_gu_scaled_view is not None:
+                ptr_tensors_l.extend((c.b_g, c.b_u, c.b_gu_scaled_view))
+            if c.w_o_aug is not None:
+                ptr_tensors_l.extend((c.b_o, c.w_o_aug))
+            if c.b_kv_pair is not None and c.b_kv_t_pair is not None:
+                ptr_tensors_l.extend((c.b_k, c.b_v, c.b_kv_pair, c.b_kv_t_pair))
+        ptr_t = tuple(ptr_tensors_l)
+        if len(_lora_pack_fast_cache) >= 8:
+            _lora_pack_fast_cache.clear()
+        _lora_pack_fast_cache[fast_id] = (tuple(caches), ptr_t, tuple(map(_GET_DATA_PTR, ptr_t)), plan, graph_box)
 
     (
         a_sp,
@@ -532,20 +572,69 @@ def _try_fused_pack_lora_caches(caches: list[_LoraComputeCache]) -> bool:
         kv_tdp,
         kv_r,
     ) = plan
-    launch_pack_flat_slots(a_sp, a_dp, a_numel, dt)
-    if gu_sp is not None:
-        launch_pack_w_aug_2d(gu_sp, gu_dp, gu_sct, gu_r, r_dim, gu_st, dt)
-    if o_sp is not None:
-        launch_pack_w_aug_2d(o_sp, o_dp, o_sct, o_r, r_dim, o_st, dt)
-    if kv_sp is not None:
-        launch_pack_flat_slots(kv_sp, kv_dp, kv_r * r_dim, dt)
-        launch_pack_transpose_2d(kv_sp, kv_tdp, kv_r, r_dim, dt)
+
+    def _run_eager() -> None:
+        launch_pack_flat_slots(a_sp, a_dp, a_numel, dt)
+        if gu_sp is not None:
+            launch_pack_w_aug_2d(gu_sp, gu_dp, gu_sct, gu_r, r_dim, gu_st, dt)
+        if o_sp is not None:
+            launch_pack_w_aug_2d(o_sp, o_dp, o_sct, o_r, r_dim, o_st, dt)
+        if kv_sp is not None:
+            launch_pack_flat_slots(kv_sp, kv_dp, kv_r * r_dim, dt)
+            launch_pack_transpose_2d(kv_sp, kv_tdp, kv_r, r_dim, dt)
+
+    assert graph_box is not None
+    cap_g = graph_box[0]
+    if cap_g is not None and not torch.cuda.is_current_stream_capturing():
+        cap_g.replay()
+        return True
+    if (
+        cap_g is None
+        and graph_box[1] == 1
+        and env_flag("HALO_LORA_PACK_GRAPH", True)
+        and not torch.cuda.is_current_stream_capturing()
+        and torch.cuda.current_stream(dev) == torch.cuda.default_stream(dev)
+    ):
+        try:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                _run_eager()
+            g.replay()
+            graph_box[0] = g
+            graph_box[1] = 2
+            return True
+        except Exception:
+            graph_box[1] = -1
+    _run_eager()
+    if graph_box[1] == 0:
+        graph_box[1] = 1
     return True
 
 
 def _sync_lora_caches(caches, *, force_cat: bool = False) -> None:
     """Refresh cast compute buffers, horizontal ``A`` slabs, ``K/V`` pairs, and ``W_aug`` once per optimizer step."""
-    cache_list = list(caches)
+    cache_list = caches if isinstance(caches, (list, tuple)) else list(caches)
+    if not cache_list:
+        return
+    _ensure_lora_optim_hook()
+    if not force_cat:
+        skey = (id(cache_list[0]), id(cache_list[-1]), len(cache_list))
+        sentry = _lora_sync_fast_cache.get(skey)
+        if sentry is not None:
+            exp_caches, flat_cat_params, ver_slices, last_ver_box = sentry
+            if len(cache_list) == len(exp_caches) and all(map(is_, cache_list, exp_caches)):
+                v_all = tuple(map(_GET_TENSOR_VER, flat_cat_params))
+                cur_ver = (_lora_optim_epoch, v_all)
+                if cur_ver == last_ver_box[0]:
+                    return
+                if last_ver_box[1]:
+                    with torch.no_grad():
+                        packed = _try_fused_pack_lora_caches(exp_caches)
+                    if packed:
+                        last_ver_box[0] = cur_ver
+                        for c, i0, i1 in ver_slices:
+                            c.cat_ver_box[0] = (_lora_optim_epoch, v_all[i0:i1])
+                        return
     dsts: list[torch.Tensor] = []
     srcs: list[torch.Tensor] = []
     for c in cache_list:
@@ -559,7 +648,6 @@ def _sync_lora_caches(caches, *, force_cat: bool = False) -> None:
                 for d, s in zip(dsts, srcs, strict=True):
                     d.copy_(s)
 
-    _ensure_lora_optim_hook()
     updated: list[tuple[_LoraComputeCache, tuple]] = []
     for c in cache_list:
         ver = (_lora_optim_epoch, tuple(p._version for p in c.cat_params))
@@ -568,8 +656,10 @@ def _sync_lora_caches(caches, *, force_cat: bool = False) -> None:
     if not updated:
         return
     updated_caches = [c for c, _ in updated]
+    fused_ok = False
     with torch.no_grad():
-        if not _try_fused_pack_lora_caches(updated_caches):
+        fused_ok = _try_fused_pack_lora_caches(updated_caches)
+        if not fused_ok:
             for c in updated_caches:
                 if c.aug_ver_box is not None:
                     if c.w_o_aug is not None and int(c.w_o_aug._version) != c.aug_ver_box[0]:
@@ -606,3 +696,29 @@ def _sync_lora_caches(caches, *, force_cat: bool = False) -> None:
                         c.aug_ver_box[2] = int(c.w_gu_aug._version)
     for c, ver in updated:
         c.cat_ver_box[0] = ver
+    if not dsts and len(updated) == len(cache_list):
+        exp_t = tuple(cache_list)
+        flat_p_l: list[torch.Tensor] = []
+        ver_slices_l: list[tuple[_LoraComputeCache, int, int]] = []
+        pos = 0
+        for c in exp_t:
+            n_p = len(c.cat_params)
+            flat_p_l.extend(c.cat_params)
+            ver_slices_l.append((c, pos, pos + n_p))
+            pos += n_p
+        if fused_ok:
+            for c in exp_t:
+                if c.w_o_aug is not None:
+                    flat_p_l.append(c.w_o_aug)
+                if c.w_gu_aug is not None:
+                    flat_p_l.append(c.w_gu_aug)
+        flat_p = tuple(flat_p_l)
+        skey = (id(exp_t[0]), id(exp_t[-1]), len(exp_t))
+        if len(_lora_sync_fast_cache) >= 8:
+            _lora_sync_fast_cache.clear()
+        _lora_sync_fast_cache[skey] = (
+            exp_t,
+            flat_p,
+            tuple(ver_slices_l),
+            [(_lora_optim_epoch, tuple(map(_GET_TENSOR_VER, flat_p))), fused_ok],
+        )

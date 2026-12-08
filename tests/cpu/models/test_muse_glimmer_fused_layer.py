@@ -23,6 +23,7 @@ from halo.kernels.lora_epilogues import (
     stateless_dropout_add_,
 )
 from halo.kernels.lowp import nvfp4_adjoint
+from halo.kernels.lowp.precision_plan import PrecisionGraphKey
 from halo.kernels.muse_glimmer import (
     centered_rmsnorm_bwd_dx,
     centered_rmsnorm_fwd,
@@ -47,6 +48,7 @@ from halo.models.remat_planner import (
     used_tier_bytes,
 )
 from halo.models.segment_markers import single_row_varlen_kwargs
+from halo.models.static_graph import StaticCompiledDecoderGraph
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.equivalence.cp_equivalence import reference_flash_attn
 from tests.common.offline_grpo import make_offline_tokenizer
@@ -1705,6 +1707,437 @@ def test_r19_uneven_tail_keeps_mxfp8_sub_backends_without_repack(monkeypatch):
     setattr(lyr, mg_mod._FP8_PACK_ATTR, (("k2",), mx_pack))
     assert not mg_mod._use_1k_deepgemm_sub_backend([lyr], backend="mxfp8", mode="all", tokens=1024, device=dev)
     assert not mg_mod._use_1k_deepgemm_sub_backend([lyr], backend="mxfp8", mode="all", tokens=2048, device=dev)
+
+
+@pytest.mark.parametrize("offload", [False, True], ids=["resident", "shadow"])
+@pytest.mark.parametrize("update", ["assign_key", "swap_key_value", "transpose_query"])
+@torch.no_grad()
+def test_attention_pack_tracks_reassigned_projection_slices(offload, update):
+    layer = _build_peft_tiny_model().bfloat16().base_model.model.model.language_model.layers[0]
+    binding = muse_glimmer._bind_layer(layer, torch.bfloat16)
+    attn = layer.self_attn
+    q, k, v = (p.base_layer.weight for p in (attn.q_proj, attn.k_proj, attn.v_proj))
+    if update == "assign_key":
+        state = {"self_attn.k_proj.base_layer.weight": -k}
+    elif update == "swap_key_value":
+        state = {"self_attn.k_proj.base_layer.weight": v.detach(), "self_attn.v_proj.base_layer.weight": k.detach()}
+    else:
+        state = {"self_attn.q_proj.base_layer.weight": q.T}
+    if offload:
+        assert muse_glimmer._offload_layer_bf16_shadow(layer, binding)
+    layer.load_state_dict(state, strict=False, assign=True)
+    expected = torch.cat([p.base_layer.weight for p in (attn.q_proj, attn.k_proj, attn.v_proj)] + [attn.gate_proj.weight])
+    actual = muse_glimmer._bind_layer(layer, torch.bfloat16)
+    assert torch.equal(actual.w_qkvg, expected)
+    assert muse_glimmer._bind_layer(layer, torch.bfloat16) is actual
+
+
+@pytest.mark.parametrize("offload", [False, True], ids=["resident", "shadow"])
+@torch.no_grad()
+def test_unwrapped_query_uses_unfused_path(offload):
+    layer = _build_peft_tiny_model().bfloat16().base_model.model.model.language_model.layers[0]
+    binding = muse_glimmer._bind_layer(layer, torch.bfloat16)
+    if offload:
+        assert muse_glimmer._offload_layer_bf16_shadow(layer, binding)
+    layer.self_attn.q_proj = layer.self_attn.q_proj.base_layer
+    assert muse_glimmer._bind_layer(layer, torch.bfloat16) is None
+    assert layer.self_attn.q_proj.weight.untyped_storage().nbytes() > 0
+
+
+def test_mlp_tiled_backward_sliced_down_nvfp4_plan_contract(monkeypatch):
+    """Verify 128-row-aligned sliced down_nvfp4_plan feeds exact contiguous tiles and advances ring_step once."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import halo.models.families.muse_glimmer as mg_mod  # noqa: PLC0415
+    from halo.kernels.lowp.nvfp4_adjoint import Nvfp4DelayedPrequantPlan  # noqa: PLC0415
+
+    torch.manual_seed(42)
+    model = _build_peft_tiny_model(lora_dropout=0.05).to(torch.bfloat16)
+    layer = model.base_model.model.model.language_model.layers[0]
+    binding = mg_mod._bind_layer(layer, torch.bfloat16)
+    assert binding is not None
+    mg_mod._sync_lora_caches([binding.lora_cache], force_cat=True)
+    tokens, hidden, inter = 256, binding.w_down.shape[0], binding.w_down.shape[1]
+    tile = 128
+    h2 = torch.randn((tokens, hidden), dtype=torch.bfloat16) * 0.25
+    d_y_down = torch.randn((tokens, hidden), dtype=torch.bfloat16) * 0.25
+
+    ref = mg_mod._mlp_tiled_backward(
+        h2.clone(), d_y_down.clone(), binding, inter, tile,
+        binding.lora_g.a.dtype, binding.lora_g.b.dtype,
+        binding.lora_u.a.dtype, binding.lora_u.b.dtype,
+        binding.lora_d.a.dtype, binding.lora_d.b.dtype,
+        seeds_gu=(11, 11), seed_d=23, reuse_d_y_down=True,
+    )
+
+    slot = SimpleNamespace(ring_step=5)
+    dummy_down = SimpleNamespace(slot=slot, n_dim=inter, n_aug_tail=0, k_aug_tail=0)
+    plan = Nvfp4DelayedPrequantPlan(
+        out_q=torch.arange(tokens * (hidden // 2), dtype=torch.int64).remainder(251).to(torch.uint8).view(tokens, hidden // 2),
+        out_sf=torch.zeros((tokens, max(4, hidden // 16)), dtype=torch.float8_e4m3fn),
+        ring=torch.zeros((4,), dtype=torch.int32),
+        s_glob_buf=torch.ones((1,), dtype=torch.float32),
+        step_ptr=torch.zeros((1,), dtype=torch.int32),
+        k_sf_pad=max(4, hidden // 16),
+        headroom=16.0,
+        advance_step=True,
+    )
+    seen_slices: list[tuple[tuple[int, int], tuple[int, int], bool, bool]] = []
+    dyd_ref_copy = d_y_down.clone()
+    cursor = [0]
+
+    def _fake_prequant_slice(q_sl, sf_sl, s_glob, entry, *, dtype=torch.bfloat16, out=None):
+        assert entry is dummy_down and s_glob is plan.s_glob_buf
+        seen_slices.append((tuple(q_sl.shape), tuple(sf_sl.shape), q_sl.is_contiguous(), sf_sl.is_contiguous()))
+        t0 = cursor[0]
+        t1 = t0 + q_sl.shape[0]
+        cursor[0] = t1
+        assert torch.equal(q_sl, plan.out_q[t0:t1])
+        return torch.mm(dyd_ref_copy[t0:t1], binding.w_down).to(dtype)
+
+    monkeypatch.setattr(mg_mod, "nvfp4_frozen_prequant_mm_slice", _fake_prequant_slice)
+    binding_nv = binding.__class__(**{**binding.__dict__, "fp8": mg_mod._FrozenFP8Pack(mode="all", nvfp4_down=dummy_down)})
+    cand = mg_mod._mlp_tiled_backward(
+        h2.clone(), d_y_down.clone(), binding_nv, inter, tile,
+        binding.lora_g.a.dtype, binding.lora_g.b.dtype,
+        binding.lora_u.a.dtype, binding.lora_u.b.dtype,
+        binding.lora_d.a.dtype, binding.lora_d.b.dtype,
+        seeds_gu=(11, 11), seed_d=23, reuse_d_y_down=True, dyd_nvfp4_plan=plan,
+    )
+    assert len(seen_slices) == 2
+    assert all(q_sh == (128, hidden // 2) and q_c and sf_c for q_sh, _sf_sh, q_c, sf_c in seen_slices)
+    assert slot.ring_step == 6
+    for r_t, c_t in zip(ref[:7], cand[:7], strict=True):
+        assert torch.equal(r_t, c_t)
+
+    cursor[0] = 0
+    plan_cap = Nvfp4DelayedPrequantPlan(**{**plan.__dict__, "advance_step": False})
+    mg_mod._mlp_tiled_backward(
+        h2.clone(), d_y_down.clone(), binding_nv, inter, tile,
+        binding.lora_g.a.dtype, binding.lora_g.b.dtype,
+        binding.lora_u.a.dtype, binding.lora_u.b.dtype,
+        binding.lora_d.a.dtype, binding.lora_d.b.dtype,
+        seeds_gu=(11, 11), seed_d=23, reuse_d_y_down=True, dyd_nvfp4_plan=plan_cap,
+    )
+    assert slot.ring_step == 6
+
+
+def test_whole_model_prelude_cache_invalidation_and_lora_sync_fast_path():
+    """Whole-model prelude cache must match unchanged models and invalidate on structural/weight/hook/role mutations."""
+    model = _build_peft_tiny_model(lora_dropout=0.05).to(torch.bfloat16)
+    lm = model.base_model.model.model.language_model
+    layers = list(lm.layers)
+    bindings = []
+    for lyr in layers:
+        b, reason = muse_glimmer._bind_layer_or_reason(
+            lyr, torch.bfloat16, fp8_mode_hint="off", use_gu_aug_hint=False, use_o_aug_hint=False
+        )
+        assert b is not None, reason
+        bindings.append(b)
+    lora_caches = tuple(b.lora_cache for b in bindings)
+    _sync_lora_caches(lora_caches, force_cat=True)
+
+    before_cat = lora_caches[0].a_qkv_cat.clone()
+    _sync_lora_caches(lora_caches)
+    assert torch.equal(lora_caches[0].a_qkv_cat, before_cat)
+    with torch.no_grad():
+        bindings[0].lora_q.a.add_(0.25)
+    _sync_lora_caches(lora_caches)
+    assert not torch.equal(lora_caches[0].a_qkv_cat, before_cat)
+    assert torch.equal(lora_caches[0].a_qkv_cat[: bindings[0].lora_q.a.shape[0]], bindings[0].lora_q.a)
+
+    plan_sig = (
+        "off", None, 2048, "off", "off", 0, 0, False, False, False, False, False, (), False, 0.5,
+        False, True, False, True, True, True, "auto",
+    )
+    fp8_key = PrecisionGraphKey(fp8_mode="off", fp8_backend="")
+    state = muse_glimmer._WholeModelPreludeState.build(
+        layers,
+        bindings,
+        x_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        plan_sig=plan_sig,
+        use_gu_aug=False,
+        use_o_aug=False,
+        fp8_key=fp8_key,
+        layer_weight_sig=(),
+        any_drop=True,
+        has_fp8_shadows=False,
+    )
+    assert state is not None
+    assert state.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+
+    # 1) dtype / plan_sig (including bf16_fwd_roles flip) / aug hint mismatch
+    assert not state.matches(layers, torch.float16, torch.device("cpu"), plan_sig, False, False)
+    assert not state.matches(layers, torch.bfloat16, torch.device("cpu"), ("all",) + plan_sig[1:], False, False)
+    sig_o_bf16 = plan_sig[:12] + (("o",),) + plan_sig[13:]
+    assert not state.matches(layers, torch.bfloat16, torch.device("cpu"), sig_o_bf16, False, False)
+    assert not state.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, True, False)
+
+    # 2) forward hook registration
+    h_fwd = layers[0].self_attn.register_forward_hook(lambda _m, _i, o: o)
+    try:
+        assert not state.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+    finally:
+        h_fwd.remove()
+    assert state.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+
+    # 3) adapter disable
+    layers[0].self_attn.q_proj.enable_adapters(False)
+    assert not state.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+    layers[0].self_attn.q_proj.enable_adapters(True)
+    assert state.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+
+    # 4) LoRA scaling mutation
+    ad = layers[0].self_attn.q_proj.active_adapters[0]
+    orig_sc = layers[0].self_attn.q_proj.scaling[ad]
+    layers[0].self_attn.q_proj.scaling[ad] = orig_sc * 2.0
+    assert not state.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+    layers[0].self_attn.q_proj.scaling[ad] = orig_sc
+    assert state.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+
+    # 5) dropout probability mutation
+    d_mod = layers[0].self_attn.q_proj.lora_dropout[ad]
+    if isinstance(d_mod, torch.nn.Dropout):
+        orig_p = d_mod.p
+        d_mod.p = 0.25
+        assert not state.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+        d_mod.p = orig_p
+        assert state.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+
+    # 6) norm weight in-place mutation
+    with torch.no_grad():
+        layers[-1].pre_feedforward_layernorm.weight.add_(0.0)
+    assert not state.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+
+    # 7) LoRA weight in-place mutation must STILL hit
+    state2 = muse_glimmer._WholeModelPreludeState.build(
+        layers,
+        bindings,
+        x_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        plan_sig=plan_sig,
+        use_gu_aug=False,
+        use_o_aug=False,
+        fp8_key=fp8_key,
+        layer_weight_sig=(),
+        any_drop=True,
+        has_fp8_shadows=False,
+    )
+    assert state2 is not None
+    with torch.no_grad():
+        bindings[0].lora_d.b.add_(0.1)
+    assert state2.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+
+    # 8) frozen base weight in-place mutation invalidates unshadowed cache
+    with torch.no_grad():
+        layers[0].mlp.down_proj.base_layer.weight.add_(0.0)
+    assert not state2.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+
+    # 9) non-q LoRA parameter requires_grad toggle and parameter swap both invalidate cache
+    state3 = muse_glimmer._WholeModelPreludeState.build(
+        layers,
+        bindings,
+        x_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        plan_sig=plan_sig,
+        use_gu_aug=False,
+        use_o_aug=False,
+        fp8_key=fp8_key,
+        layer_weight_sig=(),
+        any_drop=True,
+        has_fp8_shadows=False,
+    )
+    assert state3 is not None
+    k_a = layers[0].self_attn.k_proj.lora_A[ad]
+    orig_k_w = k_a.weight
+    orig_k_w.requires_grad_(False)
+    assert not state3.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+    orig_k_w.requires_grad_(True)
+    assert state3.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+    k_a.weight = torch.nn.Parameter(orig_k_w.detach().clone())
+    assert not state3.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+    k_a.weight = orig_k_w
+    assert state3.matches(layers, torch.bfloat16, torch.device("cpu"), plan_sig, False, False)
+
+    # 10) Partial shadow (skip_roles={"o"}) keeps tracking resident o_proj base weight in-place mutations
+    assert muse_glimmer._offload_layer_bf16_shadow(layers[0], bindings[0], skip_roles=frozenset({"o"}))
+    state_part = muse_glimmer._WholeModelPreludeState.build(
+        layers,
+        bindings,
+        x_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        plan_sig=sig_o_bf16,
+        use_gu_aug=False,
+        use_o_aug=False,
+        fp8_key=PrecisionGraphKey(fp8_mode="all", fp8_backend="scaled_mm", bf16_fwd_roles=("o",)),
+        layer_weight_sig=(),
+        any_drop=True,
+        has_fp8_shadows=True,
+    )
+    assert state_part is not None
+    assert state_part.matches(layers, torch.bfloat16, torch.device("cpu"), sig_o_bf16, False, False)
+    with torch.no_grad():
+        layers[0].self_attn.o_proj.base_layer.weight.add_(0.0)
+    assert not state_part.matches(layers, torch.bfloat16, torch.device("cpu"), sig_o_bf16, False, False)
+
+
+def test_static_graph_sample_dropout_seeds_bit_exact():
+    """Direct in-place seed ring sampling must match _sample_layer_dropout_seeds bit-for-bit."""
+    x = torch.zeros((1, 4, 8), dtype=torch.bfloat16)
+    p = torch.nn.Parameter(torch.zeros((8, 8), dtype=torch.bfloat16))
+    g = StaticCompiledDecoderGraph(
+        params=[p],
+        x_sample=x,
+        cos_sample=None,
+        sin_sample=None,
+        num_layers=6,
+        seeds_per_layer=4,
+        run_fwd_layers=lambda h, *_a: (h, []),
+        run_bwd_layers=lambda dy, *_a: dy,
+        overlap_mode="none",
+        needs_dx_in=False,
+    )
+    torch.manual_seed(12345)
+    seeds_ref = muse_glimmer._sample_layer_dropout_seeds(6, True)
+    seeds_4_ref = torch.tensor([(s[0], s[3], s[4], s[6]) for s in seeds_ref], dtype=torch.int32)
+    rng_after_ref = torch.get_rng_state()
+
+    torch.manual_seed(12345)
+    g.update_inputs(None, None, sample_dropout_seeds=True)
+    rng_after_fast = torch.get_rng_state()
+
+    assert torch.equal(g.static_seeds_dev, seeds_4_ref)
+    assert torch.equal(rng_after_fast, rng_after_ref)
+
+    g.update_inputs(None, None, sample_dropout_seeds=False)
+    assert torch.equal(g.static_seeds_dev, torch.zeros((6, 4), dtype=torch.int32))
+
+
+def test_mlp_tiled_backward_arm4b_tile_interleaved_producer_parity():
+    """Arm 4b tile-interleaved post_ff_producer must match eager full-sequence d_y_down and respect retain_graph."""
+    torch.manual_seed(77)
+    model = _build_peft_tiny_model(lora_dropout=0.05).to(torch.float32)
+    layer = model.base_model.model.model.language_model.layers[0]
+    binding, reason = muse_glimmer._bind_layer_or_reason(
+        layer, torch.float32, fp8_mode_hint="off", use_gu_aug_hint=False, use_o_aug_hint=False
+    )
+    assert binding is not None, reason
+    _sync_lora_caches([binding.lora_cache], force_cat=True)
+
+    tokens, hidden = 16, binding.w_in.numel()
+    inter = binding.w_down.shape[1]
+    tile = 8
+    h2 = torch.randn((tokens, hidden), dtype=torch.float32)
+    dx_out = torch.randn((tokens, hidden), dtype=torch.float32)
+    x_2d = torch.randn((tokens, hidden), dtype=torch.float32)
+    y_o = torch.randn((tokens, hidden), dtype=torch.float32)
+    x_mid, rstd_post_attn = centered_rmsnorm_fwd(y_o, binding.w_post_attn, binding.eps_post_attn)
+    x_mid = x_2d + x_mid
+    y_down = torch.randn((tokens, hidden), dtype=torch.float32)
+    _, rstd_post_ff = centered_rmsnorm_fwd(y_down, binding.w_post_ff, binding.eps_post_ff)
+    down_state = x_mid + y_down * (1.0 + binding.w_post_ff) * rstd_post_ff.unsqueeze(-1)
+    saved_h_d = torch.randn((tokens, binding.lora_d.a.shape[0]), dtype=torch.float32)
+    res_src = (x_2d, y_o, binding.w_post_attn, rstd_post_attn)
+
+    d_y_down_ref = centered_rmsnorm_bwd_dx(
+        dx_out, down_state, binding.w_post_ff, rstd_post_ff, residual=None, residual_sources=res_src
+    )
+    for use_saved_hd in (False, True):
+        ref = muse_glimmer._mlp_tiled_backward(
+            h2.clone(),
+            d_y_down_ref.clone(),
+            binding,
+            inter,
+            tile,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            seeds_gu=(11, 11),
+            seed_d=23,
+            saved_h_d=(saved_h_d if use_saved_hd else None),
+            reuse_d_y_down=False,
+        )
+
+        ds_inv = down_state.clone()
+        ds_orig = down_state.clone()
+        prod_box = [dx_out, ds_inv, binding.w_post_ff, rstd_post_ff, None, res_src]
+        cand = muse_glimmer._mlp_tiled_backward(
+            h2.clone(),
+            None,
+            binding,
+            inter,
+            tile,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            seeds_gu=(11, 11),
+            seed_d=23,
+            saved_h_d=(saved_h_d if use_saved_hd else None),
+            reuse_d_y_down=True,
+            retain_graph=False,
+            post_ff_producer=prod_box,
+        )
+        assert prod_box == []
+        assert cand[0].data_ptr() != ds_inv.data_ptr()
+        assert torch.equal(ds_inv, ds_orig)
+        for r_t, c_t in zip(ref[:7], cand[:7], strict=True):
+            if r_t is None:
+                assert c_t is None
+            else:
+                torch.testing.assert_close(c_t, r_t, atol=1e-4, rtol=1e-4)
+
+        y_down_priv = y_down.clone()
+        ref_plain = muse_glimmer._mlp_tiled_backward(
+            h2.clone(),
+            centered_rmsnorm_bwd_dx(dx_out, y_down_priv, binding.w_post_ff, rstd_post_ff),
+            binding,
+            inter,
+            tile,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            seeds_gu=(11, 11),
+            seed_d=23,
+            saved_h_d=(saved_h_d if use_saved_hd else None),
+            reuse_d_y_down=False,
+        )
+        prod_priv = [dx_out, y_down_priv, binding.w_post_ff, rstd_post_ff, None, None]
+        cand_priv = muse_glimmer._mlp_tiled_backward(
+            h2.clone(),
+            None,
+            binding,
+            inter,
+            tile,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+            seeds_gu=(11, 11),
+            seed_d=23,
+            saved_h_d=(saved_h_d if use_saved_hd else None),
+            reuse_d_y_down=True,
+            retain_graph=False,
+            post_ff_producer=prod_priv,
+        )
+        assert prod_priv == []
+        assert cand_priv[0].data_ptr() == y_down_priv.data_ptr()
+        for r_t, c_t in zip(ref_plain[:7], cand_priv[:7], strict=True):
+            if r_t is None:
+                assert c_t is None
+            else:
+                torch.testing.assert_close(c_t, r_t, atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":

@@ -258,6 +258,7 @@ class StaticCompiledDecoderGraph:
             self._seed_host_ring = self._seed_host_ring.pin_memory()
         self._seed_host_idx = 0
         self.static_seeds_host = self._seed_host_ring[0]
+        self._seed_i64_scratch = torch.empty((num_layers, seeds_per_layer), device="cpu", dtype=torch.int64)
 
         self._pool = torch.cuda.graph_pool_handle() if device.type == "cuda" else None
         self._dw_stream = (
@@ -366,7 +367,9 @@ class StaticCompiledDecoderGraph:
         self,
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
-        seeds_2d: Sequence[Sequence[int]],
+        seeds_2d: Sequence[Sequence[int]] | None = None,
+        *,
+        sample_dropout_seeds: bool = False,
     ) -> None:
         if self.static_cos is not None and cos is not None:
             cver = _tensor_version_safe(cos)
@@ -394,7 +397,15 @@ class StaticCompiledDecoderGraph:
             host_slot = self._seed_host_ring[self._seed_host_idx]
             self._seed_host_idx = (self._seed_host_idx + 1) % _SEED_HOST_RING_SLOTS
             self.static_seeds_host = host_slot
-            host_slot.copy_(torch.tensor(seeds_2d, dtype=torch.int32))
+            if sample_dropout_seeds:
+                torch.randint(
+                    0, 0x7FFFFFFF, self._seed_i64_scratch.shape, dtype=torch.int64, out=self._seed_i64_scratch
+                )
+                host_slot.copy_(self._seed_i64_scratch)
+            elif seeds_2d is not None:
+                host_slot.copy_(torch.tensor(seeds_2d, dtype=torch.int32))
+            else:
+                host_slot.zero_()
             self.static_seeds_dev.copy_(host_slot, non_blocking=self.device.type == "cuda")
 
     def _replay_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -448,9 +459,11 @@ class StaticCompiledDecoderGraph:
         hidden_states: torch.Tensor,
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
-        seeds_2d: Sequence[Sequence[int]],
+        seeds_2d: Sequence[Sequence[int]] | None = None,
+        *,
+        sample_dropout_seeds: bool = False,
     ) -> torch.Tensor:
-        self.update_inputs(cos, sin, seeds_2d)
+        self.update_inputs(cos, sin, seeds_2d, sample_dropout_seeds=sample_dropout_seeds)
         return _StaticCompiledDecoderFn.apply(hidden_states, self, self.grad_anchor)
 
     def release(self) -> None:

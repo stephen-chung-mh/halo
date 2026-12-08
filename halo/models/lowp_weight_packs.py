@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from operator import attrgetter, is_
 from typing import Any
 
 import torch
@@ -73,6 +74,9 @@ __all__ = [
 PACK_ATTR = "_halo_frozen_fp8_pack"
 BOUND_ATTR = "_halo_frozen_fp8_bound"
 _CALIB_GU_AMAX_ATTR = "_halo_calib_gu_amax"
+_GET_DATA_PTR = torch.Tensor.data_ptr
+_GET_TENSOR_VER = attrgetter("_version")
+_GET_SCALING = attrgetter("scaling")
 
 _pack_seq = 0
 
@@ -270,66 +274,6 @@ def use_1k_deepgemm_sub_backend(
     )
 
 
-def _binding_b_ptrs(bindings: Sequence[Any]) -> tuple[int, ...]:
-    return tuple(
-        t.data_ptr()
-        for b in bindings
-        for t in (
-            b.lora_cache.b_g,
-            b.lora_cache.b_u,
-            b.lora_cache.b_d,
-            b.lora_cache.b_o,
-            b.lora_cache.b_q,
-            b.lora_cache.b_k,
-            b.lora_cache.b_v,
-        )
-    )
-
-
-def _binding_b_scalings(bindings: Sequence[Any]) -> tuple[float, ...]:
-    return tuple(
-        float(s)
-        for b in bindings
-        for s in (
-            b.lora_g.scaling,
-            b.lora_u.scaling,
-            b.lora_d.scaling,
-            b.lora_o.scaling,
-            b.lora_q.scaling,
-            b.lora_k.scaling,
-            b.lora_v.scaling,
-        )
-    )
-
-
-def _binding_b_versions(bindings: Sequence[Any]) -> tuple[tuple[int, int], ...]:
-    return tuple(
-        (_tensor_version_safe(p), _tensor_version_safe(t))
-        for b in bindings
-        for p, t in (
-            (b.lora_g.b, b.lora_cache.b_g),
-            (b.lora_u.b, b.lora_cache.b_u),
-            (b.lora_d.b, b.lora_cache.b_d),
-            (b.lora_o.b, b.lora_cache.b_o),
-            (b.lora_q.b, b.lora_cache.b_q),
-            (b.lora_k.b, b.lora_cache.b_k),
-            (b.lora_v.b, b.lora_cache.b_v),
-        )
-    )
-
-
-def _binding_fp8_lc_ids(bindings: Sequence[Any]) -> tuple[tuple[tuple[int, bool, bool, bool], int], ...]:
-    return tuple(
-        (
-            (b.fp8.pack_gen, b.fp8.mxfp8_w_aug, b.fp8.nvfp4_w_aug, b.fp8.nvfp4_w_bwd_aug)
-            if b.fp8 is not None
-            else (-1, False, False, False),
-            id(b.lora_cache),
-        )
-        for b in bindings
-    )
-
-
 def _launch_w_aug_plan(
     plan_triple: tuple[list, list, list],
     *,
@@ -370,21 +314,66 @@ def sync_w_aug_packs(
     )
     fast_hit = w_aug_fast_cache.get(fast_key)
     if fast_hit is not None:
-        fp8_lc_ids, saved_ptrs, saved_scalings, plan_triple, last_state = fast_hit
+        (
+            exp_bindings,
+            exp_fns,
+            ptr_tensors,
+            saved_ptrs,
+            ver_tensors,
+            scaling_slots,
+            saved_scalings,
+            plan_triple,
+            plan_dev,
+            graph_box,
+            last_state,
+        ) = fast_hit
         if (
-            _binding_fp8_lc_ids(bindings) == fp8_lc_ids
-            and _binding_b_ptrs(bindings) == saved_ptrs
-            and _binding_b_scalings(bindings) == saved_scalings
+            len(bindings) == len(exp_bindings)
+            and all(map(is_, bindings, exp_bindings))
+            and batched_pack_mxfp8_fn is exp_fns[0]
+            and batched_pack_nvfp4_fn is exp_fns[1]
+            and batched_pack_nvfp4_bwd_fn is exp_fns[2]
+            and tuple(map(_GET_DATA_PTR, ptr_tensors)) == saved_ptrs
+            and tuple(map(_GET_SCALING, scaling_slots)) == saved_scalings
         ):
-            cur_state = (cur_epoch, _binding_b_versions(bindings))
+            cur_state = (cur_epoch, tuple(map(_GET_TENSOR_VER, ver_tensors)))
             if cur_state == last_state[0]:
                 return
-            _launch_w_aug_plan(
-                plan_triple,
-                batched_pack_mxfp8_fn=batched_pack_mxfp8_fn,
-                batched_pack_nvfp4_fn=batched_pack_nvfp4_fn,
-                batched_pack_nvfp4_bwd_fn=batched_pack_nvfp4_bwd_fn,
-            )
+
+            def _run_w_aug_eager() -> None:
+                _launch_w_aug_plan(
+                    plan_triple,
+                    batched_pack_mxfp8_fn=batched_pack_mxfp8_fn,
+                    batched_pack_nvfp4_fn=batched_pack_nvfp4_fn,
+                    batched_pack_nvfp4_bwd_fn=batched_pack_nvfp4_bwd_fn,
+                )
+
+            cap_g = graph_box[0]
+            if cap_g is not None and not torch.cuda.is_current_stream_capturing():
+                cap_g.replay()
+            elif (
+                cap_g is None
+                and graph_box[1] == 1
+                and plan_dev is not None
+                and plan_dev.type == "cuda"
+                and env_flag("HALO_WAUG_PACK_GRAPH", True)
+                and not torch.cuda.is_current_stream_capturing()
+                and torch.cuda.current_stream(plan_dev) == torch.cuda.default_stream(plan_dev)
+            ):
+                try:
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g):
+                        _run_w_aug_eager()
+                    g.replay()
+                    graph_box[0] = g
+                    graph_box[1] = 2
+                except Exception:
+                    graph_box[1] = -1
+                    _run_w_aug_eager()
+            else:
+                _run_w_aug_eager()
+                if graph_box[1] == 0:
+                    graph_box[1] = 1
             last_state[0] = cur_state
             return
 
@@ -561,13 +550,45 @@ def sync_w_aug_packs(
         w_aug_sync_stamp[stamp_key] = ver_sig
     if len(w_aug_fast_cache) >= 8:
         w_aug_fast_cache.clear()
-    w_aug_fast_cache[fast_key] = (
-        _binding_fp8_lc_ids(bindings),
-        _binding_b_ptrs(bindings),
-        _binding_b_scalings(bindings),
-        plan_triple,
-        [(cur_epoch, _binding_b_versions(bindings))],
-    )
+    ptr_tensors_new: list[torch.Tensor] = []
+    ver_tensors_new: list[torch.Tensor] = []
+    seen_ver_ids: set[int] = set()
+    scaling_slots_new: list[Any] = []
+    for b in bindings:
+        lc = b.lora_cache
+        for slot, lc_b in (
+            (b.lora_g, lc.b_g),
+            (b.lora_u, lc.b_u),
+            (b.lora_d, lc.b_d),
+            (b.lora_o, lc.b_o),
+            (b.lora_q, lc.b_q),
+            (b.lora_k, lc.b_k),
+            (b.lora_v, lc.b_v),
+        ):
+            ptr_tensors_new.append(lc_b)
+            scaling_slots_new.append(slot)
+            for t in (slot.b, lc_b):
+                tid = id(t)
+                if tid not in seen_ver_ids:
+                    seen_ver_ids.add(tid)
+                    ver_tensors_new.append(t)
+    ptr_t_tuple = tuple(ptr_tensors_new)
+    ver_t_tuple = tuple(ver_tensors_new)
+    sc_s_tuple = tuple(scaling_slots_new)
+    if all(type(t.data) is torch.Tensor for t in ver_t_tuple):
+        w_aug_fast_cache[fast_key] = (
+            tuple(bindings),
+            (batched_pack_mxfp8_fn, batched_pack_nvfp4_fn, batched_pack_nvfp4_bwd_fn),
+            ptr_t_tuple,
+            tuple(map(_GET_DATA_PTR, ptr_t_tuple)),
+            ver_t_tuple,
+            sc_s_tuple,
+            tuple(map(_GET_SCALING, sc_s_tuple)),
+            plan_triple,
+            dev,
+            [None, 0],
+            [(cur_epoch, tuple(map(_GET_TENSOR_VER, ver_t_tuple)))],
+        )
 
 
 def attach_frozen_lowp_packs(
