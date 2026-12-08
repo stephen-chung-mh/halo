@@ -242,7 +242,9 @@ class PinnedTileOffloadPool:
 
 
 def get_offload_pool(device: torch.device) -> PinnedTileOffloadPool:
-    dev_idx = -1 if device.type != "cuda" else (device.index if device.index is not None else torch.cuda.current_device())
+    dev_idx = (
+        -1 if device.type != "cuda" else (device.index if device.index is not None else torch.cuda.current_device())
+    )
     with _POOL_LOCK:
         pool = _device_pools.get(dev_idx)
         if pool is None:
@@ -344,7 +346,10 @@ class TileOffloadSession:
             self._return_stage()
 
     def _prepare(
-        self, offloaded_layers: list[int], max_host_bytes: int | None, replay_before_streamed: bool,
+        self,
+        offloaded_layers: list[int],
+        max_host_bytes: int | None,
+        replay_before_streamed: bool,
         three_tile_layers: frozenset[int],
     ) -> None:
         pool = self.pool
@@ -361,7 +366,9 @@ class TileOffloadSession:
                 seen.add(layer)
             costs.append(required)
         extra_layers = [layer for layer in offloaded_layers if layer in three_tile_layers]
-        slabs = pool.lease_host_slabs(costs[-1] + len(extra_layers), tile_rows, cols, dtype, max_host_bytes=max_host_bytes)
+        slabs = pool.lease_host_slabs(
+            costs[-1] + len(extra_layers), tile_rows, cols, dtype, max_host_bytes=max_host_bytes
+        )
         skip_first: set[int] = set()
         if self._pair_forward_tiles:
             admitted_layers = min(len(offloaded_layers), len(slabs))
@@ -378,7 +385,7 @@ class TileOffloadSession:
                 skip_first = set(offloaded_layers[upgraded:admitted_layers])
         else:
             admitted_layers = bisect_right(costs, len(slabs)) - 1
-            remainder = slabs[costs[admitted_layers]:]
+            remainder = slabs[costs[admitted_layers] :]
             if remainder:
                 pool.return_host_slabs(tile_rows, cols, dtype, remainder)
         admitted = sorted(offloaded_layers[:admitted_layers])
@@ -388,7 +395,9 @@ class TileOffloadSession:
             self._resident_layer = admitted[-1]
         start = 0
         for li in admitted:
-            tiles = self._layer_host_tiles.setdefault(li, self._host_tiles[1:] if li in skip_first else self._host_tiles)
+            tiles = self._layer_host_tiles.setdefault(
+                li, self._host_tiles[1:] if li in skip_first else self._host_tiles
+            )
             count = len(tiles)
             if li == self._resident_layer:
                 count -= self._resident_count
@@ -539,7 +548,9 @@ class TileOffloadSession:
             if stream is not None:
                 for slot in slots:
                     stream.wait_event(self._h2d_events[layer, slot])
-            self._saved_stage_tiles = tuple(self._gpu_stage[slot][: self._tile_rows_for(slot)].clone() for slot in slots)
+            self._saved_stage_tiles = tuple(
+                self._gpu_stage[slot][: self._tile_rows_for(slot)].clone() for slot in slots
+            )
             if stream is not None:
                 # Restores share the copy stream. Replay writers on the compute stream wait on _last_restore.
                 self._last_restore[: self._resident_count] = [stream.record_event()] * self._resident_count

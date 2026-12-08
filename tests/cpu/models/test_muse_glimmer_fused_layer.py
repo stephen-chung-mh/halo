@@ -116,9 +116,7 @@ def test_fused_layer_matches_stock_forward_and_all_lora_gradients(tier, layer_id
 
     torch.testing.assert_close(x_fused.grad, x_ref.grad, atol=3e-5, rtol=3e-5)
     checked = 0
-    for (name_r, p_r), (name_f, p_f) in zip(
-        ref_layer.named_parameters(), fused_layer.named_parameters(), strict=True
-    ):
+    for (name_r, p_r), (name_f, p_f) in zip(ref_layer.named_parameters(), fused_layer.named_parameters(), strict=True):
         assert name_r == name_f
         if p_r.requires_grad:
             assert p_f.grad is not None, f"missing grad on {name_f}"
@@ -137,8 +135,9 @@ def test_final_backward_releases_resident_gate_up_before_attention(monkeypatch):
     lm = _build_peft_tiny_model().get_base_model().model.language_model
     x = torch.randn(1, 19, lm.config.hidden_size, requires_grad=True)
     out = run_fused_decoder_layer(lm.layers[3], x, None, _reference_attn_callable, TIER_FULL_SAVE, mlp_tile=8)
-    gate_up, = (
-        StorageWeakRef(t.untyped_storage()) for t in out.grad_fn.saved_tensors
+    (gate_up,) = (
+        StorageWeakRef(t.untyped_storage())
+        for t in out.grad_fn.saved_tensors
         if t is not None and t.shape == (19, 2 * lm.config.intermediate_size)
     )
     released = []
@@ -150,8 +149,8 @@ def test_final_backward_releases_resident_gate_up_before_attention(monkeypatch):
 
     monkeypatch.setattr(muse_glimmer, "fused_sandwich_bwd", observe)
     dy = torch.randn_like(out)
-    first, = torch.autograd.grad(out, x, dy, retain_graph=True)
-    final, = torch.autograd.grad(out, x, dy)
+    (first,) = torch.autograd.grad(out, x, dy, retain_graph=True)
+    (final,) = torch.autograd.grad(out, x, dy)
     assert torch.equal(first, final)
     assert released == [False, True]
 
@@ -232,15 +231,24 @@ def test_post_mlp_gain_cache_and_saved_version(monkeypatch):
 
 
 def test_tier_planner_credits_only_shared_interior_residuals():
-    sizes = {"tokens": 8, "hidden_size": 64, "q_dim": 32, "kv_dim": 8, "inter_dim": 128,
-             "n_q_heads": 4, "element_size": 2, "lora_rank": 4}
+    sizes = {
+        "tokens": 8,
+        "hidden_size": 64,
+        "q_dim": 32,
+        "kv_dim": 8,
+        "inter_dim": 128,
+        "n_q_heads": 4,
+        "element_size": 2,
+        "lora_rank": 4,
+    }
     hidden = 8 * 64 * 2
     # Three input/projection saves, three query-width tensors, two KV tensors, statistics and seven LoRA ranks.
     tier1 = 3 * hidden + 3 * 8 * 32 * 2 + 2 * 8 * 8 * 2 + 4 * 8 * (2 * 4 + 1 + 4) + 7 * 8 * 4 * 2
 
     def plan(eligible, budget):
-        return resolve_layer_tiers(2, ["sliding_attention"] * 2, **sizes, available_bytes=budget,
-                                   invertible_post_mlp=frozenset(eligible))
+        return resolve_layer_tiers(
+            2, ["sliding_attention"] * 2, **sizes, available_bytes=budget, invertible_post_mlp=frozenset(eligible)
+        )
 
     assert plan((0,), 2 * tier1 - hidden) == [1, 1]
     assert plan((0, 1), 2 * tier1 - hidden - 1) == [1, 2]
@@ -429,7 +437,11 @@ def _eager_layer_with_stateless_dropout(
         s = sin.unsqueeze(2)[..., :half]
         q = torch.cat((q[..., :half] * c - q[..., half:] * s, q[..., half:] * c + q[..., :half] * s), dim=-1)
         k = torch.cat((k[..., :half] * c - k[..., half:] * s, k[..., half:] * c + k[..., :half] * s), dim=-1)
-    win = (attn.sliding_window - 1, attn.sliding_window - 1) if (attn.sliding_window and seq_len > attn.sliding_window) else (-1, -1)
+    win = (
+        (attn.sliding_window - 1, attn.sliding_window - 1)
+        if (attn.sliding_window and seq_len > attn.sliding_window)
+        else (-1, -1)
+    )
     a_out = attn_fn(q, k, v, attn.scaling, win).reshape(tokens, -1)
     gated = a_out * torch.sigmoid(attn.gate_proj(h1))
     y_o = _lora(attn.o_proj, gated, _drop_with_mask(gated, p, seed_o)).view(batch, seq_len, hidden)
@@ -500,7 +512,9 @@ def test_lora_dropout_tiled_mlp_matches_untiled_across_all_tiers():
         m = copy.deepcopy(base_model)
         layer = m.base_model.model.model.language_model.layers[0]
         x = x0.detach().clone().requires_grad_(True)
-        out = run_fused_decoder_layer(layer, x, pos_emb, _reference_attn_callable, tier, mlp_tile=8, dropout_seeds=seeds)
+        out = run_fused_decoder_layer(
+            layer, x, pos_emb, _reference_attn_callable, tier, mlp_tile=8, dropout_seeds=seeds
+        )
         assert out is not None
         out.backward(go)
         grads = {n: p_.grad.clone() for n, p_ in layer.named_parameters() if p_.requires_grad}
@@ -530,7 +544,9 @@ def test_bf16_gate_and_up_adapter_gradients_across_an_uneven_token_tile():
         out = run_fused_decoder_layer(layer, x, None, _reference_attn_callable, tier, mlp_tile=8, dropout_seeds=seeds)
         assert out is not None
         out.backward(cotangent)
-        gradients.append([proj.lora_B.default.weight.grad.clone() for proj in (layer.mlp.gate_proj, layer.mlp.up_proj)])
+        gradients.append(
+            [proj.lora_B.default.weight.grad.clone() for proj in (layer.mlp.gate_proj, layer.mlp.up_proj)]
+        )
 
     for tiled, full in zip(gradients[1], gradients[0], strict=True):
         # FP32 accumulation across 4 tiles vs 1 BLAS call can differ by ~1e-7 before final bf16 cast,
@@ -555,7 +571,10 @@ def test_saved_attention_supports_distinct_retained_cotangents(tier):
 
 
 def test_unpadded_contiguous_batch_accepts_single_doc_varlen_and_rejects_packed():
-    batch_dict = {"input_ids": torch.ones(1, 16, dtype=torch.long), "attention_mask": torch.ones(1, 16, dtype=torch.long)}
+    batch_dict = {
+        "input_ids": torch.ones(1, 16, dtype=torch.long),
+        "attention_mask": torch.ones(1, 16, dtype=torch.long),
+    }
     varlen = single_row_varlen_kwargs(batch_dict)
     ok, reason = _is_unpadded_contiguous_batch(batch_dict["attention_mask"], None, varlen, batch=1, seq_len=16)
     assert ok and reason is None
@@ -593,9 +612,7 @@ def test_shared_input_4seed_lora_matches_eager_and_tiled_across_tiers(tier, save
     pos_ids = torch.arange(16).unsqueeze(0)
     pos_emb = ref_lm.rotary_emb(x_ref, pos_ids)
 
-    out_r = _eager_layer_with_stateless_dropout(
-        ref_lm.layers[0], x_ref, pos_emb, _reference_attn_callable, p, seeds
-    )
+    out_r = _eager_layer_with_stateless_dropout(ref_lm.layers[0], x_ref, pos_emb, _reference_attn_callable, p, seeds)
     out_f = run_fused_decoder_layer(
         fused_lm.layers[0],
         x_fus,
@@ -808,7 +825,9 @@ def test_centered_rmsnorm_bwd_fused_dy_add_and_disjoint_swiglu_expand():
     dy_ref = dy.clone()
     stateless_dropout_add_(dy_ref, dy_add, 0.05, 777)
     dx_ref = centered_rmsnorm_bwd_dx(dy_ref, x, w, rstd, add_to=res_add)
-    dx_fus = centered_rmsnorm_bwd_dx(dy, x, w, rstd, add_to=res_add, dy_add=dy_add, dy_add_drop_p=0.05, dy_add_seed=777)
+    dx_fus = centered_rmsnorm_bwd_dx(
+        dy, x, w, rstd, add_to=res_add, dy_add=dy_add, dy_add_drop_p=0.05, dy_add_seed=777
+    )
     assert torch.equal(dx_fus, dx_ref)
 
     for rows in (1, 3, 64, 65, 129):
@@ -990,12 +1009,37 @@ def test_interlayer_forward_sandwich_and_save_tier1_lora_h_false(monkeypatch):
         next_in = (nb.w_in, nb.eps_in, ns[0], nb.drop_qkv, True) if nb is not None else None
         hf = muse_glimmer._MuseGlimmerFusedLayerFn.apply(
             hf,
-            b.lora_q.a, b.lora_q.b, b.lora_k.a, b.lora_k.b, b.lora_v.a, b.lora_v.b,
-            b.lora_o.a, b.lora_o.b, b.lora_g.a, b.lora_g.b, b.lora_u.a, b.lora_u.b,
-            b.lora_d.a, b.lora_d.b,
-            pos_emb[0], pos_emb[1], b, _reference_attn_callable,
-            TIER_ATTN_KEPT_DOWN_EXEMPT, 8, seeds[idx], None, idx, False,
-            idx == 0, arena, False, (), False, False, next_in,
+            b.lora_q.a,
+            b.lora_q.b,
+            b.lora_k.a,
+            b.lora_k.b,
+            b.lora_v.a,
+            b.lora_v.b,
+            b.lora_o.a,
+            b.lora_o.b,
+            b.lora_g.a,
+            b.lora_g.b,
+            b.lora_u.a,
+            b.lora_u.b,
+            b.lora_d.a,
+            b.lora_d.b,
+            pos_emb[0],
+            pos_emb[1],
+            b,
+            _reference_attn_callable,
+            TIER_ATTN_KEPT_DOWN_EXEMPT,
+            8,
+            seeds[idx],
+            None,
+            idx,
+            False,
+            idx == 0,
+            arena,
+            False,
+            (),
+            False,
+            False,
+            next_in,
         )
     assert arena.prefetched_h1 is None
     # Verify real-ratio 32k arena (inter == 3*hidden, sw_rows == tokens//4) drops disjoint y_down bloat,
@@ -1031,9 +1075,7 @@ def test_interlayer_forward_sandwich_and_save_tier1_lora_h_false(monkeypatch):
     hr.backward(go)
     hf.backward(go)
     torch.testing.assert_close(xf.grad, xr.grad, atol=2e-4, rtol=2e-4)
-    for (nr, pr), (nf, pf) in zip(
-        ref_layers[:2].named_parameters(), fus_layers[:2].named_parameters(), strict=True
-    ):
+    for (nr, pr), (nf, pf) in zip(ref_layers[:2].named_parameters(), fus_layers[:2].named_parameters(), strict=True):
         if pr.requires_grad:
             torch.testing.assert_close(pf.grad, pr.grad, atol=5e-4, rtol=5e-4, msg=lambda m: f"{nf}: {m}")
 
@@ -1139,11 +1181,11 @@ def test_forward_transient_arena_interval_disjointness_across_geometries():
     # Exact Muse-Glimmer proportions scaled 1/64 in width and 1/64 in token count (H=104, Q=64, QKVG=136, I=312, r=2).
     hidden, q_cols, qkvg_cols, inter = 104, 64, 136, 312
     cases = [
-        (16, 16, 0, 0),      # 1k untiled Hopper
-        (64, 64, 4, 2),      # 4k untiled Blackwell W_aug
-        (256, 128, 4, 2),    # 16k tiled Blackwell W_aug (mlp_tile=128)
-        (512, 128, 4, 2),    # 32k tiled Blackwell W_aug (host-first (0,1,3,2) requires disjoint y_down!)
-        (512, 128, 0, 0),    # 32k tiled Hopper non-augmented
+        (16, 16, 0, 0),  # 1k untiled Hopper
+        (64, 64, 4, 2),  # 4k untiled Blackwell W_aug
+        (256, 128, 4, 2),  # 16k tiled Blackwell W_aug (mlp_tile=128)
+        (512, 128, 4, 2),  # 32k tiled Blackwell W_aug (host-first (0,1,3,2) requires disjoint y_down!)
+        (512, 128, 0, 0),  # 32k tiled Hopper non-augmented
     ]
     for tokens, sw_rows, gu_aug, o_aug in cases:
         arena = muse_glimmer._ForwardTransientArena(
@@ -1175,7 +1217,11 @@ def test_forward_transient_arena_interval_disjointness_across_geometries():
                     assert _disjoint(arena.o_drop_buf[r], gate_view[r])
                 if o_aug == 0:
                     q_alias = muse_glimmer._alloc_fp8_q_buf(
-                        tokens, q_cols, torch.device("cpu"), alias_buf=arena.gated_attn, forbidden=(gate_view, arena.o_drop_buf)
+                        tokens,
+                        q_cols,
+                        torch.device("cpu"),
+                        alias_buf=arena.gated_attn,
+                        forbidden=(gate_view, arena.o_drop_buf),
                     )
                     assert q_alias.data_ptr() == arena.gated_attn.data_ptr()
         if tokens == 512 and sw_rows == 128 and gu_aug == 0 and o_aug == 0:
@@ -1241,7 +1287,9 @@ def test_recompute_write_x_mid_false_and_tiled_inplace_d_h2_parity():
 
 
 @pytest.mark.parametrize("offload", [False, True], ids=["resident", "shadow"])
-@pytest.mark.parametrize("update", ["inplace", "norm_load", "assign_norm", "norm_and_gate", "assign_gate", "assign_up"])
+@pytest.mark.parametrize(
+    "update", ["inplace", "norm_load", "assign_norm", "norm_and_gate", "assign_gate", "assign_up"]
+)
 @torch.no_grad()
 def test_nvfp4_smoothquant_pack_tracks_norm_and_projection(monkeypatch, offload, update):
     # Use the native packer's eager CPU implementation for both directions. Only the FP8
@@ -1726,7 +1774,9 @@ def test_attention_pack_tracks_reassigned_projection_slices(offload, update):
     if offload:
         assert muse_glimmer._offload_layer_bf16_shadow(layer, binding)
     layer.load_state_dict(state, strict=False, assign=True)
-    expected = torch.cat([p.base_layer.weight for p in (attn.q_proj, attn.k_proj, attn.v_proj)] + [attn.gate_proj.weight])
+    expected = torch.cat(
+        [p.base_layer.weight for p in (attn.q_proj, attn.k_proj, attn.v_proj)] + [attn.gate_proj.weight]
+    )
     actual = muse_glimmer._bind_layer(layer, torch.bfloat16)
     assert torch.equal(actual.w_qkvg, expected)
     assert muse_glimmer._bind_layer(layer, torch.bfloat16) is actual
@@ -1763,17 +1813,29 @@ def test_mlp_tiled_backward_sliced_down_nvfp4_plan_contract(monkeypatch):
     d_y_down = torch.randn((tokens, hidden), dtype=torch.bfloat16) * 0.25
 
     ref = mg_mod._mlp_tiled_backward(
-        h2.clone(), d_y_down.clone(), binding, inter, tile,
-        binding.lora_g.a.dtype, binding.lora_g.b.dtype,
-        binding.lora_u.a.dtype, binding.lora_u.b.dtype,
-        binding.lora_d.a.dtype, binding.lora_d.b.dtype,
-        seeds_gu=(11, 11), seed_d=23, reuse_d_y_down=True,
+        h2.clone(),
+        d_y_down.clone(),
+        binding,
+        inter,
+        tile,
+        binding.lora_g.a.dtype,
+        binding.lora_g.b.dtype,
+        binding.lora_u.a.dtype,
+        binding.lora_u.b.dtype,
+        binding.lora_d.a.dtype,
+        binding.lora_d.b.dtype,
+        seeds_gu=(11, 11),
+        seed_d=23,
+        reuse_d_y_down=True,
     )
 
     slot = SimpleNamespace(ring_step=5)
     dummy_down = SimpleNamespace(slot=slot, n_dim=inter, n_aug_tail=0, k_aug_tail=0)
     plan = Nvfp4DelayedPrequantPlan(
-        out_q=torch.arange(tokens * (hidden // 2), dtype=torch.int64).remainder(251).to(torch.uint8).view(tokens, hidden // 2),
+        out_q=torch.arange(tokens * (hidden // 2), dtype=torch.int64)
+        .remainder(251)
+        .to(torch.uint8)
+        .view(tokens, hidden // 2),
         out_sf=torch.zeros((tokens, max(4, hidden // 16)), dtype=torch.float8_e4m3fn),
         ring=torch.zeros((4,), dtype=torch.int32),
         s_glob_buf=torch.ones((1,), dtype=torch.float32),
@@ -1796,13 +1858,25 @@ def test_mlp_tiled_backward_sliced_down_nvfp4_plan_contract(monkeypatch):
         return torch.mm(dyd_ref_copy[t0:t1], binding.w_down).to(dtype)
 
     monkeypatch.setattr(mg_mod, "nvfp4_frozen_prequant_mm_slice", _fake_prequant_slice)
-    binding_nv = binding.__class__(**{**binding.__dict__, "fp8": mg_mod._FrozenFP8Pack(mode="all", nvfp4_down=dummy_down)})
+    binding_nv = binding.__class__(
+        **{**binding.__dict__, "fp8": mg_mod._FrozenFP8Pack(mode="all", nvfp4_down=dummy_down)}
+    )
     cand = mg_mod._mlp_tiled_backward(
-        h2.clone(), d_y_down.clone(), binding_nv, inter, tile,
-        binding.lora_g.a.dtype, binding.lora_g.b.dtype,
-        binding.lora_u.a.dtype, binding.lora_u.b.dtype,
-        binding.lora_d.a.dtype, binding.lora_d.b.dtype,
-        seeds_gu=(11, 11), seed_d=23, reuse_d_y_down=True, dyd_nvfp4_plan=plan,
+        h2.clone(),
+        d_y_down.clone(),
+        binding_nv,
+        inter,
+        tile,
+        binding.lora_g.a.dtype,
+        binding.lora_g.b.dtype,
+        binding.lora_u.a.dtype,
+        binding.lora_u.b.dtype,
+        binding.lora_d.a.dtype,
+        binding.lora_d.b.dtype,
+        seeds_gu=(11, 11),
+        seed_d=23,
+        reuse_d_y_down=True,
+        dyd_nvfp4_plan=plan,
     )
     assert len(seen_slices) == 2
     assert all(q_sh == (128, hidden // 2) and q_c and sf_c for q_sh, _sf_sh, q_c, sf_c in seen_slices)
@@ -1813,11 +1887,21 @@ def test_mlp_tiled_backward_sliced_down_nvfp4_plan_contract(monkeypatch):
     cursor[0] = 0
     plan_cap = Nvfp4DelayedPrequantPlan(**{**plan.__dict__, "advance_step": False})
     mg_mod._mlp_tiled_backward(
-        h2.clone(), d_y_down.clone(), binding_nv, inter, tile,
-        binding.lora_g.a.dtype, binding.lora_g.b.dtype,
-        binding.lora_u.a.dtype, binding.lora_u.b.dtype,
-        binding.lora_d.a.dtype, binding.lora_d.b.dtype,
-        seeds_gu=(11, 11), seed_d=23, reuse_d_y_down=True, dyd_nvfp4_plan=plan_cap,
+        h2.clone(),
+        d_y_down.clone(),
+        binding_nv,
+        inter,
+        tile,
+        binding.lora_g.a.dtype,
+        binding.lora_g.b.dtype,
+        binding.lora_u.a.dtype,
+        binding.lora_u.b.dtype,
+        binding.lora_d.a.dtype,
+        binding.lora_d.b.dtype,
+        seeds_gu=(11, 11),
+        seed_d=23,
+        reuse_d_y_down=True,
+        dyd_nvfp4_plan=plan_cap,
     )
     assert slot.ring_step == 6
 

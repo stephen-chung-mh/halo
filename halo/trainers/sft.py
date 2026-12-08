@@ -417,9 +417,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             return_acc=True,
         )
 
-    def _resolve_fused_sft_entry(
-        self, model
-    ) -> tuple[torch.nn.Module, torch.nn.Module, ProjectedModel | None] | None:
+    def _resolve_fused_sft_entry(self, model) -> tuple[torch.nn.Module, torch.nn.Module, ProjectedModel | None] | None:
         if model is None:
             return None
         config = self.parallelism_config
@@ -552,7 +550,11 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             active_indices_strictly_increasing=True,
             precision_plan=ce_plan,
         )
-        if self.model_accepts_loss_kwargs and num_items_in_batch is not None and self.args.average_tokens_across_devices:
+        if (
+            self.model_accepts_loss_kwargs
+            and num_items_in_batch is not None
+            and self.args.average_tokens_across_devices
+        ):
             if self.args.n_gpu > 1:
                 loss = loss * self.args.n_gpu
             else:
@@ -599,9 +601,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             valid_hint = prep[5]
             attn_now = inputs.get("attention_mask")
             attn_ver = (
-                None
-                if (not isinstance(attn_now, torch.Tensor) or attn_now.is_inference())
-                else attn_now._version
+                None if (not isinstance(attn_now, torch.Tensor) or attn_now.is_inference()) else attn_now._version
             )
             if attn_now is prep[2] and attn_ver is not None and attn_ver == prep[3]:
                 attended_hint = prep[6]

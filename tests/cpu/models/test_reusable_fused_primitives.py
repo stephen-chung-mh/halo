@@ -101,12 +101,42 @@ def test_direct_flash4_bwd_pack_gqa_swa_regime_dispatch(monkeypatch):
     assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (511, 511), True, sm_count=148) is False
     # Exact LPT wave-imbalance separation on W=2048 (Muse-Glimmer) & W=4096 (Mistral):
     # same 512 CTAs: 8192x4 (rho=1.023) -> True, 16384x2 (rho=1.228) -> False; 32768x2 (rho=1.042) -> True.
-    assert _want_fa4_bwd_pack_gqa(torch.empty((4, 8192, 32, 1)), torch.empty((4, 8192, 2, 1)), (2047, 2047), False, sm_count=148) is True
-    assert _want_fa4_bwd_pack_gqa(torch.empty((2, 16384, 32, 1)), torch.empty((2, 16384, 2, 1)), (2047, 2047), False, sm_count=148) is False
-    assert _want_fa4_bwd_pack_gqa(torch.empty((1, 16384, 32, 1)), torch.empty((1, 16384, 2, 1)), (2047, 2047), False, sm_count=148) is False
-    assert _want_fa4_bwd_pack_gqa(torch.empty((2, 32768, 32, 1)), torch.empty((2, 32768, 2, 1)), (2047, 2047), False, sm_count=148) is True
-    assert _want_fa4_bwd_pack_gqa(torch.empty((1, 16384, 32, 1)), torch.empty((1, 16384, 2, 1)), (4095, 4095), False, sm_count=148) is False
-    assert _want_fa4_bwd_pack_gqa(torch.empty((1, 16384, 32, 1)), torch.empty((1, 16384, 8, 1)), (4095, 4095), False, sm_count=148) is True
+    assert (
+        _want_fa4_bwd_pack_gqa(
+            torch.empty((4, 8192, 32, 1)), torch.empty((4, 8192, 2, 1)), (2047, 2047), False, sm_count=148
+        )
+        is True
+    )
+    assert (
+        _want_fa4_bwd_pack_gqa(
+            torch.empty((2, 16384, 32, 1)), torch.empty((2, 16384, 2, 1)), (2047, 2047), False, sm_count=148
+        )
+        is False
+    )
+    assert (
+        _want_fa4_bwd_pack_gqa(
+            torch.empty((1, 16384, 32, 1)), torch.empty((1, 16384, 2, 1)), (2047, 2047), False, sm_count=148
+        )
+        is False
+    )
+    assert (
+        _want_fa4_bwd_pack_gqa(
+            torch.empty((2, 32768, 32, 1)), torch.empty((2, 32768, 2, 1)), (2047, 2047), False, sm_count=148
+        )
+        is True
+    )
+    assert (
+        _want_fa4_bwd_pack_gqa(
+            torch.empty((1, 16384, 32, 1)), torch.empty((1, 16384, 2, 1)), (4095, 4095), False, sm_count=148
+        )
+        is False
+    )
+    assert (
+        _want_fa4_bwd_pack_gqa(
+            torch.empty((1, 16384, 32, 1)), torch.empty((1, 16384, 8, 1)), (4095, 4095), False, sm_count=148
+        )
+        is True
+    )
     # Explicit user env or opt-out switch disables automatic override.
     monkeypatch.setenv("HALO_FA4_BWD_PACK_GQA_SWA", "0")
     assert _want_fa4_bwd_pack_gqa(q_big, k_gqa, (511, 511), False) is False
@@ -165,12 +195,18 @@ def test_remat_planner_budget_conservation_and_priority_on_generic_geometry():
             assert used_eq <= budget
             assert used_swa <= budget
         # Under equal per-layer Tier-1 cost, full-attention layers must be upgraded before any sliding layer.
-        full_t1 = sum(1 for i, t in enumerate(tiers_eq) if layer_types[i] == "full_attention" and t <= TIER_ATTN_KEPT_DOWN_EXEMPT)
-        local_t1 = sum(1 for i, t in enumerate(tiers_eq) if layer_types[i] != "full_attention" and t <= TIER_ATTN_KEPT_DOWN_EXEMPT)
+        full_t1 = sum(
+            1 for i, t in enumerate(tiers_eq) if layer_types[i] == "full_attention" and t <= TIER_ATTN_KEPT_DOWN_EXEMPT
+        )
+        local_t1 = sum(
+            1 for i, t in enumerate(tiers_eq) if layer_types[i] != "full_attention" and t <= TIER_ATTN_KEPT_DOWN_EXEMPT
+        )
         if local_t1 > 0:
             assert full_t1 == 4
         # SWA FA recomputation saves per-layer bytes, so it never upgrades fewer layers to Tier <= 1.
-        assert sum(t <= TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers_swa) >= sum(t <= TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers_eq)
+        assert sum(t <= TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers_swa) >= sum(
+            t <= TIER_ATTN_KEPT_DOWN_EXEMPT for t in tiers_eq
+        )
 
     # Spare-headroom partial tiles & SWA restoration never exceed spare budget and stay strictly sorted.
     tiers_t1 = [TIER_ATTN_KEPT_DOWN_EXEMPT] * 12
@@ -189,15 +225,25 @@ def test_remat_planner_budget_conservation_and_priority_on_generic_geometry():
 
     # Pareto Step 4 x_mid retention only activates on Tier-0 layers and stays within available_bytes.
     x_mid_flags = resolve_x_mid_retention(
-        [TIER_FULL_SAVE] * 12, available_bytes=full_t0_bytes + 3 * geom["tokens"] * geom["hidden_size"] * 2,
-        layer_types=layer_types, **geom
+        [TIER_FULL_SAVE] * 12,
+        available_bytes=full_t0_bytes + 3 * geom["tokens"] * geom["hidden_size"] * 2,
+        layer_types=layer_types,
+        **geom,
     )
     assert sum(x_mid_flags) == 3
 
     # Verify _ForwardTransientArena works for non-Muse square Q == H geometry (gated_after_qkvg=True).
     arena = _ForwardTransientArena(
-        tokens=64, hidden=128, q_cols=128, qkvg_cols=192, inter=384, sw_rows=32,
-        device=torch.device("cpu"), dtype=torch.bfloat16, gu_aug_cols=16, o_aug_cols=8,
+        tokens=64,
+        hidden=128,
+        q_cols=128,
+        qkvg_cols=192,
+        inter=384,
+        sw_rows=32,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        gu_aug_cols=16,
+        o_aug_cols=8,
     )
     assert arena.h2_aug.shape == (64, 144)
     assert arena.gated_aug.shape == (64, 136)

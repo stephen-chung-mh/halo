@@ -281,11 +281,18 @@ def test_paired_writers_restore_to_backward_slots(tokens: int, slabs: int) -> No
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     priority = [2, 0, 1]
     session = TileOffloadSession(
-        pool, priority, tokens=tokens, tile_rows=4, cols=4, dtype=torch.float32,
-        pair_forward_tiles=True, keep_terminal_tiles=True, max_host_bytes=64 * slabs,
+        pool,
+        priority,
+        tokens=tokens,
+        tile_rows=4,
+        cols=4,
+        dtype=torch.float32,
+        pair_forward_tiles=True,
+        keep_terminal_tiles=True,
+        max_host_bytes=64 * slabs,
     )
     admitted = sorted(priority[:slabs])
-    upgraded = priority[:max(0, slabs - len(priority))]
+    upgraded = priority[: max(0, slabs - len(priority))]
     assert session.active_layers == set(admitted)
     assert pool.total_pinned_bytes == 64 * slabs
     for layer in admitted:
@@ -321,8 +328,15 @@ def test_paired_writers_restore_to_backward_slots(tokens: int, slabs: int) -> No
 def test_host_backed_tile_precedes_replayed_tile_before_the_resident_layer(tokens: int) -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     session = TileOffloadSession(
-        pool, [3, 2], tokens=tokens, tile_rows=4, cols=8, dtype=torch.float32,
-        keep_terminal_tiles=True, replay_before_streamed=True, max_host_bytes=128,
+        pool,
+        [3, 2],
+        tokens=tokens,
+        tile_rows=4,
+        cols=8,
+        dtype=torch.float32,
+        keep_terminal_tiles=True,
+        replay_before_streamed=True,
+        max_host_bytes=128,
     )
     for layer, expected in ((2, (1, 0)), (3, (0, 1))):
         assert tuple(session.forward_tiles(layer)) == expected
@@ -348,8 +362,15 @@ def test_host_backed_tile_precedes_replayed_tile_before_the_resident_layer(token
 def test_adjacent_layers_can_complete_a_chain_at_the_host_limit() -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     session = TileOffloadSession(
-        pool, [4, 2, 3, 0], tokens=7, tile_rows=4, cols=8, dtype=torch.float32,
-        keep_terminal_tiles=True, replay_before_streamed=True, max_host_bytes=256,
+        pool,
+        [4, 2, 3, 0],
+        tokens=7,
+        tile_rows=4,
+        cols=8,
+        dtype=torch.float32,
+        keep_terminal_tiles=True,
+        replay_before_streamed=True,
+        max_host_bytes=256,
     )
     assert session.active_layers == {2, 3, 4}
     assert pool.total_pinned_bytes == 256
@@ -379,8 +400,15 @@ def test_optional_forward_slot_uses_only_surplus_host_slabs(slabs: int) -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     priority = [3, 0, 2, 1]
     session = TileOffloadSession(
-        pool, priority, tokens=15, tile_rows=4, cols=4, dtype=torch.float32,
-        max_host_bytes=64 * slabs, pair_forward_tiles=True, three_tile_layers=frozenset({0, 3}),
+        pool,
+        priority,
+        tokens=15,
+        tile_rows=4,
+        cols=4,
+        dtype=torch.float32,
+        max_host_bytes=64 * slabs,
+        pair_forward_tiles=True,
+        three_tile_layers=frozenset({0, 3}),
     )
     assert pool.total_pinned_bytes == 64 * min(10, slabs)
     assert session.active_layers == set(priority)
@@ -424,8 +452,15 @@ def test_optional_forward_slot_uses_only_surplus_host_slabs(slabs: int) -> None:
 def test_third_slot_restores_consecutive_layers_across_partial_backward(interrupt: bool) -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     session = TileOffloadSession(
-        pool, [1, 0], tokens=15, tile_rows=4, cols=4, dtype=torch.float32,
-        max_host_bytes=6 * 64, pair_forward_tiles=True, three_tile_layers=frozenset({0, 1}),
+        pool,
+        [1, 0],
+        tokens=15,
+        tile_rows=4,
+        cols=4,
+        dtype=torch.float32,
+        max_host_bytes=6 * 64,
+        pair_forward_tiles=True,
+        three_tile_layers=frozenset({0, 1}),
     )
     third = pool._gpu_extra_slot
     assert third is not None
@@ -458,8 +493,13 @@ def test_third_slot_restores_consecutive_layers_across_partial_backward(interrup
 def test_third_writer_allocation_failure_and_abandoned_forward(monkeypatch) -> None:
     pool = PinnedTileOffloadPool(torch.device("cpu"))
     args = {
-        "tokens": 16, "tile_rows": 4, "cols": 4, "dtype": torch.float32, "pair_forward_tiles": True,
-        "three_tile_layers": frozenset({0}), "max_host_bytes": 192,
+        "tokens": 16,
+        "tile_rows": 4,
+        "cols": 4,
+        "dtype": torch.float32,
+        "pair_forward_tiles": True,
+        "three_tile_layers": frozenset({0}),
+        "max_host_bytes": 192,
     }
 
     def fail(*args):
@@ -513,6 +553,7 @@ def test_partial_host_allocation_is_reusable_after_failure(monkeypatch) -> None:
     assert pool.total_pinned_bytes == 48
     assert TileOffloadSession(pool, [0], **spec).active_layers == {0}
     assert pool.total_pinned_bytes == 96
+
 
 @pytest.mark.parametrize("tile2_resident", [True, False])
 def test_host_first_tile_only_isolates_slot0_and_prefetches_full_layer(tile2_resident: bool) -> None:

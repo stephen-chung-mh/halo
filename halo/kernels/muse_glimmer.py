@@ -106,9 +106,7 @@ def _centered_rmsnorm_fwd_1pass(
     tl.store(out_ptr + row * stride_out + cols, y_dt, mask=mask)
     if HAS_DROP_OUT:
         seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
-        keep = fmix32_pair_keep_row(
-            base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
-        )
+        keep = fmix32_pair_keep_row(base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH)
         yd_dt = tl.where(keep, y_dt.to(tl.float32) * drop_scale, 0.0).to(drop_out_ptr.dtype.element_ty)
         tl.store(drop_out_ptr + row * stride_drop + cols, yd_dt, mask=mask)
 
@@ -141,9 +139,7 @@ def _centered_rmsnorm_fwd_with_rstd_1pass(
     y_dt = ((x * rstd) * (1.0 + w)).to(out_ptr.dtype.element_ty)
     if HAS_DROPOUT:
         seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
-        keep = fmix32_pair_keep_row(
-            base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
-        )
+        keep = fmix32_pair_keep_row(base_row + row, 0, hidden, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH)
         y_dt = tl.where(keep, y_dt.to(tl.float32) * drop_scale, 0.0).to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + row * stride_out + cols, y_dt, mask=mask)
 
@@ -329,7 +325,9 @@ def _centered_rmsnorm_bwd_dx_nvfp4_tiled_kernel(
     for c0 in tl.range(0, hidden, BLOCK_K, loop_unroll_factor=1):
         cols = c0 + tl.arange(0, BLOCK_K)
         mask = cols < hidden
-        dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(
+            tl.float32
+        )
         x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
         w = tl.load(w_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
         acc_dot += (dy * (1.0 + w)) * x
@@ -853,7 +851,9 @@ def _sandwich_bwd_tiled_kernel(
             h_pre_dt = ((xm * rstd_pre) * gp).to(h_pre_drop_ptr.dtype.element_ty)
             if HAS_DROP_PRE:
                 keep = fmix32_pair_keep_row(base_row + row, c0, hidden, seed_u32, thr_u32, BLOCK_K, EVEN_WIDTH)
-                h_pre_dt = tl.where(keep, h_pre_dt.to(tl.float32) * drop_scale, 0.0).to(h_pre_drop_ptr.dtype.element_ty)
+                h_pre_dt = tl.where(keep, h_pre_dt.to(tl.float32) * drop_scale, 0.0).to(
+                    h_pre_drop_ptr.dtype.element_ty
+                )
             tl.store(h_pre_drop_ptr + row * stride_h_pre + cols, h_pre_dt, mask=mask, eviction_policy="evict_first")
         dx_mid = tl.where(mask, dx_mid_dt.to(tl.float32), 0.0)
         if FROM_RESIDUAL:
@@ -1837,7 +1837,9 @@ def _qkv_qk_norm_scale_rope_fwd_1tok_kernel(
             qy1, qy2 = qu1, qu2
         q_out_base = (tok * N_Q_HEADS + q_heads[:, None]) * d
         tl.store(q_out_ptr + q_out_base + idx, qy1.to(q_out_ptr.dtype.element_ty), eviction_policy="evict_first")
-        tl.store(q_out_ptr + q_out_base + HALF_D + idx, qy2.to(q_out_ptr.dtype.element_ty), eviction_policy="evict_first")
+        tl.store(
+            q_out_ptr + q_out_base + HALF_D + idx, qy2.to(q_out_ptr.dtype.element_ty), eviction_policy="evict_first"
+        )
 
     kv_heads = tl.arange(0, N_KV_HEADS)
     q_cols = N_Q_HEADS * d
@@ -1958,8 +1960,17 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
                 (CHUNK_H * d,),
             )
             bmax = nvfp4_emit_1d_block_vec4(
-                q_full, tok, h0 * d, prefix_cols, total_k,
-                nvfp4_q_ptr, nvfp4_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, CHUNK_H * d,
+                q_full,
+                tok,
+                h0 * d,
+                prefix_cols,
+                total_k,
+                nvfp4_q_ptr,
+                nvfp4_sf_ptr,
+                s_glob,
+                inv_s_glob,
+                K_SF_PAD,
+                CHUNK_H * d,
             )
             tok_max = tl.maximum(tok_max, bmax)
 
@@ -1989,8 +2000,17 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
             (k_cols,),
         )
         bmax = nvfp4_emit_1d_block_vec4(
-            k_full, tok, q_cols, prefix_cols, total_k,
-            nvfp4_q_ptr, nvfp4_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, k_cols,
+            k_full,
+            tok,
+            q_cols,
+            prefix_cols,
+            total_k,
+            nvfp4_q_ptr,
+            nvfp4_sf_ptr,
+            s_glob,
+            inv_s_glob,
+            K_SF_PAD,
+            k_cols,
         )
         tok_max = tl.maximum(tok_max, bmax)
 
@@ -2005,8 +2025,17 @@ def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
             (k_cols,),
         )
         bmax = nvfp4_emit_1d_block_vec4(
-            v_full, tok, q_cols + k_cols, prefix_cols, total_k,
-            nvfp4_q_ptr, nvfp4_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, k_cols,
+            v_full,
+            tok,
+            q_cols + k_cols,
+            prefix_cols,
+            total_k,
+            nvfp4_q_ptr,
+            nvfp4_sf_ptr,
+            s_glob,
+            inv_s_glob,
+            K_SF_PAD,
+            k_cols,
         )
         tok_max = tl.maximum(tok_max, bmax)
         tok_safe = tl.where((tok_max == tok_max) & (tok_max < 1e30), tok_max, 0.0)
@@ -2304,14 +2333,24 @@ def fused_qkv_qk_norm_scale_rope_bwd(
         c = cos.unsqueeze(2).float()[..., :half]
         s = sin.unsqueeze(2).float()[..., :half]
         inv_r2 = 1.0 / (c * c + s * s)
-        dv_q = torch.cat((dy_q[..., :half] * c + dy_q[..., half:] * s, dy_q[..., half:] * c - dy_q[..., :half] * s), dim=-1)
+        dv_q = torch.cat(
+            (dy_q[..., :half] * c + dy_q[..., half:] * s, dy_q[..., half:] * c - dy_q[..., :half] * s), dim=-1
+        )
         v_q = torch.cat(
-            ((y_q[..., :half] * c + y_q[..., half:] * s) * inv_r2, (y_q[..., half:] * c - y_q[..., :half] * s) * inv_r2),
+            (
+                (y_q[..., :half] * c + y_q[..., half:] * s) * inv_r2,
+                (y_q[..., half:] * c - y_q[..., :half] * s) * inv_r2,
+            ),
             dim=-1,
         )
-        du_k = torch.cat((dy_k[..., :half] * c + dy_k[..., half:] * s, dy_k[..., half:] * c - dy_k[..., :half] * s), dim=-1)
+        du_k = torch.cat(
+            (dy_k[..., :half] * c + dy_k[..., half:] * s, dy_k[..., half:] * c - dy_k[..., :half] * s), dim=-1
+        )
         u_k = torch.cat(
-            ((y_k[..., :half] * c + y_k[..., half:] * s) * inv_r2, (y_k[..., half:] * c - y_k[..., :half] * s) * inv_r2),
+            (
+                (y_k[..., :half] * c + y_k[..., half:] * s) * inv_r2,
+                (y_k[..., half:] * c - y_k[..., :half] * s) * inv_r2,
+            ),
             dim=-1,
         )
     else:
@@ -2384,9 +2423,7 @@ def _attn_sigmoid_gate_fwd_kernel(
         tl.store(s_fp8_ptr + row, scale)
     if WRITE_DROP:
         seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
-        keep = fmix32_pair_keep_row(
-            base_row + row, col0, width, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
-        )
+        keep = fmix32_pair_keep_row(base_row + row, col0, width, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH)
         dropped = tl.where(keep, gated.to(tl.float32) * drop_scale, 0.0).to(drop_out_ptr.dtype.element_ty)
         tl.store(drop_out_ptr + row * stride_drop_out + cols, dropped, mask=mask)
 
@@ -2570,7 +2607,11 @@ def fused_attn_sigmoid_gate_fwd(
     gated = (
         gated_out
         if gated_out is not None
-        else (drop_out if (emit_row_fp8 and write_drop) else torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype))
+        else (
+            drop_out
+            if (emit_row_fp8 and write_drop)
+            else torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype)
+        )
     )
     gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
     if attn_out.is_cuda:
@@ -3011,10 +3052,25 @@ def replay_dropped_swiglu_(
     if out.is_cuda:
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(seed, out.device)
         _swiglu_packed_bwd_with_out_kernel[(rows, triton.cdiv(width, _ELEM_BLOCK))](
-            gate_up, out, out, seed_ptr, gate_up.stride(0), width, width, width, 0, drop_threshold_u16(drop_p),
-            1.0 / (1.0 - drop_p) if drop_p else 1.0, seed_i, HAS_SEED_PTR=has_seed_ptr,
-            WRITE_SWIGLU_INPLACE=True, HAS_DROPOUT=drop_p > 0.0, EVEN_WIDTH=(width % 2 == 0),
-            BLOCK=_ELEM_BLOCK, GRADIENT=False, num_warps=8,
+            gate_up,
+            out,
+            out,
+            seed_ptr,
+            gate_up.stride(0),
+            width,
+            width,
+            width,
+            0,
+            drop_threshold_u16(drop_p),
+            1.0 / (1.0 - drop_p) if drop_p else 1.0,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
+            WRITE_SWIGLU_INPLACE=True,
+            HAS_DROPOUT=drop_p > 0.0,
+            EVEN_WIDTH=(width % 2 == 0),
+            BLOCK=_ELEM_BLOCK,
+            GRADIENT=False,
+            num_warps=8,
         )
         return
     for start in range(0, rows, tile_rows):
@@ -3133,7 +3189,11 @@ def _swiglu_packed_bwd_colmajor_kernel(
             tl.store(ring_ptr + 3, prev_amax_i32, mask=is_valid)
         cta_max = tl.full((), 0.0, dtype=tl.float32)
         total_k = 2 * inter_dim
-    seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if (WRITE_SWIGLU_INPLACE and HAS_DROPOUT) else tl.full((), 0, tl.uint32)
+    seed_u32 = (
+        resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
+        if (WRITE_SWIGLU_INPLACE and HAS_DROPOUT)
+        else tl.full((), 0, tl.uint32)
+    )
     out_dt = dgate_up_ptr.dtype.element_ty
     for r_i in tl.static_range(0, BLOCK_M):
         row = ((row_blk // 32) * 128 + r_i * 32 + (row_blk % 32)) if QUAD_STRIDE else (row_blk * BLOCK_M + r_i)

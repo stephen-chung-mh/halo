@@ -162,5 +162,6 @@ def test_resolve_layer_tiers_swa_fa_recompute_and_prefer_local_tier0():
     assert tiers_swa[0] == TIER_FULL_SAVE
     assert tiers_swa[3] == TIER_ATTN_KEPT_DOWN_EXEMPT
 
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

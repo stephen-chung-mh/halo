@@ -166,9 +166,7 @@ def _get_or_pack_head_weights(
     need_nvfp4_bwd: bool,
 ) -> _CachedHeadWeights | None:
     vocab_size, hidden_dim = int(w_eff.shape[0]), int(w_eff.shape[1])
-    vocab_pad128 = (
-        _round_up(vocab_size, 128) if ("deepgemm" in (fwd_fp8_backend, bwd_fp8_backend)) else vocab_size
-    )
+    vocab_pad128 = _round_up(vocab_size, 128) if ("deepgemm" in (fwd_fp8_backend, bwd_fp8_backend)) else vocab_size
     key = (
         frozen_weight_version_key(w_eff),
         fwd_fp8_backend,
@@ -192,7 +190,9 @@ def _get_or_pack_head_weights(
         need_nv4=need_nvfp4_bwd,
     )
     free_bytes, _ = torch.cuda.mem_get_info(w_eff.device)
-    cached_free = max(0, int(torch.cuda.memory_reserved(w_eff.device)) - int(torch.cuda.memory_allocated(w_eff.device)))
+    cached_free = max(
+        0, int(torch.cuda.memory_reserved(w_eff.device)) - int(torch.cuda.memory_allocated(w_eff.device))
+    )
     if free_bytes + cached_free < need_bytes + _FREE_MEM_SAFETY_BYTES:
         return None
 
@@ -313,8 +313,8 @@ def resolve_lowp_head_plan(
     if fp8_backend == "mxfp8" and vocab_size >= 32 and vocab_size % 32 == 0:
         bwd_fp8_backend: str | None = "mxfp8"
     elif fp8_backend == "mxfp8":
-        bwd_fp8_backend = "deepgemm" if _deep_gemm_dense() is not None else (
-            "scaled_mm" if hasattr(torch, "_scaled_mm") else None
+        bwd_fp8_backend = (
+            "deepgemm" if _deep_gemm_dense() is not None else ("scaled_mm" if hasattr(torch, "_scaled_mm") else None)
         )
     else:
         bwd_fp8_backend = fp8_backend
@@ -323,8 +323,10 @@ def resolve_lowp_head_plan(
         if be is None:
             return False
         align = 128 if be == "deepgemm" else (32 if be == "mxfp8" else 16)
-        return hidden_dim >= align and hidden_dim % align == 0 and (
-            be == "deepgemm" or (vocab_size >= align and vocab_size % align == 0)
+        return (
+            hidden_dim >= align
+            and hidden_dim % align == 0
+            and (be == "deepgemm" or (vocab_size >= align and vocab_size % align == 0))
         )
 
     need_fp8_fwd = want_fwd_fp8 and _can_shape(fwd_fp8_backend)
@@ -717,9 +719,30 @@ def _ce_2spike_nvfp4_kernel(
     row = tl.program_id(0).to(tl.int64)
     row_offset = row * stride_row
     lse, eff_scale, target_idx, best_idx, _ = _ce_2spike_pass1_and_excise(
-        logits_ptr, bias_ptr, targets_ptr, losses_ptr, correct_ptr, inv_denom_ptr, inv_denom_scalar,
-        c_target_ptr, argmax_idx_ptr, c_argmax_ptr, row, row_offset, vocab_size, logit_scale, softcap, inv_softcap,
-        HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, HAS_INV_DENOM_PTR, USE_FAST_PTX, RETURN_ACC, BLOCK_V, False,
+        logits_ptr,
+        bias_ptr,
+        targets_ptr,
+        losses_ptr,
+        correct_ptr,
+        inv_denom_ptr,
+        inv_denom_scalar,
+        c_target_ptr,
+        argmax_idx_ptr,
+        c_argmax_ptr,
+        row,
+        row_offset,
+        vocab_size,
+        logit_scale,
+        softcap,
+        inv_softcap,
+        HAS_BIAS,
+        HAS_LOGIT_SCALE,
+        HAS_SOFTCAP,
+        HAS_INV_DENOM_PTR,
+        USE_FAST_PTX,
+        RETURN_ACC,
+        BLOCK_V,
+        False,
     )
     s_glob = tl.maximum(tl.load(s_glob_ptr).to(tl.float32), 1e-12)
     inv_s_glob = 1.0 / s_glob
@@ -734,8 +757,22 @@ def _ce_2spike_nvfp4_kernel(
     for v_start in range(0, vocab_size, BLOCK_V):
         cols = v_start + tl.arange(0, BLOCK_V)
         dz = _ce_2spike_block_dz(
-            logits_ptr, bias_ptr, row_offset, cols, cols < vocab_size, target_idx, best_idx, lse, eff_scale,
-            logit_scale, softcap, inv_softcap, HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, USE_FAST_PTX,
+            logits_ptr,
+            bias_ptr,
+            row_offset,
+            cols,
+            cols < vocab_size,
+            target_idx,
+            best_idx,
+            lse,
+            eff_scale,
+            logit_scale,
+            softcap,
+            inv_softcap,
+            HAS_BIAS,
+            HAS_LOGIT_SCALE,
+            HAS_SOFTCAP,
+            USE_FAST_PTX,
         )
         x_e, x_o = tl.split(tl.reshape(dz, (N_GRP, 8, 2)))
         g_max = tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1))
@@ -796,9 +833,30 @@ def _ce_2spike_fp8_1x128_kernel(
     row = tl.program_id(0).to(tl.int64)
     row_offset = row * stride_row
     lse, eff_scale, target_idx, best_idx, _ = _ce_2spike_pass1_and_excise(
-        logits_ptr, bias_ptr, targets_ptr, losses_ptr, correct_ptr, inv_denom_ptr, inv_denom_scalar,
-        c_target_ptr, argmax_idx_ptr, c_argmax_ptr, row, row_offset, vocab_size, logit_scale, softcap, inv_softcap,
-        HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, HAS_INV_DENOM_PTR, USE_FAST_PTX, RETURN_ACC, BLOCK_V, False,
+        logits_ptr,
+        bias_ptr,
+        targets_ptr,
+        losses_ptr,
+        correct_ptr,
+        inv_denom_ptr,
+        inv_denom_scalar,
+        c_target_ptr,
+        argmax_idx_ptr,
+        c_argmax_ptr,
+        row,
+        row_offset,
+        vocab_size,
+        logit_scale,
+        softcap,
+        inv_softcap,
+        HAS_BIAS,
+        HAS_LOGIT_SCALE,
+        HAS_SOFTCAP,
+        HAS_INV_DENOM_PTR,
+        USE_FAST_PTX,
+        RETURN_ACC,
+        BLOCK_V,
+        False,
     )
     N_G512: tl.constexpr = BLOCK_V // 512
     n_blk_total = vocab_pad128 // 128
@@ -808,8 +866,22 @@ def _ce_2spike_fp8_1x128_kernel(
         in_v = cols < vocab_size
         in_pad = cols < vocab_pad128
         dz = _ce_2spike_block_dz(
-            logits_ptr, bias_ptr, row_offset, cols, in_v, target_idx, best_idx, lse, eff_scale,
-            logit_scale, softcap, inv_softcap, HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, USE_FAST_PTX,
+            logits_ptr,
+            bias_ptr,
+            row_offset,
+            cols,
+            in_v,
+            target_idx,
+            best_idx,
+            lse,
+            eff_scale,
+            logit_scale,
+            softcap,
+            inv_softcap,
+            HAS_BIAS,
+            HAS_LOGIT_SCALE,
+            HAS_SOFTCAP,
+            USE_FAST_PTX,
         )
         dz_3d = tl.reshape(dz, (N_G512, 4, 128))
         amax = tl.max(tl.abs(dz_3d), axis=2)
@@ -861,9 +933,30 @@ def _ce_2spike_mxfp8_1x32_kernel(
     row = tl.program_id(0).to(tl.int64)
     row_offset = row * stride_row
     lse, eff_scale, target_idx, best_idx, _ = _ce_2spike_pass1_and_excise(
-        logits_ptr, bias_ptr, targets_ptr, losses_ptr, correct_ptr, inv_denom_ptr, inv_denom_scalar,
-        c_target_ptr, argmax_idx_ptr, c_argmax_ptr, row, row_offset, vocab_size, logit_scale, softcap, inv_softcap,
-        HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, HAS_INV_DENOM_PTR, USE_FAST_PTX, RETURN_ACC, BLOCK_V, False,
+        logits_ptr,
+        bias_ptr,
+        targets_ptr,
+        losses_ptr,
+        correct_ptr,
+        inv_denom_ptr,
+        inv_denom_scalar,
+        c_target_ptr,
+        argmax_idx_ptr,
+        c_argmax_ptr,
+        row,
+        row_offset,
+        vocab_size,
+        logit_scale,
+        softcap,
+        inv_softcap,
+        HAS_BIAS,
+        HAS_LOGIT_SCALE,
+        HAS_SOFTCAP,
+        HAS_INV_DENOM_PTR,
+        USE_FAST_PTX,
+        RETURN_ACC,
+        BLOCK_V,
+        False,
     )
     m_tile = row // 128
     m_sub = (row % 128) // 32
@@ -875,8 +968,22 @@ def _ce_2spike_mxfp8_1x32_kernel(
         cols = v_start + tl.arange(0, BLOCK_V)
         in_v = cols < vocab_size
         dz = _ce_2spike_block_dz(
-            logits_ptr, bias_ptr, row_offset, cols, in_v, target_idx, best_idx, lse, eff_scale,
-            logit_scale, softcap, inv_softcap, HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, USE_FAST_PTX,
+            logits_ptr,
+            bias_ptr,
+            row_offset,
+            cols,
+            in_v,
+            target_idx,
+            best_idx,
+            lse,
+            eff_scale,
+            logit_scale,
+            softcap,
+            inv_softcap,
+            HAS_BIAS,
+            HAS_LOGIT_SCALE,
+            HAS_SOFTCAP,
+            USE_FAST_PTX,
         )
         dz_3d = tl.reshape(dz, (N_Q128, 4, 32))
         exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(dz_3d), axis=2), 0.0, 448.0)
@@ -933,9 +1040,30 @@ def _ce_2spike_mxfp8_1x32_paired_inplace_kernel(
     r_lo = pid
     lo_offset = r_lo * v64
     lse_lo, eff_lo, t_lo, b_lo, _ = _ce_2spike_pass1_and_excise(
-        logits_ptr, bias_ptr, targets_ptr, losses_ptr, correct_ptr, inv_denom_ptr, inv_denom_scalar,
-        c_target_ptr, argmax_idx_ptr, c_argmax_ptr, r_lo, lo_offset, vocab_size, logit_scale, softcap, inv_softcap,
-        HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, HAS_INV_DENOM_PTR, USE_FAST_PTX, RETURN_ACC, BLOCK_V, False,
+        logits_ptr,
+        bias_ptr,
+        targets_ptr,
+        losses_ptr,
+        correct_ptr,
+        inv_denom_ptr,
+        inv_denom_scalar,
+        c_target_ptr,
+        argmax_idx_ptr,
+        c_argmax_ptr,
+        r_lo,
+        lo_offset,
+        vocab_size,
+        logit_scale,
+        softcap,
+        inv_softcap,
+        HAS_BIAS,
+        HAS_LOGIT_SCALE,
+        HAS_SOFTCAP,
+        HAS_INV_DENOM_PTR,
+        USE_FAST_PTX,
+        RETURN_ACC,
+        BLOCK_V,
+        False,
     )
     phys_lo = 2 * pid
     sf_base_lo = ((phys_lo // 128) * k_sf_pad_q) * 128 + (phys_lo % 32) * 4 + ((phys_lo % 128) // 32)
@@ -945,8 +1073,22 @@ def _ce_2spike_mxfp8_1x32_paired_inplace_kernel(
         cols = v_start + tl.arange(0, BLOCK_V)
         in_v = cols < vocab_size
         dz = _ce_2spike_block_dz(
-            logits_ptr, bias_ptr, lo_offset, cols, in_v, t_lo, b_lo, lse_lo, eff_lo,
-            logit_scale, softcap, inv_softcap, HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, USE_FAST_PTX,
+            logits_ptr,
+            bias_ptr,
+            lo_offset,
+            cols,
+            in_v,
+            t_lo,
+            b_lo,
+            lse_lo,
+            eff_lo,
+            logit_scale,
+            softcap,
+            inv_softcap,
+            HAS_BIAS,
+            HAS_LOGIT_SCALE,
+            HAS_SOFTCAP,
+            USE_FAST_PTX,
         )
         dz_3d = tl.reshape(dz, (N_Q128, 4, 32))
         exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(dz_3d), axis=2), 0.0, 448.0)
@@ -972,9 +1114,30 @@ def _ce_2spike_mxfp8_1x32_paired_inplace_kernel(
     if r_hi > r_lo:
         hi_offset = r_hi * v64
         lse_hi, eff_hi, t_hi, b_hi, _ = _ce_2spike_pass1_and_excise(
-            logits_ptr, bias_ptr, targets_ptr, losses_ptr, correct_ptr, inv_denom_ptr, inv_denom_scalar,
-            c_target_ptr, argmax_idx_ptr, c_argmax_ptr, r_hi, hi_offset, vocab_size, logit_scale, softcap, inv_softcap,
-            HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, HAS_INV_DENOM_PTR, USE_FAST_PTX, RETURN_ACC, BLOCK_V, False,
+            logits_ptr,
+            bias_ptr,
+            targets_ptr,
+            losses_ptr,
+            correct_ptr,
+            inv_denom_ptr,
+            inv_denom_scalar,
+            c_target_ptr,
+            argmax_idx_ptr,
+            c_argmax_ptr,
+            r_hi,
+            hi_offset,
+            vocab_size,
+            logit_scale,
+            softcap,
+            inv_softcap,
+            HAS_BIAS,
+            HAS_LOGIT_SCALE,
+            HAS_SOFTCAP,
+            HAS_INV_DENOM_PTR,
+            USE_FAST_PTX,
+            RETURN_ACC,
+            BLOCK_V,
+            False,
         )
         phys_hi = 2 * pid + 1
         sf_base_hi = ((phys_hi // 128) * k_sf_pad_q) * 128 + (phys_hi % 32) * 4 + ((phys_hi % 128) // 32)
@@ -982,8 +1145,22 @@ def _ce_2spike_mxfp8_1x32_paired_inplace_kernel(
             cols = v_start + tl.arange(0, BLOCK_V)
             in_v = cols < vocab_size
             dz = _ce_2spike_block_dz(
-                logits_ptr, bias_ptr, hi_offset, cols, in_v, t_hi, b_hi, lse_hi, eff_hi,
-                logit_scale, softcap, inv_softcap, HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, USE_FAST_PTX,
+                logits_ptr,
+                bias_ptr,
+                hi_offset,
+                cols,
+                in_v,
+                t_hi,
+                b_hi,
+                lse_hi,
+                eff_hi,
+                logit_scale,
+                softcap,
+                inv_softcap,
+                HAS_BIAS,
+                HAS_LOGIT_SCALE,
+                HAS_SOFTCAP,
+                USE_FAST_PTX,
             )
             dz_3d = tl.reshape(dz, (N_Q128, 4, 32))
             exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(dz_3d), axis=2), 0.0, 448.0)
@@ -1030,9 +1207,30 @@ def _ce_2spike_fp8_rowwise_kernel(
     row = tl.program_id(0).to(tl.int64)
     row_offset = row * stride_row
     lse, eff_scale, target_idx, best_idx, row_amax = _ce_2spike_pass1_and_excise(
-        logits_ptr, bias_ptr, targets_ptr, losses_ptr, correct_ptr, inv_denom_ptr, inv_denom_scalar,
-        c_target_ptr, argmax_idx_ptr, c_argmax_ptr, row, row_offset, vocab_size, logit_scale, softcap, inv_softcap,
-        HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, HAS_INV_DENOM_PTR, USE_FAST_PTX, RETURN_ACC, BLOCK_V, True,
+        logits_ptr,
+        bias_ptr,
+        targets_ptr,
+        losses_ptr,
+        correct_ptr,
+        inv_denom_ptr,
+        inv_denom_scalar,
+        c_target_ptr,
+        argmax_idx_ptr,
+        c_argmax_ptr,
+        row,
+        row_offset,
+        vocab_size,
+        logit_scale,
+        softcap,
+        inv_softcap,
+        HAS_BIAS,
+        HAS_LOGIT_SCALE,
+        HAS_SOFTCAP,
+        HAS_INV_DENOM_PTR,
+        USE_FAST_PTX,
+        RETURN_ACC,
+        BLOCK_V,
+        True,
     )
     scale_row = tl.where(row_amax > 0.0, row_amax / 448.0, 1.0)
     inv_scale_row = tl.where(row_amax > 0.0, 448.0 / row_amax, 1.0)
@@ -1042,10 +1240,25 @@ def _ce_2spike_fp8_rowwise_kernel(
         cols = v_start + tl.arange(0, BLOCK_V)
         mask = cols < vocab_size
         dz = _ce_2spike_block_dz(
-            logits_ptr, bias_ptr, row_offset, cols, mask, target_idx, best_idx, lse, eff_scale,
-            logit_scale, softcap, inv_softcap, HAS_BIAS, HAS_LOGIT_SCALE, HAS_SOFTCAP, USE_FAST_PTX,
+            logits_ptr,
+            bias_ptr,
+            row_offset,
+            cols,
+            mask,
+            target_idx,
+            best_idx,
+            lse,
+            eff_scale,
+            logit_scale,
+            softcap,
+            inv_softcap,
+            HAS_BIAS,
+            HAS_LOGIT_SCALE,
+            HAS_SOFTCAP,
+            USE_FAST_PTX,
         )
         tl.store(out_q_ptr + row * vocab_size + cols, (dz * inv_scale_row).to(tl.float8e4nv), mask=mask)
+
 
 def lowp_head_forward_chunk(
     x_c: torch.Tensor,
@@ -1121,9 +1334,7 @@ def lowp_head_ce_and_bwd_chunk(
     losses_c = torch.empty(m, device=device, dtype=torch.float32)
     correct_c = torch.empty(m, device=device, dtype=torch.int32) if return_acc else losses_c
     if m == 0:
-        dx_empty = (
-            dx_out if dx_out is not None else torch.empty((0, hidden_dim), device=device, dtype=torch.bfloat16)
-        )
+        dx_empty = dx_out if dx_out is not None else torch.empty((0, hidden_dim), device=device, dtype=torch.bfloat16)
         return losses_c, correct_c, dx_empty
     c_target = torch.empty(m, device=device, dtype=torch.float32)
     argmax_idx = torch.empty(m, device=device, dtype=torch.int64)
@@ -1198,10 +1409,7 @@ def lowp_head_ce_and_bwd_chunk(
             sf_mx = torch.empty((m_pad, k_sf_pad), device=device, dtype=torch.uint8)
         if m_pad != m:
             sf_mx[(m // 128) * 128 :].zero_()
-        dx_disjoint = (
-            dx_out is None
-            or dx_out.untyped_storage().data_ptr() != logits_c.untyped_storage().data_ptr()
-        )
+        dx_disjoint = dx_out is None or dx_out.untyped_storage().data_ptr() != logits_c.untyped_storage().data_ptr()
         can_paired_inplace = (
             m >= 2048
             and logits_c.is_contiguous()
@@ -1343,9 +1551,7 @@ def lowp_head_ce_and_bwd_chunk(
         )
         if m_pad == m:
             direct_dx = dx_out is not None and dx_out.is_contiguous() and dx_out.dtype == torch.bfloat16
-            dx_tmp = (
-                dx_out if direct_dx else torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
-            )
+            dx_tmp = dx_out if direct_dx else torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
             dg.fp8_gemm_nn((q_f8, sf_f8), (plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn), dx_tmp)
             if dx_out is not None and not direct_dx:
                 dx_out.copy_(dx_tmp)

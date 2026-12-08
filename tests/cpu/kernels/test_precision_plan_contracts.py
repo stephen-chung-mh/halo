@@ -132,9 +132,16 @@ def test_two_model_same_process_isolation_for_lowp_head_plan(monkeypatch: pytest
     monkeypatch.setenv("HALO_NVFP4_FROZEN_BWD", "all")
     monkeypatch.setenv("HALO_FUSED_CE_LOWP", "auto")
 
-    assert resolve_ce_mode("auto", fp8_mode="all", fp8_backend="mxfp8", nvfp4_enabled=True, model_qualified=True) == "fp8"
-    assert resolve_ce_mode("auto", fp8_mode="all", fp8_backend="mxfp8", nvfp4_enabled=True, model_qualified=False) == "off"
-    assert resolve_ce_mode("off", fp8_mode="all", fp8_backend="mxfp8", nvfp4_enabled=True, model_qualified=True) == "off"
+    assert (
+        resolve_ce_mode("auto", fp8_mode="all", fp8_backend="mxfp8", nvfp4_enabled=True, model_qualified=True) == "fp8"
+    )
+    assert (
+        resolve_ce_mode("auto", fp8_mode="all", fp8_backend="mxfp8", nvfp4_enabled=True, model_qualified=False)
+        == "off"
+    )
+    assert (
+        resolve_ce_mode("off", fp8_mode="all", fp8_backend="mxfp8", nvfp4_enabled=True, model_qualified=True) == "off"
+    )
 
     unqualified_plan = resolve_precision_plan(torch.device("cpu"), tokens=4096, ce_pref="auto", model_qualified=False)
     assert not unqualified_plan.model_qualified
@@ -307,9 +314,7 @@ def test_pre_backbone_warm_plan_tracks_mid_run_env_toggle(monkeypatch: pytest.Mo
 
     # Unqualified fallback plan stays exact BF16 even when env is flipped back to all.
     monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "all")
-    unqual_warm = resolve_precision_plan(
-        dev, ce_pref=fused_linear_ce_lowp.fused_ce_lowp_mode(), model_qualified=False
-    )
+    unqual_warm = resolve_precision_plan(dev, ce_pref=fused_linear_ce_lowp.fused_ce_lowp_mode(), model_qualified=False)
     assert unqual_warm.ce_mode == "off"
 
 
@@ -375,7 +380,10 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     assert resolve_precision_plan(dev, tokens=512, auto_min_m=512).nvfp4_w_bwd_aug is False
     monkeypatch.setenv("HALO_NVFP4_BWD_AUG_MIN_TOKENS", "1536")
     assert resolve_precision_plan(dev, tokens=1024, auto_min_m=1024).nvfp4_w_bwd_aug is False
-    assert resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, existing_nvfp4_w_bwd_aug=True).nvfp4_w_bwd_aug is True
+    assert (
+        resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, existing_nvfp4_w_bwd_aug=True).nvfp4_w_bwd_aug
+        is True
+    )
     monkeypatch.delenv("HALO_NVFP4_BWD_AUG_MIN_TOKENS", raising=False)
     plan_4k_bwd = resolve_precision_plan(dev, tokens=4096, auto_min_m=1024)
     assert plan_4k_bwd.nvfp4_w_bwd_aug is True
@@ -385,7 +393,10 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
     plan_1k_sticky = resolve_precision_plan(dev, tokens=1024, auto_min_m=1024, existing_nvfp4_fwd_mode="mlp_prefix")
     assert plan_1k_sticky.nvfp4_fwd_mode == "mlp_prefix"
     assert plan_1k_sticky.nvfp4_w_aug is True
-    assert resolve_precision_plan(dev, tokens=1000, auto_min_m=1024, existing_nvfp4_fwd_mode="mlp_prefix").nvfp4_fwd_mode == "off"
+    assert (
+        resolve_precision_plan(dev, tokens=1000, auto_min_m=1024, existing_nvfp4_fwd_mode="mlp_prefix").nvfp4_fwd_mode
+        == "off"
+    )
 
     # Pure exact BF16 (off/off/off) disables auto INT4 gate_up, MXFP8 W_aug, NVFP4 W_aug, and NVFP4 forward cleanly.
     monkeypatch.setenv("HALO_MUSE_GLIMMER_FROZEN_FP8", "off")
@@ -443,10 +454,18 @@ def test_precision_graph_key_and_extended_plan_capabilities(monkeypatch: pytest.
         fp8_mode="all", fp8_backend="mxfp8", nvfp4_bwd_mode="all", nvfp4_fwd_mode="off", mxfp8_w_aug_requested=True
     )
     assert k.needs_pre_pack_clear(
-        fp8_mode="all", fp8_backend="mxfp8", nvfp4_bwd_mode="all", nvfp4_fwd_mode="mlp_prefix", mxfp8_w_aug_requested=False
+        fp8_mode="all",
+        fp8_backend="mxfp8",
+        nvfp4_bwd_mode="all",
+        nvfp4_fwd_mode="mlp_prefix",
+        mxfp8_w_aug_requested=False,
     )
     assert k.needs_pre_pack_clear(
-        fp8_mode="all", fp8_backend="deepgemm", nvfp4_bwd_mode="all", nvfp4_fwd_mode="mlp_prefix", mxfp8_w_aug_requested=True
+        fp8_mode="all",
+        fp8_backend="deepgemm",
+        nvfp4_bwd_mode="all",
+        nvfp4_fwd_mode="mlp_prefix",
+        mxfp8_w_aug_requested=True,
     )
     k_bf16 = PrecisionGraphKey(fp8_mode="off", fp8_backend="", nvfp4_bwd_mode="off")
     assert k_bf16.needs_pre_pack_clear(
@@ -556,7 +575,9 @@ def test_composite_muse_glimmer_propagates_precision_plan_and_marks_qualified(
 ) -> None:
     """MuseGlimmerModel propagates language_model._halo_last_precision_plan for SFT head isolation (Catch D)."""
     muse_glimmer_family.apply_muse_glimmer_patches()
-    assert getattr(muse_glimmer_family.muse_glimmer_modeling.MuseGlimmerTextModel, "_halo_lowp_qualified", False) is True
+    assert (
+        getattr(muse_glimmer_family.muse_glimmer_modeling.MuseGlimmerTextModel, "_halo_lowp_qualified", False) is True
+    )
     assert getattr(muse_glimmer_family.muse_glimmer_modeling.MuseGlimmerModel, "_halo_lowp_qualified", False) is True
 
     sentinel_plan = resolve_precision_plan(torch.device("cpu"), model_qualified=False)
@@ -682,7 +703,6 @@ def test_quantize_nvfp4_delayed_with_tail_rejects_uninitialized_capture(monkeypa
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="initialized delayed ring"):
         nvfp4_adjoint.quantize_nvfp4_delayed_with_tail(torch.zeros((32, 64), dtype=torch.bfloat16), entry)
-
 
 
 if __name__ == "__main__":

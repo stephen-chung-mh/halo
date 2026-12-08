@@ -657,8 +657,10 @@ def fused_linear_cross_entropy(
 
     Set ``active_indices_strictly_increasing`` when the supplied indices are known to be sorted and unique.
     """
-    denom = num_items_in_batch if isinstance(num_items_in_batch, torch.Tensor) else (
-        None if num_items_in_batch is None else float(num_items_in_batch)
+    denom = (
+        num_items_in_batch
+        if isinstance(num_items_in_batch, torch.Tensor)
+        else (None if num_items_in_batch is None else float(num_items_in_batch))
     )
     return _FusedSoftcappedLinearCE.apply(
         hidden_states,

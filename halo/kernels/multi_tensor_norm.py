@@ -69,8 +69,7 @@ class _PinnedTableRing:
     def __init__(self, device: torch.device):
         self.device = device
         self.bufs = [
-            torch.empty((3 * _MAX_TENSORS_PER_LAUNCH,), dtype=torch.int64, pin_memory=True)
-            for _ in range(_RING_SLOTS)
+            torch.empty((3 * _MAX_TENSORS_PER_LAUNCH,), dtype=torch.int64, pin_memory=True) for _ in range(_RING_SLOTS)
         ]
         self.events = [torch.cuda.Event() for _ in range(_RING_SLOTS)]
         self.used = [False] * _RING_SLOTS
@@ -143,11 +142,7 @@ def multi_tensor_l2_norm_sq(shards: Sequence[Tensor], *, device: torch.device) -
         return torch.zeros((), device=device, dtype=torch.float32)
     grouped: dict[tuple[torch.device, torch.dtype], list[Tensor]] = defaultdict(list)
     for t in shards:
-        if (
-            not t.is_cuda
-            or t.dtype not in (torch.bfloat16, torch.float16, torch.float32)
-            or not t.is_contiguous()
-        ):
+        if not t.is_cuda or t.dtype not in (torch.bfloat16, torch.float16, torch.float32) or not t.is_contiguous():
             return None
         grouped[(t.device, t.dtype)].append(t)
 

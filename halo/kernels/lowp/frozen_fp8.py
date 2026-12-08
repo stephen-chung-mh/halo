@@ -236,9 +236,7 @@ def _hopper_scaled_mm(
             aq, bq_t, scale_a=scale_a, scale_b=scale_b, out_dtype=torch.bfloat16, use_fast_accum=fa, out=out
         )
         return out
-    res = torch._scaled_mm(
-        aq, bq_t, scale_a=scale_a, scale_b=scale_b, out_dtype=torch.bfloat16, use_fast_accum=fa
-    )
+    res = torch._scaled_mm(aq, bq_t, scale_a=scale_a, scale_b=scale_b, out_dtype=torch.bfloat16, use_fast_accum=fa)
     if out is not None:
         out.copy_(res)
         return out
@@ -541,9 +539,7 @@ def _cast_1x32_mxfp8_swizzled_kernel(
     m_tile = m_offs // 128
     m_sub = (m_offs % 128) // 32
     m_in32 = m_offs % 32
-    sf_i32_idx = (
-        (m_tile[:, None] * (K_SF_PAD // 4) + g_tiles[None, :]) * 128 + m_in32[:, None] * 4 + m_sub[:, None]
-    )
+    sf_i32_idx = (m_tile[:, None] * (K_SF_PAD // 4) + g_tiles[None, :]) * 128 + m_in32[:, None] * 4 + m_sub[:, None]
     tl.store(sf_i32_ptr + sf_i32_idx, sf_word, mask=m_mask[:, None] & (g_tiles[None, :] < (K_SF_PAD // 4)))
 
 
@@ -1017,7 +1013,12 @@ class FrozenFP8Weight:
     def has_bwd(self) -> bool:
         return self.sf_nn is not None and (
             self.data_nn is not None
-            or (self.backend == "scaled_mm" and self.data_nt is not None and self.sf_nt is not None and self.inv_sf_nn is not None)
+            or (
+                self.backend == "scaled_mm"
+                and self.data_nt is not None
+                and self.sf_nt is not None
+                and self.inv_sf_nn is not None
+            )
         )
 
 
@@ -1141,6 +1142,7 @@ def cast_1x32_mxfp8_swizzled_transposed(
         num_warps=4,
     )
     return q, sf_u8.view(torch.float8_e8m0fnu)
+
 
 def pack_frozen_weight_fp8(
     weight: torch.Tensor,
@@ -1509,9 +1511,7 @@ def fused_swiglu_fwd_b32_int4_fp8_drop(
         else torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype)
     )
     packed = (
-        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8)
-        if packed_out is None
-        else packed_out
+        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8) if packed_out is None else packed_out
     )
     q_width = inter + k_pad_tail
     q_fp8 = torch.empty((rows, q_width), device=gate_up.device, dtype=torch.float8_e4m3fn)
@@ -1772,9 +1772,7 @@ def _post_norm_res_pre_norm_mxfp8_fwd_tiled(
     tl.store(rstd_pre_ptr + row, rstd_pre)
 
     seed_u32 = (
-        resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
-        if (WRITE_DROP and HAS_DROP)
-        else tl.full((), 0, tl.uint32)
+        resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if (WRITE_DROP and HAS_DROP) else tl.full((), 0, tl.uint32)
     )
     q_off = row * stride_q
     hd_off = row * stride_h_drop
@@ -1990,9 +1988,7 @@ def _attn_sigmoid_gate_fp8_fwd_kernel(
     out_dt = attn_ptr.dtype.element_ty
     thr_u32 = thresh_u16.to(tl.uint32)
     seed_u32 = (
-        resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
-        if (WRITE_DROP and HAS_DROP)
-        else tl.full((), 0, tl.uint32)
+        resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if (WRITE_DROP and HAS_DROP) else tl.full((), 0, tl.uint32)
     )
     rm_u32 = (base_row + r).to(tl.uint32)
     m_tile = r64 // 128
@@ -2202,9 +2198,7 @@ def _post_norm_res_pre_norm_nvfp4_fwd_tiled(
     tl.store(rstd_pre_ptr + row, rstd_pre)
 
     seed_u32 = (
-        resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
-        if (WRITE_DROP and HAS_DROP)
-        else tl.full((), 0, tl.uint32)
+        resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR) if (WRITE_DROP and HAS_DROP) else tl.full((), 0, tl.uint32)
     )
     hd_off = row * stride_h_drop
     row_max = tl.full((), 0.0, tl.float32)
@@ -2260,9 +2254,7 @@ def fused_post_norm_res_pre_norm_nvfp4_fwd(
         residual = residual.contiguous()
     x_mid = torch.empty_like(y) if x_mid_out is None else x_mid_out
     if x_mid.stride(1) != 1 or x_mid.stride(0) != y.stride(0):
-        raise ValueError(
-            f"x_mid_out stride {x_mid.stride()} must match y stride {y.stride()} with unit inner stride"
-        )
+        raise ValueError(f"x_mid_out stride {x_mid.stride()} must match y stride {y.stride()} with unit inner stride")
     rstd_post = torch.empty((rows,), device=y.device, dtype=torch.float32)
     rstd_pre = torch.empty((rows,), device=y.device, dtype=torch.float32)
     if rows == 0:
@@ -2583,8 +2575,7 @@ def frozen_fp8_mm_nt(
         and (m >= min_m_eff or not raw_resident)
         and (backend != "scaled_mm" or m % 16 == 0 or not raw_resident)
         and (
-            (w_fp8 is not None and w_fp8.data_nt is not None)
-            or (raw_resident and _is_eligible_weight(raw_w, backend))
+            (w_fp8 is not None and w_fp8.data_nt is not None) or (raw_resident and _is_eligible_weight(raw_w, backend))
         )
     )
     if not can_fp8:
@@ -2662,10 +2653,7 @@ def frozen_fp8_mm_nn(
         and dy.stride(1) == 1
         and (m >= min_m_eff or not raw_resident)
         and (backend != "scaled_mm" or m % 16 == 0 or not raw_resident)
-        and (
-            (w_fp8 is not None and w_fp8.has_bwd())
-            or (raw_resident and _is_eligible_weight(raw_w, backend))
-        )
+        and ((w_fp8 is not None and w_fp8.has_bwd()) or (raw_resident and _is_eligible_weight(raw_w, backend)))
     )
     if not can_fp8:
         assert raw_w is not None, "raw_w required when FP8 path is ineligible"

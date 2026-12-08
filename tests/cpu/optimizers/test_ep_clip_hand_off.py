@@ -147,7 +147,8 @@ def test_local_deferred_clip_matches_clip_then_step_for_adamw_bf16():
         def __init__(self):
             self.optimizer = optimizer
             self.accelerator = SimpleNamespace(
-                clip_grad_norm_=lambda ps, mn, nt=2: fallback_calls.append((len(list(ps)), mn, nt)) or torch.tensor(0.0)
+                clip_grad_norm_=lambda ps, mn, nt=2: fallback_calls.append((len(list(ps)), mn, nt))
+                or torch.tensor(0.0)
             )
             self._install_single_gpu_clip()
 
@@ -167,6 +168,7 @@ def test_local_deferred_clip_matches_clip_then_step_for_adamw_bf16():
 
 def test_fast_module_train_preserves_pytorch_semantics():
     """Fast non-recursive model.train() preserves child evals, live edits, custom train(), and shared children."""
+
     class _Net(torch.nn.Module):
         def __init__(self):
             super().__init__()

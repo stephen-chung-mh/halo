@@ -131,8 +131,12 @@ def _want_fa4_bwd_pack_gqa(
     win_eff = int(window_size[0]) + 1
     if win_eff <= 0 or win_eff >= seq_len:
         return False
-    sms = sm_count if sm_count is not None else (
-        int(torch.cuda.get_device_properties(q.device).multi_processor_count) if q.device.type == "cuda" else 148
+    sms = (
+        sm_count
+        if sm_count is not None
+        else (
+            int(torch.cuda.get_device_properties(q.device).multi_processor_count) if q.device.type == "cuda" else 148
+        )
     )
     rho, packed_ctas = _fa4_bwd_lpt_imbalance(batch, seq_len, int(k.shape[2]), win_eff, sms)
     return packed_ctas >= 128 and rho <= 1.06 + 0.16 * (512.0 / max(win_eff, 128))
@@ -222,7 +226,9 @@ def _adapt_flash_func(func):
         if has_window:
             kwargs["window_size"] = window_size
         elif window_size != (-1, -1):
-            raise ValueError(f"Flash kernel {func.__module__}.{func.__name__} does not accept window_size={window_size}")
+            raise ValueError(
+                f"Flash kernel {func.__module__}.{func.__name__} does not accept window_size={window_size}"
+            )
         if has_deterministic:
             kwargs["deterministic"] = flash_attention_deterministic()
         out = func(q, k, v, **kwargs)

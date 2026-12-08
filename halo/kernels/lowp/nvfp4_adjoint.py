@@ -393,22 +393,46 @@ def _pack_nvfp4_weight_mse_kernel(
         best_err, best_sf, best_pk = _eval_mse_e4m3_u8(w_e, w_o, base_u8, 0, s_glob)
         ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, -1, s_glob)
         bc = ec < best_err
-        best_err, best_sf, best_pk = tl.where(bc, ec, best_err), tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+        best_err, best_sf, best_pk = (
+            tl.where(bc, ec, best_err),
+            tl.where(bc, sfc, best_sf),
+            tl.where(bc[:, :, None], pkc, best_pk),
+        )
         ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, 1, s_glob)
         bc = ec < best_err
-        best_err, best_sf, best_pk = tl.where(bc, ec, best_err), tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+        best_err, best_sf, best_pk = (
+            tl.where(bc, ec, best_err),
+            tl.where(bc, sfc, best_sf),
+            tl.where(bc[:, :, None], pkc, best_pk),
+        )
         ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, 4, s_glob)
         bc = ec < best_err
-        best_err, best_sf, best_pk = tl.where(bc, ec, best_err), tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+        best_err, best_sf, best_pk = (
+            tl.where(bc, ec, best_err),
+            tl.where(bc, sfc, best_sf),
+            tl.where(bc[:, :, None], pkc, best_pk),
+        )
         ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, 5, s_glob)
         bc = ec < best_err
-        best_err, best_sf, best_pk = tl.where(bc, ec, best_err), tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+        best_err, best_sf, best_pk = (
+            tl.where(bc, ec, best_err),
+            tl.where(bc, sfc, best_sf),
+            tl.where(bc[:, :, None], pkc, best_pk),
+        )
         ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, -2, s_glob)
         bc = ec < best_err
-        best_err, best_sf, best_pk = tl.where(bc, ec, best_err), tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+        best_err, best_sf, best_pk = (
+            tl.where(bc, ec, best_err),
+            tl.where(bc, sfc, best_sf),
+            tl.where(bc[:, :, None], pkc, best_pk),
+        )
         ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, 3, s_glob)
         bc = ec < best_err
-        best_err, best_sf, best_pk = tl.where(bc, ec, best_err), tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
+        best_err, best_sf, best_pk = (
+            tl.where(bc, ec, best_err),
+            tl.where(bc, sfc, best_sf),
+            tl.where(bc[:, :, None], pkc, best_pk),
+        )
         ec, sfc, pkc = _eval_mse_e4m3_u8(w_e, w_o, base_u8, 6, s_glob)
         bc = ec < best_err
         best_sf, best_pk = tl.where(bc, sfc, best_sf), tl.where(bc[:, :, None], pkc, best_pk)
@@ -467,7 +491,9 @@ def pack_nvfp4_weight_mse(
     if k_dim % 16 != 0:
         raise ValueError(f"NVFP4 packing requires K % 16 == 0, got K={k_dim}")
     if k_aug_tail < 0 or k_aug_tail % 64 != 0 or (k_aug_tail > 0 and k_dim % 64 != 0):
-        raise ValueError(f"NVFP4 W_aug requires K % 64 == 0 and k_aug_tail % 64 == 0, got K={k_dim}, tail={k_aug_tail}")
+        raise ValueError(
+            f"NVFP4 W_aug requires K % 64 == 0 and k_aug_tail % 64 == 0, got K={k_dim}, tail={k_aug_tail}"
+        )
     if n_aug_tail < 0 or n_aug_tail % 128 != 0 or (n_aug_tail > 0 and n_dim % 128 != 0):
         raise ValueError(
             f"NVFP4 W_bwd_aug requires N % 128 == 0 and n_aug_tail % 128 == 0, got N={n_dim}, tail={n_aug_tail}"
@@ -1060,9 +1086,7 @@ def _nvfp4_frobenius_energy_ratio(
         .float()
         * s_glob.float()
     )
-    lut_sq = torch.tensor(
-        [0.0, 0.25, 1.0, 2.25, 4.0, 9.0, 16.0, 36.0], device=weight_kn.device, dtype=torch.float32
-    )
+    lut_sq = torch.tensor([0.0, 0.25, 1.0, 2.25, 4.0, 9.0, 16.0, 36.0], device=weight_kn.device, dtype=torch.float32)
     w_nk = weight_kn.t()
     orig_sq = torch.zeros((), device=weight_kn.device, dtype=torch.float32)
     hat_sq = torch.zeros((), device=weight_kn.device, dtype=torch.float32)
@@ -1116,9 +1140,7 @@ def pack_nvfp4_fwd_weight(
     src_ver = _version_or_none(weight_nk)
     skey: _SlotKey = ("fwd", *_cache_key(weight_nk))
     slot = _get_or_init_slot(skey, w_kn, owner)
-    q_u8, scales, s_glob = pack_nvfp4_weight_mse(
-        w_kn, global_scale=slot.weight_global_scale, k_aug_tail=k_aug_tail
-    )
+    q_u8, scales, s_glob = pack_nvfp4_weight_mse(w_kn, global_scale=slot.weight_global_scale, k_aug_tail=k_aug_tail)
     s_glob = (s_glob * _nvfp4_frobenius_energy_ratio(w_kn, q_u8, scales, s_glob)).reshape(())
     q_data = q_u8.view(torch.float4_e2m1fn_x2) if hasattr(torch, "float4_e2m1fn_x2") else q_u8
     q_ver = _version_or_none(q_data)
@@ -1378,11 +1400,7 @@ def nvfp4_frozen_bwd_mm(
             or k_dim % 32 != 0
             or packed.n_dim % 16 != 0
         ):
-            mm_out = (
-                out
-                if (out is not None and tuple(out.shape) == (m_dim, int(weight_kn.shape[1])))
-                else None
-            )
+            mm_out = out if (out is not None and tuple(out.shape) == (m_dim, int(weight_kn.shape[1]))) else None
             return torch.mm(grad_out, weight_kn, out=mm_out)
         entry = packed
     else:
@@ -1502,15 +1520,15 @@ def _nvfp4_run_mm(
 
     slot = entry.slot
     k_total = k_dim + entry.k_aug_tail
-    out_q, out_sf, k_sf_pad = _allocate_nvfp4_activation(
-        m_dim, k_dim, entry.k_aug_tail, x_in.device, pack_tail=False
-    )
+    out_q, out_sf, k_sf_pad = _allocate_nvfp4_activation(m_dim, k_dim, entry.k_aug_tail, x_in.device, pack_tail=False)
     grid = (triton.cdiv(m_dim, 32), triton.cdiv(k_dim // 16, 4))
 
     capturing = torch.cuda.is_current_stream_capturing()
     if force_dynamic or (capturing and not slot.ring_initialized):
         if entry.k_aug_tail > 0:
-            raise ValueError("Dynamic NVFP4 quantization does not support augmented W_aug borders; warm delayed ring first.")
+            raise ValueError(
+                "Dynamic NVFP4 quantization does not support augmented W_aug borders; warm delayed ring first."
+            )
         s_glob_a = (x_in.abs().amax().float().clamp(min=1e-12) * (1.0 / (6.0 * 448.0))).reshape(())
         _quant_nvfp4_ptx_dyn_kernel[grid](
             x_in,
@@ -2019,9 +2037,7 @@ def quantize_nvfp4_delayed_with_tail(
         x_in = x_in.contiguous()
     m_dim, k_dim = int(x_in.shape[0]), int(x_in.shape[1])
     k_total = k_dim + entry.k_aug_tail
-    out_q, out_sf, k_sf_pad = _allocate_nvfp4_activation(
-        m_dim, k_dim, entry.k_aug_tail, x_in.device, pack_tail=True
-    )
+    out_q, out_sf, k_sf_pad = _allocate_nvfp4_activation(m_dim, k_dim, entry.k_aug_tail, x_in.device, pack_tail=True)
     slot = entry.slot
     capturing = torch.cuda.is_current_stream_capturing()
     if capturing and not slot.ring_initialized:
@@ -2139,10 +2155,7 @@ def _batched_pack_nvfp4_bwd_lora_b_kernel(
     g_tile = (col_off // 64) + pid_k
     g4 = tl.arange(0, 4)
     sf_idx = (
-        (m_tile[:, None] * (K_SF_PAD // 4) + g_tile) * 512
-        + m_in32[:, None] * 16
-        + m_quad[:, None] * 4
-        + g4[None, :]
+        (m_tile[:, None] * (K_SF_PAD // 4) + g_tile) * 512 + m_in32[:, None] * 16 + m_quad[:, None] * 4 + g4[None, :]
     )
     tl.store(sf_base + sf_idx, s_f8, mask=r_mask[:, None])
 

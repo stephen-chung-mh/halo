@@ -175,5 +175,6 @@ def test_resolve_fused_sft_entry_caches_unwrapping_and_respects_hooks(monkeypatc
     assert base_calls == 2
     assert unwrap_calls == 2
 
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

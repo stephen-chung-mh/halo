@@ -178,8 +178,7 @@ def test_fused_sft_head_skips_when_lora_targets_lm_head(monkeypatch) -> None:
     trainer, grads = _assert_fused_matches_eager(monkeypatch, peft_model, _batch(base.config.vocab_size, RAGGED))
     assert trainer._resolve_fused_sft_projected(peft_model) is None
     assert any(
-        "lm_head" in name and "lora_B" in name and g is not None and g.abs().sum() > 0
-        for name, g in grads.items()
+        "lm_head" in name and "lora_B" in name and g is not None and g.abs().sum() > 0 for name, g in grads.items()
     )
 
 

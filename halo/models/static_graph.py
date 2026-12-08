@@ -49,7 +49,11 @@ def contiguous_grad_slab_if_exact(shards: Sequence[torch.Tensor]) -> torch.Tenso
             continue
         if s0 is views[0] and all(s is v for s, v in zip(shards, views, strict=True)):
             return slab.slab
-        if id(s0) in slab._view_ids and len({id(s) for s in shards}) == n and all(id(s) in slab._view_ids for s in shards):
+        if (
+            id(s0) in slab._view_ids
+            and len({id(s) for s in shards}) == n
+            and all(id(s) in slab._view_ids for s in shards)
+        ):
             return slab.slab
     return None
 
@@ -222,7 +226,15 @@ class StaticCompiledDecoderGraph:
             tuple[torch.Tensor, list],
         ],
         run_bwd_layers: Callable[
-            [torch.Tensor, list, torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.cuda.Stream | None, str],
+            [
+                torch.Tensor,
+                list,
+                torch.Tensor | None,
+                torch.Tensor | None,
+                torch.Tensor,
+                torch.cuda.Stream | None,
+                str,
+            ],
             torch.Tensor | None,
         ],
     ) -> None:
@@ -334,14 +346,16 @@ class StaticCompiledDecoderGraph:
             self.grad_slab.attach_and_zero()
             g_fwd = torch.cuda.CUDAGraph()
             g_bwd = torch.cuda.CUDAGraph()
-            with capture_nvfp4_graph_slots(device) as fwd_phase_table, torch.cuda.graph(
-                g_fwd, pool=self._pool, capture_error_mode="thread_local"
+            with (
+                capture_nvfp4_graph_slots(device) as fwd_phase_table,
+                torch.cuda.graph(g_fwd, pool=self._pool, capture_error_mode="thread_local"),
             ):
                 h_out, saves_cap = run_fwd_layers(
                     self.static_x, self.static_cos, self.static_sin, self.static_seeds_dev
                 )
-            with capture_nvfp4_graph_slots(device) as phase_table, torch.cuda.graph(
-                g_bwd, pool=self._pool, capture_error_mode="thread_local"
+            with (
+                capture_nvfp4_graph_slots(device) as phase_table,
+                torch.cuda.graph(g_bwd, pool=self._pool, capture_error_mode="thread_local"),
             ):
                 dx_in = run_bwd_layers(
                     self.static_dy,

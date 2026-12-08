@@ -261,7 +261,10 @@ def test_device_seed_tensor_parity_across_cpu_kernels():
 
 
 def test_contiguous_grad_slab_norm_matches_exact():
-    params = [nn.Parameter(torch.randn(5, 7, dtype=torch.bfloat16)), nn.Parameter(torch.randn(13, dtype=torch.bfloat16))]
+    params = [
+        nn.Parameter(torch.randn(5, 7, dtype=torch.bfloat16)),
+        nn.Parameter(torch.randn(13, dtype=torch.bfloat16)),
+    ]
     slab = StaticGradSlab(params)
     slab.attach_and_zero()
     params[0].grad.copy_(torch.randn_like(params[0]))
@@ -544,6 +547,7 @@ def test_frozen_weight_version_key_same_address_rebind_and_inference_mode():
         ki0 = frozen_weight_version_key(inf_w)
         ki1 = frozen_weight_version_key(inf_w)
     assert ki0 != ki1
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

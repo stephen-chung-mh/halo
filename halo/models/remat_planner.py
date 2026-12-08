@@ -521,9 +521,7 @@ def _prefix_liveness_workspace_bytes(
     ce_scratch = ce_rows * vocab_size * element_size + 2 * tokens * hidden_size * element_size
     attn_bwd_scratch = tokens * (5 * q_dim + 2 * kv_dim) * element_size
     # With in-place d_h2=d_y_down and deferred terminal x_mid, peak tiled MLP holds tile d_sw+d_gu plus 2 hidden slabs.
-    mlp_tile_scratch = (
-        min(tokens, tile_rows) * 3 * inter_dim * element_size + 2 * tokens * hidden_size * element_size
-    )
+    mlp_tile_scratch = min(tokens, tile_rows) * 3 * inter_dim * element_size + 2 * tokens * hidden_size * element_size
     return max(ce_scratch, attn_bwd_scratch, mlp_tile_scratch)
 
 

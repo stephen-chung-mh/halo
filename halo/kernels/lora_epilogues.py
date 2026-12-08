@@ -71,7 +71,6 @@ def _ensure_tma_allocator() -> None:
     triton.set_allocator(_tma_scratch_alloc)
 
 
-
 @triton.jit(do_not_specialize=["m_dim", "s_g", "s_u"])
 def _fused_lora_b_swiglu_fwd_kernel(
     gu_ptr,
@@ -116,11 +115,19 @@ def _fused_lora_b_swiglu_fwd_kernel(
     for k0 in range(0, rank_dim, BLOCK_K):
         rk = k0 + tl.arange(0, BLOCK_K)
         mask_k = rk < rank_dim
-        hg = tl.load(hg_ptr + rm[:, None] * stride_hgm + rk[None, :], mask=mask_m[:, None] & mask_k[None, :], other=0.0)
-        bg = tl.load(bg_ptr + rn[:, None] * stride_bgn + rk[None, :], mask=mask_n[:, None] & mask_k[None, :], other=0.0)
+        hg = tl.load(
+            hg_ptr + rm[:, None] * stride_hgm + rk[None, :], mask=mask_m[:, None] & mask_k[None, :], other=0.0
+        )
+        bg = tl.load(
+            bg_ptr + rn[:, None] * stride_bgn + rk[None, :], mask=mask_n[:, None] & mask_k[None, :], other=0.0
+        )
         acc_g = tl.dot(hg, tl.trans(bg), acc_g)
-        hu = tl.load(hu_ptr + rm[:, None] * stride_hum + rk[None, :], mask=mask_m[:, None] & mask_k[None, :], other=0.0)
-        bu = tl.load(bu_ptr + rn[:, None] * stride_bun + rk[None, :], mask=mask_n[:, None] & mask_k[None, :], other=0.0)
+        hu = tl.load(
+            hu_ptr + rm[:, None] * stride_hum + rk[None, :], mask=mask_m[:, None] & mask_k[None, :], other=0.0
+        )
+        bu = tl.load(
+            bu_ptr + rn[:, None] * stride_bun + rk[None, :], mask=mask_n[:, None] & mask_k[None, :], other=0.0
+        )
         acc_u = tl.dot(hu, tl.trans(bu), acc_u)
 
     g_ptrs = gu_ptr + rm[:, None] * stride_gum + rn[None, :]
@@ -224,7 +231,6 @@ def fused_lora_b_swiglu_fwd(
     return res
 
 
-
 # ---------------------------------------------------------------------------
 # 4. Zero-VRAM Stateless Counter-Keyed Dropout (Forward/Recompute/Backward Exact)
 # ---------------------------------------------------------------------------
@@ -294,9 +300,7 @@ def _stateless_dropout_2d_strided_kernel(
     mask = cols < width
     x = tl.load(src_ptr + row * stride_src + cols, mask=mask, other=0.0).to(tl.float32)
     seed_u32 = resolve_seed_u32(seed, seed_ptr, HAS_SEED_PTR)
-    keep = fmix32_pair_keep_row(
-        base_row + row, col0, width, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH
-    )
+    keep = fmix32_pair_keep_row(base_row + row, col0, width, seed_u32, thresh_u16.to(tl.uint32), BLOCK, EVEN_WIDTH)
     y = tl.where(keep, x * scale, 0.0)
     if ADD_TO_DST:
         y = tl.load(dst_ptr + row * stride_dst + cols, mask=mask, other=0.0).to(tl.float32) + y
@@ -1054,9 +1058,7 @@ def _fused_add_dropout_mm_kernel(
     dst_val = tl.load(dst_ptrs, mask=mask_mn, other=0.0).to(tl.float32)
     rm_u32 = (base_row + rm).to(tl.uint32)
     seed_u32 = resolve_seed_u32(drop_seed, seed_ptr, HAS_SEED_PTR)
-    keep = fmix32_pair_keep_2d(
-        rm_u32, col0, n_dim, seed_u32, thresh_u16.to(tl.uint32), BLOCK_N, EVEN_WIDTH
-    )
+    keep = fmix32_pair_keep_2d(rm_u32, col0, n_dim, seed_u32, thresh_u16.to(tl.uint32), BLOCK_N, EVEN_WIDTH)
     out = dst_val + tl.where(keep, acc * drop_scale, 0.0)
     tl.store(dst_ptrs, out.to(dst_ptr.dtype.element_ty), mask=mask_mn)
 
@@ -1245,8 +1247,6 @@ def fused_add_dropout_mm_(
         tmp = torch.mm(dh, a_mat)
     stateless_dropout_add_(dst, tmp, drop_p, seed, base_row=base_row)
     return dst
-
-
 
 
 def b128_int8_packed_row_bytes(inter: int) -> int:
@@ -1480,8 +1480,25 @@ def _fused_lora_b_swiglu_quant_b128_kernel(
 ):
     """Single-pass Hopper 3-in-1 ``LoRA-B_gu + SwiGLU + B128 INT8`` with zero BF16 ``gate_up`` writeback."""
     rm, mask_m, pid_n, rn, mask_mn, gf, uf = _lora_b_swiglu_128_step(
-        gu_ptr, sw_ptr, hg_ptr, bg_ptr, hu_ptr, bu_ptr, m_dim, inter_dim, rank_dim,
-        stride_gum, stride_swm, stride_hgm, stride_hum, stride_bgn, stride_bun, s_g, s_u, BLOCK_M, BLOCK_K,
+        gu_ptr,
+        sw_ptr,
+        hg_ptr,
+        bg_ptr,
+        hu_ptr,
+        bu_ptr,
+        m_dim,
+        inter_dim,
+        rank_dim,
+        stride_gum,
+        stride_swm,
+        stride_hgm,
+        stride_hum,
+        stride_bgn,
+        stride_bun,
+        s_g,
+        s_u,
+        BLOCK_M,
+        BLOCK_K,
     )
     sg = tl.maximum(tl.max(tl.abs(gf), axis=1) * (1.0 / 127.0), 1e-12)
     su = tl.maximum(tl.max(tl.abs(uf), axis=1) * (1.0 / 127.0), 1e-12)
@@ -1521,9 +1538,7 @@ def _fused_lora_b_swiglu_quant_impl(
     n_groups = inter // n_groups_div
     sw = torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype) if sw_out is None else sw_out
     packed = (
-        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8)
-        if packed_out is None
-        else packed_out
+        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8) if packed_out is None else packed_out
     )
     q_view, s_view = row_views_fn(packed, rows, inter, device=gate_up.device)
     if rows == 0:
@@ -1544,12 +1559,33 @@ def _fused_lora_b_swiglu_quant_impl(
         block_k = min(64, triton.next_power_of_2(r_g))
         grid = (triton.cdiv(rows, block_m), n_groups_128)
         kernel[grid](
-            gate_up, sw, q_view, s_view, h_g, b_g, h_u, b_u,
-            rows, inter, n_groups, r_g,
-            gate_up.stride(0), sw.stride(0), q_view.stride(0), s_view.stride(0),
-            h_g.stride(0), h_u.stride(0), b_g.stride(0), b_u.stride(0),
-            float(s_g), float(s_u),
-            BLOCK_M=block_m, BLOCK_K=block_k, num_warps=num_warps, num_stages=num_stages, maxnreg=128,
+            gate_up,
+            sw,
+            q_view,
+            s_view,
+            h_g,
+            b_g,
+            h_u,
+            b_u,
+            rows,
+            inter,
+            n_groups,
+            r_g,
+            gate_up.stride(0),
+            sw.stride(0),
+            q_view.stride(0),
+            s_view.stride(0),
+            h_g.stride(0),
+            h_u.stride(0),
+            b_g.stride(0),
+            b_u.stride(0),
+            float(s_g),
+            float(s_u),
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
+            num_warps=num_warps,
+            num_stages=num_stages,
+            maxnreg=128,
         )
         return sw, packed
     gu_eff = gate_up.clone()
@@ -1578,12 +1614,22 @@ def fused_lora_b_swiglu_quant_b128(
 
     Caps Hopper ``num_warps=8`` register usage at ``maxnreg=128`` (2 CTAs/SM) to avoid the 130-reg occupancy cliff."""
     return _fused_lora_b_swiglu_quant_impl(
-        gate_up, h_g, b_g, s_g, h_u, b_u, s_u,
-        sw_out=sw_out, packed_out=packed_out,
-        row_bytes_fn=b128_int8_packed_row_bytes, row_views_fn=_b128_row_views,
-        n_groups_div=_B128_GROUP, kernel=_fused_lora_b_swiglu_quant_b128_kernel,
+        gate_up,
+        h_g,
+        b_g,
+        s_g,
+        h_u,
+        b_u,
+        s_u,
+        sw_out=sw_out,
+        packed_out=packed_out,
+        row_bytes_fn=b128_int8_packed_row_bytes,
+        row_views_fn=_b128_row_views,
+        n_groups_div=_B128_GROUP,
+        kernel=_fused_lora_b_swiglu_quant_b128_kernel,
         fallback_fn=fused_glu_fwd_and_quant_b128,
     )
+
 
 def fused_glu_fwd_and_quant_b128(
     gate_up: torch.Tensor,
@@ -1601,9 +1647,7 @@ def fused_glu_fwd_and_quant_b128(
     n_groups = inter // _B128_GROUP
     sw = torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype) if sw_out is None else sw_out
     packed = (
-        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8)
-        if packed_out is None
-        else packed_out
+        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8) if packed_out is None else packed_out
     )
     q_view, s_view = _b128_row_views(packed, rows, inter, device=gate_up.device)
     if rows == 0:
@@ -1672,7 +1716,12 @@ def _prepare_packed_swiglu_bwd(
     q_view, s_view = row_views_fn(packed, rows, inter, device=d_swiglu.device)
     if out is not None:
         bad_layout = (not out.is_contiguous()) if require_contiguous_out else (out.stride(1) != 1)
-        if out.shape != (rows, 2 * inter) or out.dtype != d_swiglu.dtype or out.device != d_swiglu.device or bad_layout:
+        if (
+            out.shape != (rows, 2 * inter)
+            or out.dtype != d_swiglu.dtype
+            or out.device != d_swiglu.device
+            or bad_layout
+        ):
             raise ValueError(
                 f"out must be a row-major {(rows, 2 * inter)} {d_swiglu.dtype} tensor on {d_swiglu.device}, "
                 f"got shape={tuple(out.shape)} dtype={out.dtype} device={out.device} stride={out.stride()}"
@@ -1692,9 +1741,7 @@ def _prepare_packed_swiglu_bwd(
         and inter % _B128_GROUP == 0
         and d_swiglu.dtype in (torch.bfloat16, torch.float16)
     ):
-        raise ValueError(
-            "nvfp4_plan requires CUDA bf16/fp16 with 16-aligned rows >= 16 and 128-aligned inter >= 128"
-        )
+        raise ValueError("nvfp4_plan requires CUDA bf16/fp16 with 16-aligned rows >= 16 and 128-aligned inter >= 128")
     return rows, inter, q_view, s_view, d_gate_up, False
 
 
@@ -1744,10 +1791,14 @@ def fused_b128_swiglu_packed_bwd_with_out(
     When ``row_amax_out`` (``int32[T]``) is provided, populates per-row ``absmax(d_gate_up)`` bit-cast to ``int32``.
     When ``nvfp4_plan`` is provided on Blackwell CUDA, emits ``SWIZZLE_32_4_4`` NVFP4 ``d_gate_up`` from registers."""
     rows, inter, q_view, s_view, d_gate_up, is_empty = _prepare_packed_swiglu_bwd(
-        packed, d_swiglu,
+        packed,
+        d_swiglu,
         expected_bytes=b128_int8_packed_tile_bytes(d_swiglu.shape[0], d_swiglu.shape[1]),
-        row_views_fn=_b128_row_views, row_amax_out=row_amax_out, nvfp4_plan=nvfp4_plan,
-        out=out, require_contiguous_out=False,
+        row_views_fn=_b128_row_views,
+        row_amax_out=row_amax_out,
+        nvfp4_plan=nvfp4_plan,
+        out=out,
+        require_contiguous_out=False,
     )
     if is_empty:
         return d_gate_up
@@ -1761,12 +1812,28 @@ def fused_b128_swiglu_packed_bwd_with_out(
         amax_arg = row_amax_out if emit_amax else s_view
         grid = (rows, triton.cdiv(n_groups, _B128_GROUPS_PER_CTA))
         _b128_swiglu_bwd_with_out_kernel[grid](
-            q_view, s_view, d_swiglu, d_gate_up, amax_arg, seed_ptr,
-            q_view.stride(0), s_view.stride(0), d_swiglu.stride(0), d_gate_up.stride(0),
-            inter, n_groups, int(base_row), drop_threshold_u16(drop_p),
-            float(1.0 / (1.0 - drop_p)) if has_drop else 1.0, seed_i,
-            HAS_SEED_PTR=has_seed_ptr, WRITE_SWIGLU_INPLACE=write_swiglu_inplace, HAS_DROPOUT=has_drop,
-            GROUPS_PER_CTA=_B128_GROUPS_PER_CTA, EMIT_ROW_AMAX=emit_amax, num_warps=4,
+            q_view,
+            s_view,
+            d_swiglu,
+            d_gate_up,
+            amax_arg,
+            seed_ptr,
+            q_view.stride(0),
+            s_view.stride(0),
+            d_swiglu.stride(0),
+            d_gate_up.stride(0),
+            inter,
+            n_groups,
+            int(base_row),
+            drop_threshold_u16(drop_p),
+            float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
+            WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
+            HAS_DROPOUT=has_drop,
+            GROUPS_PER_CTA=_B128_GROUPS_PER_CTA,
+            EMIT_ROW_AMAX=emit_amax,
+            num_warps=4,
         )
         if nvfp4_plan is not None:
             quantize_nvfp4_prefix(d_gate_up, nvfp4_plan, clear_ring=True)
@@ -1778,9 +1845,18 @@ def fused_b128_swiglu_packed_bwd_with_out(
         rows, inter
     )
     return _cpu_packed_swiglu_bwd_finish(
-        g, u, d_swiglu, d_gate_up, write_swiglu_inplace=write_swiglu_inplace,
-        has_drop=has_drop, drop_p=drop_p, drop_seed=drop_seed, base_row=base_row, row_amax_out=row_amax_out,
+        g,
+        u,
+        d_swiglu,
+        d_gate_up,
+        write_swiglu_inplace=write_swiglu_inplace,
+        has_drop=has_drop,
+        drop_p=drop_p,
+        drop_seed=drop_seed,
+        base_row=base_row,
+        row_amax_out=row_amax_out,
     )
+
 
 def b32_int4_packed_row_bytes(inter: int) -> int:
     """Exact byte width of one row in a Block-32 symmetric INT4 ([-7..+7], fp16 scale) packed ``[gate | up]`` tile."""
@@ -1963,6 +2039,7 @@ def _fused_lora_b_swiglu_quant_b32_int4_kernel(
         q_out_ptr + rm[:, None] * stride_qm + (inter_dim // 2) + pk_c[None, :], qu_lo | (qu_hi << 4), mask=pk_mask
     )
     tl.store(s_out_ptr + rm[:, None] * stride_sm + n_groups_32 + sc_c[None, :], su_h, mask=sc_mask)
+
 
 @triton.jit
 def _nvfp4_emit_eo_3d(
@@ -2178,22 +2255,70 @@ def _b32_int4_swiglu_bwd_nvfp4_eo_kernel(
         row = row_blk * BLOCK_M + r_i
         if row < rows:
             dge_dt, dgo_dt, due_dt, duo_dt, silue, siluo, ue, uo = _b32_int4_swiglu_bwd_eo_core(
-                q_ptr, s_ptr, dy_u32_ptr, dgu_u32_ptr, row, stride_q, stride_s, stride_dy_u32, stride_dgu_u32,
-                half_inter, n_groups_32, sc_offs, sc_mask, pair_idx, pair_mask, IS_BF16,
+                q_ptr,
+                s_ptr,
+                dy_u32_ptr,
+                dgu_u32_ptr,
+                row,
+                stride_q,
+                stride_s,
+                stride_dy_u32,
+                stride_dgu_u32,
+                half_inter,
+                n_groups_32,
+                sc_offs,
+                sc_mask,
+                pair_idx,
+                pair_mask,
+                IS_BF16,
             )
             mg = _nvfp4_emit_eo_3d(
-                tl.where(pair_mask, dge_dt.to(tl.float32), 0.0), tl.where(pair_mask, dgo_dt.to(tl.float32), 0.0),
-                row, col0, inter_dim, total_k, out_q_ptr, out_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, N_SC,
+                tl.where(pair_mask, dge_dt.to(tl.float32), 0.0),
+                tl.where(pair_mask, dgo_dt.to(tl.float32), 0.0),
+                row,
+                col0,
+                inter_dim,
+                total_k,
+                out_q_ptr,
+                out_sf_ptr,
+                s_glob,
+                inv_s_glob,
+                K_SF_PAD,
+                N_SC,
             )
             mu = _nvfp4_emit_eo_3d(
-                tl.where(pair_mask, due_dt.to(tl.float32), 0.0), tl.where(pair_mask, duo_dt.to(tl.float32), 0.0),
-                row, inter_dim + col0, total_k, total_k, out_q_ptr, out_sf_ptr, s_glob, inv_s_glob, K_SF_PAD, N_SC,
+                tl.where(pair_mask, due_dt.to(tl.float32), 0.0),
+                tl.where(pair_mask, duo_dt.to(tl.float32), 0.0),
+                row,
+                inter_dim + col0,
+                total_k,
+                total_k,
+                out_q_ptr,
+                out_sf_ptr,
+                s_glob,
+                inv_s_glob,
+                K_SF_PAD,
+                N_SC,
             )
             cta_max = tl.maximum(cta_max, tl.maximum(mg, mu))
             if WRITE_SWIGLU_INPLACE:
                 _eo_write_swiglu_inplace(
-                    dy_u32_ptr, row, stride_dy_u32, base_row, half_inter, pair_idx, pair_mask,
-                    silue, siluo, ue, uo, seed_u32, t16, drop_scale, HAS_DROPOUT, IS_BF16,
+                    dy_u32_ptr,
+                    row,
+                    stride_dy_u32,
+                    base_row,
+                    half_inter,
+                    pair_idx,
+                    pair_mask,
+                    silue,
+                    siluo,
+                    ue,
+                    uo,
+                    seed_u32,
+                    t16,
+                    drop_scale,
+                    HAS_DROPOUT,
+                    IS_BF16,
                 )
 
     cta_max_safe = tl.where((cta_max == cta_max) & (cta_max < 1e30), cta_max, 0.0)
@@ -2250,8 +2375,22 @@ def _b32_int4_swiglu_bwd_with_out_eo_kernel(
         row = row_blk * BLOCK_M + r_i
         if row < rows:
             dge_dt, dgo_dt, due_dt, duo_dt, silue, siluo, ue, uo = _b32_int4_swiglu_bwd_eo_core(
-                q_ptr, s_ptr, dy_u32_ptr, dgu_u32_ptr, row, stride_q, stride_s, stride_dy_u32, stride_dgu_u32,
-                half_inter, n_groups_32, sc_offs, sc_mask, pair_idx, pair_mask, IS_BF16,
+                q_ptr,
+                s_ptr,
+                dy_u32_ptr,
+                dgu_u32_ptr,
+                row,
+                stride_q,
+                stride_s,
+                stride_dy_u32,
+                stride_dgu_u32,
+                half_inter,
+                n_groups_32,
+                sc_offs,
+                sc_mask,
+                pair_idx,
+                pair_mask,
+                IS_BF16,
             )
             if EMIT_ROW_AMAX:
                 m_elem = tl.maximum(
@@ -2263,8 +2402,22 @@ def _b32_int4_swiglu_bwd_with_out_eo_kernel(
                     tl.atomic_max(row_amax_ptr + row, bmax_i32)
             if WRITE_SWIGLU_INPLACE:
                 _eo_write_swiglu_inplace(
-                    dy_u32_ptr, row, stride_dy_u32, base_row, half_inter, pair_idx, pair_mask,
-                    silue, siluo, ue, uo, seed_u32, t16, drop_scale, HAS_DROPOUT, IS_BF16,
+                    dy_u32_ptr,
+                    row,
+                    stride_dy_u32,
+                    base_row,
+                    half_inter,
+                    pair_idx,
+                    pair_mask,
+                    silue,
+                    siluo,
+                    ue,
+                    uo,
+                    seed_u32,
+                    t16,
+                    drop_scale,
+                    HAS_DROPOUT,
+                    IS_BF16,
                 )
 
 
@@ -2282,13 +2435,25 @@ def fused_lora_b_swiglu_quant_b32_int4(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute ``SwiGLU(gate_up + LoRA-B)`` and row-packed Block-32 INT4 tile in one pass (no ``gate_up`` writeback)."""
     return _fused_lora_b_swiglu_quant_impl(
-        gate_up, h_g, b_g, s_g, h_u, b_u, s_u,
-        sw_out=sw_out, packed_out=packed_out,
-        row_bytes_fn=b32_int4_packed_row_bytes, row_views_fn=_b32_int4_row_views,
-        n_groups_div=_B32_INT4_GROUP, kernel=_fused_lora_b_swiglu_quant_b32_int4_kernel,
+        gate_up,
+        h_g,
+        b_g,
+        s_g,
+        h_u,
+        b_u,
+        s_u,
+        sw_out=sw_out,
+        packed_out=packed_out,
+        row_bytes_fn=b32_int4_packed_row_bytes,
+        row_views_fn=_b32_int4_row_views,
+        n_groups_div=_B32_INT4_GROUP,
+        kernel=_fused_lora_b_swiglu_quant_b32_int4_kernel,
         fallback_fn=fused_glu_fwd_and_quant_b32_int4,
-        block_m=32, num_warps=4, num_stages=2,
+        block_m=32,
+        num_warps=4,
+        num_stages=2,
     )
+
 
 def fused_glu_fwd_and_quant_b32_int4(
     gate_up: torch.Tensor,
@@ -2305,9 +2470,7 @@ def fused_glu_fwd_and_quant_b32_int4(
     n_groups_32 = inter // _B32_INT4_GROUP
     sw = torch.empty((rows, inter), device=gate_up.device, dtype=gate_up.dtype) if sw_out is None else sw_out
     packed = (
-        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8)
-        if packed_out is None
-        else packed_out
+        torch.empty((rows, row_bytes), device=gate_up.device, dtype=torch.uint8) if packed_out is None else packed_out
     )
     q_view, s_view = _b32_int4_row_views(packed, rows, inter, device=gate_up.device)
     if rows == 0:
@@ -2378,10 +2541,14 @@ def fused_b32_int4_swiglu_packed_bwd_with_out(
     even/odd-paired ``(N_SC, 2, 8)`` kernel, optionally overwriting ``d_swiglu`` in place with recomputed
     ``silu(gate) * up`` and emitting Blackwell ``SWIZZLE_32_4_4`` NVFP4 or Hopper ``row_amax_out``."""
     rows, inter, q_view, s_view, d_gate_up, is_empty = _prepare_packed_swiglu_bwd(
-        packed, d_swiglu,
+        packed,
+        d_swiglu,
         expected_bytes=b32_int4_packed_tile_bytes(d_swiglu.shape[0], d_swiglu.shape[1]),
-        row_views_fn=_b32_int4_row_views, row_amax_out=row_amax_out, nvfp4_plan=nvfp4_plan,
-        out=out, require_contiguous_out=True,
+        row_views_fn=_b32_int4_row_views,
+        row_amax_out=row_amax_out,
+        nvfp4_plan=nvfp4_plan,
+        out=out,
+        require_contiguous_out=True,
     )
     if is_empty:
         return d_gate_up
@@ -2403,14 +2570,37 @@ def fused_b32_int4_swiglu_packed_bwd_with_out(
         grid = (triton.cdiv(n_groups_128, _B32_INT4_GROUPS_128_PER_CTA), triton.cdiv(rows, block_m))
         if nvfp4_plan is not None:
             _b32_int4_swiglu_bwd_nvfp4_eo_kernel[grid](
-                q_view, s_view, dy_u32, dgu_u32,
-                nvfp4_plan.out_q, nvfp4_plan.out_sf, nvfp4_plan.ring, nvfp4_plan.s_glob_buf, nvfp4_plan.step_ptr,
-                seed_ptr, rows, q_view.stride(0), s_view.stride(0), dy_u32.stride(0), dgu_u32.stride(0),
-                inter, n_groups_32, int(base_row), drop_threshold_u16(drop_p) if has_drop else 0,
-                float(1.0 / (1.0 - drop_p)) if has_drop else 1.0, seed_i,
-                HAS_SEED_PTR=has_seed_ptr, WRITE_SWIGLU_INPLACE=write_swiglu_inplace, HAS_DROPOUT=has_drop,
-                IS_BF16=is_bf16, GROUPS_128_PER_CTA=_B32_INT4_GROUPS_128_PER_CTA, BLOCK_M=block_m,
-                HEADROOM=nvfp4_plan.headroom, K_SF_PAD=nvfp4_plan.k_sf_pad, num_warps=2, maxnreg=64,
+                q_view,
+                s_view,
+                dy_u32,
+                dgu_u32,
+                nvfp4_plan.out_q,
+                nvfp4_plan.out_sf,
+                nvfp4_plan.ring,
+                nvfp4_plan.s_glob_buf,
+                nvfp4_plan.step_ptr,
+                seed_ptr,
+                rows,
+                q_view.stride(0),
+                s_view.stride(0),
+                dy_u32.stride(0),
+                dgu_u32.stride(0),
+                inter,
+                n_groups_32,
+                int(base_row),
+                drop_threshold_u16(drop_p) if has_drop else 0,
+                float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+                seed_i,
+                HAS_SEED_PTR=has_seed_ptr,
+                WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
+                HAS_DROPOUT=has_drop,
+                IS_BF16=is_bf16,
+                GROUPS_128_PER_CTA=_B32_INT4_GROUPS_128_PER_CTA,
+                BLOCK_M=block_m,
+                HEADROOM=nvfp4_plan.headroom,
+                K_SF_PAD=nvfp4_plan.k_sf_pad,
+                num_warps=2,
+                maxnreg=64,
             )
             return d_gate_up
         emit_amax = row_amax_out is not None
@@ -2426,13 +2616,32 @@ def fused_b32_int4_swiglu_packed_bwd_with_out(
             bwd_grid = grid
             bwd_extra = {"maxnreg": 64}
         _b32_int4_swiglu_bwd_with_out_eo_kernel[bwd_grid](
-            q_view, s_view, dy_u32, dgu_u32, amax_arg, seed_ptr, rows,
-            q_view.stride(0), s_view.stride(0), dy_u32.stride(0), dgu_u32.stride(0),
-            inter, n_groups_32, int(base_row), drop_threshold_u16(drop_p) if has_drop else 0,
-            float(1.0 / (1.0 - drop_p)) if has_drop else 1.0, seed_i,
-            HAS_SEED_PTR=has_seed_ptr, WRITE_SWIGLU_INPLACE=write_swiglu_inplace, HAS_DROPOUT=has_drop,
-            IS_BF16=is_bf16, GROUPS_128_PER_CTA=bwd_groups, BLOCK_M=bwd_bm,
-            EMIT_ROW_AMAX=emit_amax, num_warps=bwd_warps, **bwd_extra,
+            q_view,
+            s_view,
+            dy_u32,
+            dgu_u32,
+            amax_arg,
+            seed_ptr,
+            rows,
+            q_view.stride(0),
+            s_view.stride(0),
+            dy_u32.stride(0),
+            dgu_u32.stride(0),
+            inter,
+            n_groups_32,
+            int(base_row),
+            drop_threshold_u16(drop_p) if has_drop else 0,
+            float(1.0 / (1.0 - drop_p)) if has_drop else 1.0,
+            seed_i,
+            HAS_SEED_PTR=has_seed_ptr,
+            WRITE_SWIGLU_INPLACE=write_swiglu_inplace,
+            HAS_DROPOUT=has_drop,
+            IS_BF16=is_bf16,
+            GROUPS_128_PER_CTA=bwd_groups,
+            BLOCK_M=bwd_bm,
+            EMIT_ROW_AMAX=emit_amax,
+            num_warps=bwd_warps,
+            **bwd_extra,
         )
         return d_gate_up
     if nvfp4_plan is not None:
@@ -2448,8 +2657,16 @@ def fused_b32_int4_swiglu_packed_bwd_with_out(
     g = (qg.float() * s_view[:, :n_groups_32].float().unsqueeze(-1)).view(rows, inter)
     u = (qu.float() * s_view[:, n_groups_32:].float().unsqueeze(-1)).view(rows, inter)
     return _cpu_packed_swiglu_bwd_finish(
-        g, u, d_swiglu, d_gate_up, write_swiglu_inplace=write_swiglu_inplace,
-        has_drop=has_drop, drop_p=drop_p, drop_seed=drop_seed, base_row=base_row, row_amax_out=row_amax_out,
+        g,
+        u,
+        d_swiglu,
+        d_gate_up,
+        write_swiglu_inplace=write_swiglu_inplace,
+        has_drop=has_drop,
+        drop_p=drop_p,
+        drop_seed=drop_seed,
+        base_row=base_row,
+        row_amax_out=row_amax_out,
     )
 
 

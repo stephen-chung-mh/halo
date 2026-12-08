@@ -209,9 +209,11 @@ def test_fused_o_dx_sigmoid_gate_dao_cpu_fallback_parity() -> None:
             dg_ref, attn_out, gate_pre, d_gate_ref, recompute_gated_inplace=True, drop_p=drop_p, drop_seed=12345
         )
         init_dao = torch.randn((rank, q_dim), dtype=torch.bfloat16)
-        dao_ref = (init_dao + torch.mm(d_h_o.float().t(), dg_ref.float()).to(torch.bfloat16)) if accum else torch.mm(
-            d_h_o.float().t(), dg_ref.float()
-        ).to(torch.bfloat16)
+        dao_ref = (
+            (init_dao + torch.mm(d_h_o.float().t(), dg_ref.float()).to(torch.bfloat16))
+            if accum
+            else torch.mm(d_h_o.float().t(), dg_ref.float()).to(torch.bfloat16)
+        )
 
         d_gate_got = torch.empty_like(d_gated)
         dao_got = init_dao.clone()

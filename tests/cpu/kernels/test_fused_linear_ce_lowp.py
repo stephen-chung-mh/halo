@@ -99,7 +99,9 @@ def test_online_top2_scaled_gradient_monoid_matches_exact_row_amax():
     targets[0] = 5
     targets[1] = 130
 
-    _, hat_dz, _, _, _ = _two_spike_decomposition_ref(raw, torch.eye(vocab)[:, :4], targets, logit_scale=l_scale, softcap=s_cap)
+    _, hat_dz, _, _, _ = _two_spike_decomposition_ref(
+        raw, torch.eye(vocab)[:, :4], targets, logit_scale=l_scale, softcap=s_cap
+    )
     exact_row_amax = hat_dz.abs().amax(dim=-1)
 
     t_all = torch.tanh((raw * l_scale) / s_cap)
@@ -209,9 +211,7 @@ def test_sandwich_bwd_recompute_x_mid_cpu_exact():
     x_mid, _, r_post, r_pre = fused_post_norm_res_pre_norm_fwd(x_in, y_o, w_post, 1e-6, w_pre, 1e-6)
 
     dx_ref, dy_ref = fused_sandwich_bwd(dh2, dx_res, x_mid, y_o, w_pre, r_pre, w_post, r_post)
-    dx_rc, dy_rc = fused_sandwich_bwd(
-        dh2, dx_res, x_in, y_o, w_pre, r_pre, w_post, r_post, recompute_x_mid=True
-    )
+    dx_rc, dy_rc = fused_sandwich_bwd(dh2, dx_res, x_in, y_o, w_pre, r_pre, w_post, r_post, recompute_x_mid=True)
     assert torch.equal(dx_rc, dx_ref)
     assert torch.equal(dy_rc, dy_ref)
     with pytest.raises(ValueError, match="recompute_x_mid"):

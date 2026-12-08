@@ -314,8 +314,10 @@ def resolve_precision_plan(
     auto_eligible = single_gpu and (tokens is None or tokens >= min_m)
     sm90_oproj_max_tok = env_int("HALO_SM90_OPROJ_BF16_MAX_TOKENS", SM90_SHORT_AUTO_MAX_TOKENS)
     sticky_full_fp8_no_bf16 = (
-        existing_fp8_pack_mode == "all" and not existing_bf16_fwd_roles
-    ) or existing_mxfp8_pack_mode == "all" or has_existing_mxfp8_pack
+        (existing_fp8_pack_mode == "all" and not existing_bf16_fwd_roles)
+        or existing_mxfp8_pack_mode == "all"
+        or has_existing_mxfp8_pack
+    )
     sm90_oproj_bf16_active = bool(
         sm_cap[0] == 9
         and req_fp8 == "auto"

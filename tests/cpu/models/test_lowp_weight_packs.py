@@ -68,7 +68,13 @@ def test_w_aug_slot_tail_alignment_and_bounds():
 
 
 def test_pack_metadata_and_sticky_inspectors():
-    p1 = LayerLowpPack(mode="all", backend="mxfp8", sub_backends=("mxfp8", "mxfp8", "mxfp8", "mxfp8"), nvfp4_fwd_mode="mlp_prefix", nvfp4_w_bwd_aug=True)
+    p1 = LayerLowpPack(
+        mode="all",
+        backend="mxfp8",
+        sub_backends=("mxfp8", "mxfp8", "mxfp8", "mxfp8"),
+        nvfp4_fwd_mode="mlp_prefix",
+        nvfp4_w_bwd_aug=True,
+    )
     p2 = LayerLowpPack(mode="all", backend="deepgemm", sub_backends=("deepgemm", "deepgemm", "deepgemm", "deepgemm"))
     assert p2.pack_gen > p1.pack_gen
     assert p1.graph_token is not p2.graph_token

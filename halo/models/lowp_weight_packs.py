@@ -319,8 +319,7 @@ def sync_w_aug_packs(
     if not bindings:
         return
     if not any(
-        b.fp8 is not None and (b.fp8.mxfp8_w_aug or b.fp8.nvfp4_w_aug or b.fp8.nvfp4_w_bwd_aug)
-        for b in bindings
+        b.fp8 is not None and (b.fp8.mxfp8_w_aug or b.fp8.nvfp4_w_aug or b.fp8.nvfp4_w_bwd_aug) for b in bindings
     ):
         return
     b0, b_last = bindings[0], bindings[-1]
@@ -454,13 +453,23 @@ def sync_w_aug_packs(
             _add_mxfp8(fp8.gu, ((inter, b.lora_g, lc.b_g, 0, 0), (inter, b.lora_u, lc.b_u, inter, r_g)))
         if fp8.nvfp4_fwd_gu is not None and fp8.nvfp4_fwd_gu.k_aug_tail > 0:
             _add_nvfp4_fwd(fp8.nvfp4_fwd_gu, ((inter, b.lora_g, lc.b_g, 0, 0), (inter, b.lora_u, lc.b_u, inter, r_g)))
-        if fp8.down is not None and fp8.down.k_aug_tail > 0 and fp8.down.data_nt is not None and fp8.down.sf_nt is not None:
+        if (
+            fp8.down is not None
+            and fp8.down.k_aug_tail > 0
+            and fp8.down.data_nt is not None
+            and fp8.down.sf_nt is not None
+        ):
             _add_mxfp8(fp8.down, ((fp8.down.n, b.lora_d, lc.b_d, 0, 0),))
         if fp8.nvfp4_fwd_down is not None and fp8.nvfp4_fwd_down.k_aug_tail > 0:
             _add_nvfp4_fwd(fp8.nvfp4_fwd_down, ((fp8.nvfp4_fwd_down.n_dim, b.lora_d, lc.b_d, 0, 0),))
         if fp8.o is not None and fp8.o.k_aug_tail > 0 and fp8.o.data_nt is not None and fp8.o.sf_nt is not None:
             _add_mxfp8(fp8.o, ((fp8.o.n, b.lora_o, lc.b_o, 0, 0),))
-        if fp8.qkvg is not None and fp8.qkvg.k_aug_tail > 0 and fp8.qkvg.data_nt is not None and fp8.qkvg.sf_nt is not None:
+        if (
+            fp8.qkvg is not None
+            and fp8.qkvg.k_aug_tail > 0
+            and fp8.qkvg.data_nt is not None
+            and fp8.qkvg.sf_nt is not None
+        ):
             _add_mxfp8(
                 fp8.qkvg,
                 (
@@ -474,7 +483,10 @@ def sync_w_aug_packs(
                 nf = fp8.nvfp4_gu
                 _add_nvfp4_bwd(
                     nf,
-                    ((inter, b.lora_g, lc.b_g, nf.n_base_dim, 0), (inter, b.lora_u, lc.b_u, nf.n_base_dim + r_g, inter)),
+                    (
+                        (inter, b.lora_g, lc.b_g, nf.n_base_dim, 0),
+                        (inter, b.lora_u, lc.b_u, nf.n_base_dim + r_g, inter),
+                    ),
                 )
             if fp8.nvfp4_down is not None and fp8.nvfp4_down.n_aug_tail > 0:
                 nf = fp8.nvfp4_down
@@ -906,7 +918,12 @@ def attach_frozen_lowp_packs(
                 pack = cached[1]
                 if not offload_base:
                     bound_hit = getattr(layer, BOUND_ATTR, None)
-                    if bound_hit is not None and bound_hit[0] == id(binding) and bound_hit[1] == vkey and bound_hit[4] is False:
+                    if (
+                        bound_hit is not None
+                        and bound_hit[0] == id(binding)
+                        and bound_hit[1] == vkey
+                        and bound_hit[4] is False
+                    ):
                         if reconstruct_bwd:
                             for wf in (pack.qkvg, pack.o, pack.gu, pack.down):
                                 if wf is not None:
@@ -934,9 +951,7 @@ def attach_frozen_lowp_packs(
                     else None
                 )
                 nvfp4_fwd_down = (
-                    pack_nvfp4_fwd_weight(binding.w_down, k_aug_tail=nvfp4_aug_tails[1])
-                    if fwd_nvfp4_down_on
-                    else None
+                    pack_nvfp4_fwd_weight(binding.w_down, k_aug_tail=nvfp4_aug_tails[1]) if fwd_nvfp4_down_on else None
                 )
                 need_fp8_qkvg_fwd = need_fwd and ("qkvg" not in bf16_fwd_roles)
                 need_fp8_o_fwd = need_fwd and ("o" not in bf16_fwd_roles)

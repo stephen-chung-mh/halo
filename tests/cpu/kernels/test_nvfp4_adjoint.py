@@ -245,8 +245,12 @@ def test_quantize_nvfp4_prefix_and_gate_bwd_guards():
     gate_pre = torch.randn(8, 64, dtype=torch.bfloat16)
     dg_dest = torch.empty_like(d_gated)
     d1, d2 = d_gated.clone(), d_gated.clone()
-    da_full = fused_attn_sigmoid_gate_bwd(d1, attn_out, gate_pre, dg_dest, recompute_gated_inplace=True, drop_p=0.1, drop_seed=3)
-    da_nodg = fused_attn_sigmoid_gate_bwd(d2, attn_out, gate_pre, None, recompute_gated_inplace=True, drop_p=0.1, drop_seed=3)
+    da_full = fused_attn_sigmoid_gate_bwd(
+        d1, attn_out, gate_pre, dg_dest, recompute_gated_inplace=True, drop_p=0.1, drop_seed=3
+    )
+    da_nodg = fused_attn_sigmoid_gate_bwd(
+        d2, attn_out, gate_pre, None, recompute_gated_inplace=True, drop_p=0.1, drop_seed=3
+    )
     assert torch.equal(da_nodg, da_full)
     assert torch.equal(d2, d1)
     with pytest.raises(ValueError, match="nvfp4_plan gate backward"):
@@ -330,16 +334,56 @@ def test_nvfp4_fwd_mode_prefix_and_guards():
     try:
         mg.nvfp4_fwd_enabled = lambda _dev: True
         with env_pinned("HALO_NVFP4_FROZEN_FWD", "mlp_prefix"):
-            assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=512, device=torch.device("cpu")) == "off"
-            assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=1000, device=torch.device("cpu")) == "off"
-            assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=1024, device=torch.device("cpu")) == "mlp_prefix"
-            assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=4096, device=torch.device("cpu")) == "mlp_prefix"
+            assert (
+                mg._resolve_effective_nvfp4_fwd_mode(
+                    dummy_layers, fp8_mode="all", tokens=512, device=torch.device("cpu")
+                )
+                == "off"
+            )
+            assert (
+                mg._resolve_effective_nvfp4_fwd_mode(
+                    dummy_layers, fp8_mode="all", tokens=1000, device=torch.device("cpu")
+                )
+                == "off"
+            )
+            assert (
+                mg._resolve_effective_nvfp4_fwd_mode(
+                    dummy_layers, fp8_mode="all", tokens=1024, device=torch.device("cpu")
+                )
+                == "mlp_prefix"
+            )
+            assert (
+                mg._resolve_effective_nvfp4_fwd_mode(
+                    dummy_layers, fp8_mode="all", tokens=4096, device=torch.device("cpu")
+                )
+                == "mlp_prefix"
+            )
             with env_pinned("HALO_NVFP4_FWD_MIN_TOKENS", "1536"):
-                assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=1024, device=torch.device("cpu")) == "off"
+                assert (
+                    mg._resolve_effective_nvfp4_fwd_mode(
+                        dummy_layers, fp8_mode="all", tokens=1024, device=torch.device("cpu")
+                    )
+                    == "off"
+                )
                 setattr(dummy_layers[0], mg._FP8_PACK_ATTR, (None, SimpleNamespace(nvfp4_fwd_mode="mlp_prefix")))
-                assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=1024, device=torch.device("cpu")) == "mlp_prefix"
-            assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=512, device=torch.device("cpu")) == "mlp_prefix"
-            assert mg._resolve_effective_nvfp4_fwd_mode(dummy_layers, fp8_mode="all", tokens=1000, device=torch.device("cpu")) == "off"
+                assert (
+                    mg._resolve_effective_nvfp4_fwd_mode(
+                        dummy_layers, fp8_mode="all", tokens=1024, device=torch.device("cpu")
+                    )
+                    == "mlp_prefix"
+                )
+            assert (
+                mg._resolve_effective_nvfp4_fwd_mode(
+                    dummy_layers, fp8_mode="all", tokens=512, device=torch.device("cpu")
+                )
+                == "mlp_prefix"
+            )
+            assert (
+                mg._resolve_effective_nvfp4_fwd_mode(
+                    dummy_layers, fp8_mode="all", tokens=1000, device=torch.device("cpu")
+                )
+                == "off"
+            )
     finally:
         mg.nvfp4_fwd_enabled = orig_en
 

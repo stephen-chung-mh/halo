@@ -82,9 +82,7 @@ def fmix32_pair_keep_1d(start_lin_i64, seed_u32, thresh_u16, BLOCK: tl.constexpr
 
 
 @triton.jit
-def fmix32_pair_keep_row(
-    row_i64, col0, width, seed_u32, thresh_u16, BLOCK: tl.constexpr, EVEN_WIDTH: tl.constexpr
-):
+def fmix32_pair_keep_row(row_i64, col0, width, seed_u32, thresh_u16, BLOCK: tl.constexpr, EVEN_WIDTH: tl.constexpr):
     """Half-cost paired-lane keep mask for row ``row_i64`` at even column offset ``col0``."""
     if EVEN_WIDTH:
         pidx = (row_i64 * (width // 2) + (col0 // 2) + tl.arange(0, BLOCK // 2)).to(tl.uint32)
@@ -109,9 +107,7 @@ def fmix32_pair_keep_2d(
     return fmix32_pair_keep_lin(lin, seed_u32, thresh_u16)
 
 
-def cpu_philox_mask(
-    rows: int, width: int, drop_p: float, seed: int, *, base_row: int = 0
-) -> torch.Tensor:
+def cpu_philox_mask(rows: int, width: int, drop_p: float, seed: int, *, base_row: int = 0) -> torch.Tensor:
     """Pure counter-keyed CPU dropout mask bit-identical to GPU paired-lane ``fmix32`` and ``base_row``-invariant."""
     lin = (
         torch.arange(base_row, base_row + rows, dtype=torch.int64)[:, None] * width
@@ -259,9 +255,7 @@ def fused_masked_lora_dx_add_(
         tmp = torch.empty_like(dst)
         for i, (dh, a, s) in enumerate(zip(dhs, weights_a, scalings, strict=True)):
             torch.mm(dh, a, out=tmp)
-            _fmix_dropout_into(
-                dst, tmp, drop_p, seeds[i], base_row=base_row, add_to_dst=True, scale_mult=float(s)
-            )
+            _fmix_dropout_into(dst, tmp, drop_p, seeds[i], base_row=base_row, add_to_dst=True, scale_mult=float(s))
         return dst
 
     acc = torch.zeros_like(dst, dtype=torch.float32)
@@ -312,11 +306,7 @@ def fused_rmsnorm_masked_lora_da(
     else:
         h = x
 
-    if (
-        h.is_cuda
-        and h.dtype in _SUPPORTED_DTYPES
-        and all(dh.dtype == h.dtype for dh in dhs)
-    ):
+    if h.is_cuda and h.dtype in _SUPPORTED_DTYPES and all(dh.dtype == h.dtype for dh in dhs):
         src = h.contiguous()
         buf = torch.empty_like(src) if has_drop else src
         outs: list[torch.Tensor] = []

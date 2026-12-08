@@ -238,13 +238,27 @@ def test_c20_paired_mxfp8_ce_bijection_predicated_barriers_and_general_model_gua
 def test_remat_planner_prefer_mxfp8_chunk_honest_ce_budget(monkeypatch):
     """Verify remat_planner._prefix_liveness_workspace_bytes accounts for 3584-row MXFP8 CE."""
     ws_8k = _prefix_liveness_workspace_bytes(
-        tokens=32768, hidden_size=6656, q_dim=4096, kv_dim=256, inter_dim=19968,
-        vocab_size=202048, element_size=2, device=torch.device("cpu"), tile_rows=8192,
+        tokens=32768,
+        hidden_size=6656,
+        q_dim=4096,
+        kv_dim=256,
+        inter_dim=19968,
+        vocab_size=202048,
+        element_size=2,
+        device=torch.device("cpu"),
+        tile_rows=8192,
         prefer_mxfp8_chunk=True,
     )
     ws_16k = _prefix_liveness_workspace_bytes(
-        tokens=32768, hidden_size=6656, q_dim=4096, kv_dim=256, inter_dim=19968,
-        vocab_size=202048, element_size=2, device=torch.device("cpu"), tile_rows=16384,
+        tokens=32768,
+        hidden_size=6656,
+        q_dim=4096,
+        kv_dim=256,
+        inter_dim=19968,
+        vocab_size=202048,
+        element_size=2,
+        device=torch.device("cpu"),
+        tile_rows=16384,
         prefer_mxfp8_chunk=True,
     )
     assert ws_16k > ws_8k > 0
@@ -253,18 +267,39 @@ def test_remat_planner_prefer_mxfp8_chunk_honest_ce_budget(monkeypatch):
     monkeypatch.setattr(fused_linear_ce, "_device_total_memory", lambda _dev: 180 * (1024**3))
     fake_cuda = SimpleNamespace(type="cuda", index=0)
     ws_8k_2560 = _prefix_liveness_workspace_bytes(
-        tokens=32768, hidden_size=6656, q_dim=4096, kv_dim=256, inter_dim=19968,
-        vocab_size=202048, element_size=2, device=fake_cuda, tile_rows=8192,
+        tokens=32768,
+        hidden_size=6656,
+        q_dim=4096,
+        kv_dim=256,
+        inter_dim=19968,
+        vocab_size=202048,
+        element_size=2,
+        device=fake_cuda,
+        tile_rows=8192,
         prefer_mxfp8_chunk=False,
     )
     ws_8k_3584 = _prefix_liveness_workspace_bytes(
-        tokens=32768, hidden_size=6656, q_dim=4096, kv_dim=256, inter_dim=19968,
-        vocab_size=202048, element_size=2, device=fake_cuda, tile_rows=8192,
+        tokens=32768,
+        hidden_size=6656,
+        q_dim=4096,
+        kv_dim=256,
+        inter_dim=19968,
+        vocab_size=202048,
+        element_size=2,
+        device=fake_cuda,
+        tile_rows=8192,
         prefer_mxfp8_chunk=True,
     )
     ws_16k_3584 = _prefix_liveness_workspace_bytes(
-        tokens=32768, hidden_size=6656, q_dim=4096, kv_dim=256, inter_dim=19968,
-        vocab_size=202048, element_size=2, device=fake_cuda, tile_rows=16384,
+        tokens=32768,
+        hidden_size=6656,
+        q_dim=4096,
+        kv_dim=256,
+        inter_dim=19968,
+        vocab_size=202048,
+        element_size=2,
+        device=fake_cuda,
+        tile_rows=16384,
         prefer_mxfp8_chunk=True,
     )
     assert ws_8k_3584 > ws_8k_2560

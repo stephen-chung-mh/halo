@@ -34,5 +34,6 @@ def test_contiguous_swiglu_expansion_preserves_unread_rows(rows, dtype):
     assert torch.equal(saved, original)
     assert storage[0] == -79 and storage[-1] == -79
 
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
