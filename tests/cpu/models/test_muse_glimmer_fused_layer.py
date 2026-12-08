@@ -23,7 +23,7 @@ from halo.kernels.lora_epilogues import (
     stateless_dropout_add_,
 )
 from halo.kernels.lowp import nvfp4_adjoint
-from halo.kernels.lowp.precision_plan import PrecisionGraphKey
+from halo.kernels.lowp.precision_plan import PrecisionGraphKey, resolve_precision_plan
 from halo.kernels.muse_glimmer import (
     centered_rmsnorm_bwd_dx,
     centered_rmsnorm_fwd,
@@ -1846,9 +1846,9 @@ def test_whole_model_prelude_cache_invalidation_and_lora_sync_fast_path():
     assert not torch.equal(lora_caches[0].a_qkv_cat, before_cat)
     assert torch.equal(lora_caches[0].a_qkv_cat[: bindings[0].lora_q.a.shape[0]], bindings[0].lora_q.a)
 
-    plan_sig = (
-        "off", None, 2048, "off", "off", 0, 0, False, False, False, False, False, (), False, 0.5,
-        False, True, False, True, True, True, "auto",
+    plan_cpu = resolve_precision_plan(torch.device("cpu"), tokens=1024, auto_min_m=1024)
+    plan_sig = muse_glimmer._build_prelude_plan_sig(
+        plan_cpu, num_layers=len(layers), tokens=1024, align_safe=True, single_gpu=True
     )
     fp8_key = PrecisionGraphKey(fp8_mode="off", fp8_backend="")
     state = muse_glimmer._WholeModelPreludeState.build(

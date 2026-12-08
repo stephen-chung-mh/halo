@@ -80,8 +80,11 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     nvfp4_frozen_bwd_mm_prequant,
     nvfp4_frozen_fwd_mm,
     nvfp4_frozen_prequant_mm_slice,
+    nvfp4_fwd_calib_sq_mode,
     nvfp4_fwd_enabled,
     nvfp4_fwd_mode,
+    nvfp4_fwd_role_layers,
+    nvfp4_weight_pack_mode,
     pack_nvfp4_tail_slice,
     prepare_nvfp4_delayed_prequant,
     quantize_nvfp4_delayed_with_tail,
@@ -5685,6 +5688,41 @@ class _WholeModelPreludeState:
         )
 
 
+def _build_prelude_plan_sig(
+    precision_plan: ResolvedPrecisionPlan,
+    *,
+    num_layers: int,
+    tokens: int,
+    align_safe: bool,
+    single_gpu: bool,
+) -> tuple:
+    """Build the whole-model prelude cache key capturing all precision, role, calibration, and alignment knobs."""
+    return (
+        precision_plan.fp8_mode,
+        precision_plan.fp8_backend,
+        precision_plan.fp8_min_m,
+        precision_plan.nvfp4_mode,
+        precision_plan.nvfp4_fwd_mode,
+        nvfp4_fwd_role_layers("gu", num_layers),
+        nvfp4_fwd_role_layers("down", num_layers),
+        precision_plan.mxfp8_w_aug,
+        precision_plan.nvfp4_w_aug,
+        precision_plan.nvfp4_w_bwd_aug,
+        precision_plan.use_1k_deepgemm_sub,
+        precision_plan.int4_gu,
+        tuple(sorted(precision_plan.bf16_fwd_roles)),
+        nvfp4_fwd_calib_sq_mode(),
+        nvfp4_weight_pack_mode(),
+        tokens >= precision_plan.fp8_min_m,
+        tokens <= 8192,
+        tokens >= 32768,
+        align_safe,
+        single_gpu,
+        env_flag("HALO_MUSE_GLIMMER_FROZEN_FP8_OFFLOAD_BASE", True),
+        frozen_fp8_reconstruct_bwd_mode(),
+    )
+
+
 def _build_text_model_forward(original):
     @functools.wraps(original)
     def fused_text_model_forward(
@@ -5820,29 +5858,12 @@ def _build_text_model_forward(original):
             or (precision_plan.nvfp4_fwd_mode != "off")
         )
         align_safe = (not align16_req) or ((tokens % 16 == 0) and (tail_rows % 16 == 0))
-        prelude_plan_sig = (
-            precision_plan.fp8_mode,
-            precision_plan.fp8_backend,
-            precision_plan.fp8_min_m,
-            precision_plan.nvfp4_mode,
-            precision_plan.nvfp4_fwd_mode,
-            precision_plan.nvfp4_fwd_gu_depth,
-            precision_plan.nvfp4_fwd_down_depth,
-            precision_plan.mxfp8_w_aug,
-            precision_plan.nvfp4_w_aug,
-            precision_plan.nvfp4_w_bwd_aug,
-            precision_plan.use_1k_deepgemm_sub,
-            precision_plan.int4_gu,
-            tuple(sorted(precision_plan.bf16_fwd_roles)),
-            precision_plan.calib_sq_enable,
-            precision_plan.calib_sq_alpha,
-            tokens >= precision_plan.fp8_min_m,
-            tokens <= 8192,
-            tokens >= 32768,
-            align_safe,
-            single_gpu,
-            env_flag("HALO_MUSE_GLIMMER_FROZEN_FP8_OFFLOAD_BASE", True),
-            frozen_fp8_reconstruct_bwd_mode(),
+        prelude_plan_sig = _build_prelude_plan_sig(
+            precision_plan,
+            num_layers=len(layers),
+            tokens=tokens,
+            align_safe=align_safe,
+            single_gpu=single_gpu,
         )
         prelude_cache: _WholeModelPreludeState | None = (
             getattr(self, "_halo_prelude_cache", None)
