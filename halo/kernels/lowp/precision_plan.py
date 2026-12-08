@@ -17,6 +17,7 @@ __all__ = [
     "NVFP4_FWD_MIN_TOKENS",
     "PrecisionGraphKey",
     "ResolvedPrecisionPlan",
+    "SM90_SHORT_AUTO_MAX_TOKENS",
     "resolve_ce_mode",
     "resolve_effective_nvfp4_fwd_mode",
     "resolve_int4_gu_enabled",
@@ -25,6 +26,7 @@ __all__ = [
 ]
 
 NVFP4_FWD_MIN_TOKENS = 1536
+SM90_SHORT_AUTO_MAX_TOKENS = 1536
 
 
 def _nvfp4_fwd_min_tokens() -> int:
@@ -310,7 +312,7 @@ def resolve_precision_plan(
         )
 
     auto_eligible = single_gpu and (tokens is None or tokens >= min_m)
-    sm90_oproj_max_tok = env_int("HALO_SM90_OPROJ_BF16_MAX_TOKENS", NVFP4_FWD_MIN_TOKENS)
+    sm90_oproj_max_tok = env_int("HALO_SM90_OPROJ_BF16_MAX_TOKENS", SM90_SHORT_AUTO_MAX_TOKENS)
     sticky_full_fp8_no_bf16 = (
         existing_fp8_pack_mode == "all" and not existing_bf16_fwd_roles
     ) or existing_mxfp8_pack_mode == "all" or has_existing_mxfp8_pack
@@ -328,7 +330,7 @@ def resolve_precision_plan(
         and req_fp8 == "auto"
         and auto_eligible
         and tokens is not None
-        and tokens <= NVFP4_FWD_MIN_TOKENS
+        and tokens <= SM90_SHORT_AUTO_MAX_TOKENS
         and not sticky_full_fp8_no_bf16
     )
     if req_fp8 == "auto":
