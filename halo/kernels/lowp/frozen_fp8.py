@@ -2337,6 +2337,7 @@ def _swiglu_fwd_nvfp4_drop_kernel(
     b128_q_ptr,
     b128_s_ptr,
     seed_ptr,
+    inv_sq_ptr,
     rows,
     inter_dim,
     n_groups,
@@ -2350,6 +2351,7 @@ def _swiglu_fwd_nvfp4_drop_kernel(
     drop_seed,
     HAS_SEED_PTR: tl.constexpr,
     HAS_DROP: tl.constexpr,
+    HAS_INV_SQ: tl.constexpr,
     SAVE_B128: tl.constexpr,
     SAVE_B32_INT4: tl.constexpr,
     ROWS: tl.constexpr,
@@ -2425,8 +2427,13 @@ def _swiglu_fwd_nvfp4_drop_kernel(
 
     sw_bf = ((gv * tl.sigmoid(gv)) * uv).to(out_dt)
     sw_f32 = sw_bf.to(tl.float32)
+    if HAS_INV_SQ:
+        inv_s = tl.load(inv_sq_ptr + c, mask=(c < inter_dim), other=1.0, eviction_policy="evict_last").to(tl.float32)
+        sw_q = (sw_f32 * inv_s[None, :]).to(out_dt).to(tl.float32)
+    else:
+        sw_q = sw_f32
 
-    sw_e, sw_o = tl.split(tl.reshape(sw_f32, (ROWS, 8, 8, 2)))
+    sw_e, sw_o = tl.split(tl.reshape(sw_q, (ROWS, 8, 8, 2)))
     g_max_raw = tl.maximum(tl.max(tl.abs(sw_e), axis=2), tl.max(tl.abs(sw_o), axis=2))
     cta_max = tl.max(tl.where(rmask[:, None], g_max_raw, 0.0))
     g_max = tl.maximum(g_max_raw, 1e-12)
@@ -2534,6 +2541,8 @@ def fused_swiglu_fwd_nvfp4_drop(
         bs_view = plan.s_glob_buf
         n_grp_arg, rows_blk, warps = n_groups, 16, 4
     has_drop = drop_p > 0.0
+    has_inv_sq = plan.inv_sq is not None
+    inv_sq_arg = plan.inv_sq if has_inv_sq else gate_up
     seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, gate_up.device)
     _swiglu_fwd_nvfp4_drop_kernel[(triton.cdiv(rows, rows_blk), n_groups)](
         gate_up,
@@ -2546,6 +2555,7 @@ def fused_swiglu_fwd_nvfp4_drop(
         bq_view,
         bs_view,
         seed_ptr,
+        inv_sq_arg,
         rows,
         inter,
         n_grp_arg,
@@ -2559,6 +2569,7 @@ def fused_swiglu_fwd_nvfp4_drop(
         seed_i,
         HAS_SEED_PTR=has_seed_ptr,
         HAS_DROP=has_drop,
+        HAS_INV_SQ=has_inv_sq,
         SAVE_B128=save_b128,
         SAVE_B32_INT4=save_b32_int4,
         ROWS=rows_blk,

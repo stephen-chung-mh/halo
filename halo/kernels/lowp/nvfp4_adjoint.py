@@ -1272,17 +1272,24 @@ def pack_nvfp4_fwd_weight(
     n_dim, k_dim = int(weight_nk.shape[0]), int(weight_nk.shape[1])
     if k_aug_tail < 0 or k_aug_tail % 64 != 0 or (k_aug_tail > 0 and k_dim % 64 != 0):
         k_aug_tail = 0
-    inv_sq: torch.Tensor | None = None
-    sq: torch.Tensor | None = None
-    w_absmax_override: torch.Tensor | None = None
+    w_rms, w_amax = _weight_col_rms_and_amax(weight_nk)
+    w_rms = w_rms.clamp(min=1e-6)
     if norm_weight is not None and norm_weight.numel() == k_dim:
-        _, w_amax = _weight_col_rms_and_amax(weight_nk)
         n_raw = norm_weight.detach().float()
         n_scale = (1.0 + n_raw if norm_add_one else n_raw).abs().clamp(min=1e-4)
-        sq = (n_scale / w_amax).sqrt().clamp(0.25, 4.0).contiguous()
-        # Exact BF16 monotonicity: max_i |rn_bf16(w_i * sq)| == rn_bf16((max_i |w_i|) * sq) for sq >= 0.
-        w_absmax_override = (w_amax * sq).to(weight_nk.dtype).float().amax().clamp(min=1e-12)
-        inv_sq = (1.0 / sq).to(weight_nk.dtype).contiguous()
+        log_n = n_scale.log()
+        log_w = w_rms.log()
+        ln_c = log_n - log_n.mean()
+        lw_c = log_w - log_w.mean()
+        r_gw = (ln_c * lw_c).sum() / (ln_c.square().sum() * lw_c.square().sum()).sqrt().clamp(min=1e-12)
+        alpha_g = 0.5 * (1.0 - r_gw / 0.40).clamp(0.0, 1.0)
+        raw_sq = n_scale.pow(alpha_g) / w_rms.sqrt()
+    else:
+        raw_sq = w_rms.rsqrt()
+    sq = (raw_sq / raw_sq.median().clamp(min=1e-6)).clamp(0.25, 4.0).contiguous()
+    # Exact BF16 monotonicity: max_i |rn_bf16(w_i * sq)| == rn_bf16((max_i |w_i|) * sq) for sq >= 0.
+    w_absmax_override = (w_amax * sq).to(weight_nk.dtype).float().amax().clamp(min=1e-12)
+    inv_sq = (1.0 / sq).to(weight_nk.dtype).contiguous()
     w_kn = weight_nk.t()
     owner = _storage_owner(weight_nk)
     owner_ver = _version_or_none(owner)
@@ -1793,6 +1800,7 @@ class Nvfp4DelayedPrequantPlan:
     k_sf_pad: int
     headroom: float
     advance_step: bool
+    inv_sq: torch.Tensor | None = None
 
 
 def prepare_nvfp4_delayed_prequant(
@@ -1849,6 +1857,7 @@ def prepare_nvfp4_delayed_prequant(
         k_sf_pad=k_sf_pad,
         headroom=headroom,
         advance_step=not capturing,
+        inv_sq=entry.inv_sq,
     )
 
 

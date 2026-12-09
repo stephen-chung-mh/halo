@@ -9,7 +9,12 @@ from __future__ import annotations
 import pytest
 import torch
 
-from halo.kernels.lowp.nvfp4_adjoint import _nvfp4_frobenius_energy_ratio, pack_nvfp4_weight_mse
+import halo.kernels.lowp.nvfp4_adjoint as na
+from halo.kernels.lowp.nvfp4_adjoint import (
+    _nvfp4_frobenius_energy_ratio,
+    pack_nvfp4_fwd_weight,
+    pack_nvfp4_weight_mse,
+)
 from halo.kernels.muse_glimmer import fused_attn_sigmoid_gate_bwd, fused_attn_sigmoid_gate_fwd
 from halo.models.direct_flash import _want_blackwell_cudnn_sdpa
 from halo.models.remat_planner import (
@@ -187,6 +192,41 @@ def test_blackwell_cudnn_sdpa_regime_predicate_cpu() -> None:
     assert not _want_blackwell_cudnn_sdpa(*_mk(1, 16384), (-1, -1), False, sm_major=10)
     assert not _want_blackwell_cudnn_sdpa(*_mk(32, 1024), (-1, -1), False, sm_major=10)
     assert not _want_blackwell_cudnn_sdpa(*_mk(1, 1024, d=256), (-1, -1), False, sm_major=10)
+
+
+def test_pack_nvfp4_fwd_weight_smooth_corr_rms_gauge_cpu(monkeypatch) -> None:
+    na.clear_nvfp4_bwd_cache()
+    monkeypatch.setattr(na, "supports_nvfp4_adjoint", lambda _dev: True)
+    real_mse = na.pack_nvfp4_weight_mse
+
+    def _cpu_mse(*args, **kwargs):
+        with monkeypatch.context() as ctx:
+            ctx.setattr(na, "supports_nvfp4_adjoint", lambda _dev: False)
+            return real_mse(*args, **kwargs)
+
+    monkeypatch.setattr(na, "pack_nvfp4_weight_mse", _cpu_mse)
+    torch.manual_seed(11)
+    col_scales = torch.linspace(0.4, 2.5, 64)
+    w_nk = (torch.randn((32, 64)) * 0.05 * col_scales[None, :]).to(torch.bfloat16)
+    # Absorbed norm (r_gw ~ +1.0): alpha_g -> 0.0, pure median-centered w_rms^-0.5 (no clamp saturation).
+    norm_absorbed = (col_scales - 1.0).to(torch.bfloat16)
+    p_abs = pack_nvfp4_fwd_weight(w_nk, norm_weight=norm_absorbed)
+    assert p_abs is not None and p_abs.inv_sq is not None
+    sq_abs = 1.0 / p_abs.inv_sq.float()
+    assert 0.90 <= float(sq_abs.median()) <= 1.10
+    assert float((sq_abs >= 3.99).float().mean()) < 0.05
+    # Anti-correlated norm (r_gw ~ -1.0): alpha_g -> 0.5, distinct inv_sq from absorbed regime.
+    norm_anti = ((1.0 / col_scales) - 1.0).to(torch.bfloat16)
+    p_anti = pack_nvfp4_fwd_weight(w_nk, norm_weight=norm_anti)
+    assert p_anti is not None and p_anti.inv_sq is not None
+    assert not torch.equal(p_abs.inv_sq, p_anti.inv_sq)
+    # Un-normed projection (down_proj, norm_weight=None): pure median-centered w_rms^-0.5.
+    p_down = pack_nvfp4_fwd_weight(w_nk, norm_weight=None)
+    assert p_down is not None and p_down.inv_sq is not None
+    sq_down = 1.0 / p_down.inv_sq.float()
+    assert 0.90 <= float(sq_down.median()) <= 1.10
+    assert float((sq_down >= 3.99).float().mean()) < 0.05
+    na.clear_nvfp4_bwd_cache()
 
 
 if __name__ == "__main__":
