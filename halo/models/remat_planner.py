@@ -573,7 +573,9 @@ def _available_activation_bytes(
         base_margin = max(_MIN_HEADROOM_BYTES, int(total * _HEADROOM_FRACTION))
     # Forward transient arena is freed before CE and backward, so peak transient memory is max(fwd_arena, peak_scratch).
     if fwd_arena_bytes > 0:
-        effective_scratch = max(0, peak_scratch - fwd_arena_bytes) if arena_allocated else max(fwd_arena_bytes, peak_scratch)
+        effective_scratch = (
+            max(0, peak_scratch - fwd_arena_bytes) if arena_allocated else max(fwd_arena_bytes, peak_scratch)
+        )
     else:
         effective_scratch = peak_scratch
     headroom = base_margin + effective_scratch

@@ -9,7 +9,6 @@ from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.packing import DataCollatorWithFlattening, DataCollatorWithPacking
 from halo.data.collators.tree_packing import DataCollatorWithTreePacking
 from halo.distributed.context_parallel.config import CPConfigError
-from halo.distributed.context_parallel.families import ULYSSES_GATED_DELTA_MAP
 from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.dtype import has_packed_quantized_params
 from halo.model_loading.parallel.lowp_compute import lowp_computing_modules, lowp_converted_modules
@@ -125,6 +124,8 @@ def reject_hybrid_cp_training(model, training_args, config, *, supported: bool, 
     """Refuse hybrid CP outside dense, unpacked, adapter-free CP2 SFT; existing attention-only CP is unchanged."""
     if not config.is_cp_mode or not isinstance(model, nn.Module):
         return
+    from halo.distributed.context_parallel.families import ULYSSES_GATED_DELTA_MAP  # noqa: PLC0415
+
     model_config = model.config
     if not any(
         type(module).__name__ in ULYSSES_GATED_DELTA_MAP or type(module) in ULYSSES_GATED_DELTA_MAP.values()
