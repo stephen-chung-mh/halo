@@ -3495,7 +3495,7 @@ def _attn_sigmoid_gate_fwd_step(
     )
     o_dual_buf = fwd_arena.o_drop_buf if use_o_dual else None
     gate_view = qkvg[:, q_cols + 2 * k_cols :]
-    use_gate_u8 = dt in (torch.bfloat16, torch.float16) and env_flag("HALO_MUSE_GLIMMER_GATE_PRE_U8", True)
+    use_gate_u8 = dt in (torch.bfloat16, torch.float16)
     can_o_fp8 = not use_o_aug and _can_fused_fp8_prequant(binding, "o", tokens, q_cols, dev, dt)
     o_be = binding.fp8.o.backend if (can_o_fp8 and binding.fp8 is not None and binding.fp8.o is not None) else ""
     if can_o_fp8 and o_dual_buf is not None:
@@ -4353,10 +4353,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 attn_out.detach().reshape(tokens, q_cols),
                 qkvg[:, q_cols + 2 * k_cols :],
                 save_gate=True,
-                gate_u8=(
-                    attn_out.dtype in (torch.bfloat16, torch.float16)
-                    and env_flag("HALO_MUSE_GLIMMER_GATE_PRE_U8", True)
-                ),
+                gate_u8=(attn_out.dtype in (torch.bfloat16, torch.float16)),
             )
             del qkvg
             y_o = _base_mm_nt(gated_attn, binding.w_o, binding.fp8, "o")
@@ -6423,10 +6420,7 @@ def _build_text_model_forward(original):
             and vocab_size % 32 == 0
         )
 
-        use_gate_u8 = hidden_states.dtype in (torch.bfloat16, torch.float16) and env_flag(
-            "HALO_MUSE_GLIMMER_GATE_PRE_U8", True
-        )
-        use_arena_credit = env_flag("HALO_MUSE_GLIMMER_FWD_ARENA_CREDIT", True)
+        use_gate_u8 = hidden_states.dtype in (torch.bfloat16, torch.float16)
 
         def activation_budget(tile_rows: int, *, fwd_arena_bytes: int = 0, arena_allocated: bool = False) -> int:
             return _available_activation_bytes(
@@ -6441,7 +6435,7 @@ def _build_text_model_forward(original):
                 compact_margin=compact_margin,
                 tile_rows=tile_rows,
                 prefer_mxfp8_chunk=prefer_mxfp8_ce,
-                fwd_arena_bytes=(fwd_arena_bytes if use_arena_credit else 0),
+                fwd_arena_bytes=fwd_arena_bytes,
                 arena_allocated=arena_allocated,
             )
 
@@ -6512,11 +6506,7 @@ def _build_text_model_forward(original):
                     gate_pre_u8=use_gate_u8,
                 )
 
-            predicted = (
-                activation_budget(req_mlp_tile, fwd_arena_bytes=arena_est, arena_allocated=False)
-                if use_arena_credit
-                else (activation_budget(req_mlp_tile) - arena_est)
-            )
+            predicted = activation_budget(req_mlp_tile, fwd_arena_bytes=arena_est, arena_allocated=False)
             if resident_tile(predicted) == req_mlp_tile:
                 fwd_arena = allocate_arena(req_mlp_tile)
                 avail_bytes = activation_budget(

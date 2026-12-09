@@ -3,6 +3,7 @@ policies every loaded model takes."""
 
 import logging
 import os
+import sys
 
 from transformers import (
     AutoConfig,
@@ -40,12 +41,6 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
-from halo.models.families.inkling2 import apply_inkling2_patches
-from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
-from halo.models.families.muse_spark import apply_muse_spark_patches
-from halo.models.families.nemotron_h import apply_nemotron_h_patches
-from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
-from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
@@ -53,6 +48,13 @@ from halo.models.moe.family_specs import find_moe_family_spec
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+
+def apply_zaya_patches() -> None:
+    """Lazy wrapper avoiding eager family-module import when loading other model families."""
+    from halo.models.families.zaya import apply_zaya_patches as _apply_zaya_patches
+
+    _apply_zaya_patches()
 
 
 def _auto_map_class_name(auto_map: dict, key: str) -> str | None:
@@ -194,20 +196,30 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
         apply_zaya_patches()
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
+        from halo.models.families.inkling2 import apply_inkling2_patches
+
         apply_inkling2_patches()
     # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
     if model_type_matches(model_config, "muse_spark"):
+        from halo.models.families.muse_spark import apply_muse_spark_patches
+
         apply_muse_spark_patches()
     # Else every LoRA decoder layer runs eager sandwich norms, transposes, and per-projection checkpoint hooks.
     if model_type_matches(model_config, "muse_glimmer"):
+        from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
+
         apply_muse_glimmer_patches()
     # Else packed documents cross the Mamba scan, autocast runs its fp32 body in bf16, the trainer clamps a time step
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):
+        from halo.models.families.nemotron_h import apply_nemotron_h_patches
+
         apply_nemotron_h_patches()
     # Else the 95 GiB n-gram table is a trainable parameter every wrap, cast, optimizer and save would carry, every
     # sparse layer reads a [T, T] mask, and packed documents leak through the per-layer embedding.
     if model_type_matches(model_config, "qwen4_exp"):
+        from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches
+
         apply_qwen4_exp_patches(model_config)
     # Else the DSA layers run stock SDPA over their [T, T] mask: mem-efficient on Blackwell, whose backward grows to most
     # of a long step, and cuDNN on Hopper (mem-efficient under the guard above).
@@ -258,7 +270,10 @@ def apply_run_model_policies(
     model.add_model_tags(list(HUB_TAGS))
     sanitize_generation_config(model)
     apply_prefix_lm_causal_decoder(model, model_config)
-    verify_qwen4_exp_patched(model)
+    if "transformers.models.qwen4_exp.modeling_qwen4_exp" in sys.modules:
+        from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
+
+        verify_qwen4_exp_patched(model)
     if sinks_pretrained or sinks_policy is not SinksPolicy.NEUTRALIZED:
         apply_sinks_policy(model, model_config, policy=sinks_policy, attn_implementation=attn_implementation)
     verify_live_sinks_carried(model)
