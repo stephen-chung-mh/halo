@@ -2014,9 +2014,14 @@ def _attn_sigmoid_gate_fp8_fwd_kernel(
         mask = rmask[:, None] & (c < width)[None, :]
         a = tl.load(attn_ptr + r64[:, None] * stride_attn + c[None, :], mask=mask, other=0.0).to(tl.float32)
         g_raw = tl.load(gate_in_ptr + r64[:, None] * stride_gate_in + c[None, :], mask=mask, other=0.0)
+        sig = tl.sigmoid(g_raw.to(tl.float32))
         if SAVE_GATE:
-            tl.store(gate_save_ptr + r64[:, None] * stride_gate_save + c[None, :], g_raw, mask=mask)
-        gated_bf = (a * tl.sigmoid(g_raw.to(tl.float32))).to(out_dt)
+            if gate_save_ptr.dtype.element_ty == tl.uint8:
+                sig_u8 = tl.minimum(sig * 255.0 + 0.5, 255.0).to(tl.uint8)
+                tl.store(gate_save_ptr + r64[:, None] * stride_gate_save + c[None, :], sig_u8, mask=mask)
+            else:
+                tl.store(gate_save_ptr + r64[:, None] * stride_gate_save + c[None, :], g_raw, mask=mask)
+        gated_bf = (a * sig).to(out_dt)
         gated_f32 = gated_bf.to(tl.float32)
         if MXFP8:
             g_32 = tl.reshape(gated_f32, (ROWS, 4, 32))
@@ -2051,6 +2056,7 @@ def fused_attn_sigmoid_gate_fp8_fwd(
     gate_view: torch.Tensor,
     *,
     save_gate: bool = True,
+    gate_u8: bool = False,
     q_out: torch.Tensor | None = None,
     drop_out: torch.Tensor | None = None,
     drop_p: float = 0.0,
@@ -2089,7 +2095,8 @@ def fused_attn_sigmoid_gate_fp8_fwd(
         sf_arg = sf_full.t()[:rows, :]
         sf_ret = sf_arg
         sf_sm, sf_sg = sf_arg.stride(0), sf_arg.stride(1)
-    gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
+    gate_dtype = torch.uint8 if gate_u8 else attn_out.dtype
+    gate_save = torch.empty((rows, width), device=attn_out.device, dtype=gate_dtype) if save_gate else None
     if rows == 0:
         return q, sf_ret, gate_save
     write_drop = drop_out is not None
