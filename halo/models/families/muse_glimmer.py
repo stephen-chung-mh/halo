@@ -3796,9 +3796,20 @@ def _bwd_qkvg_shared_step(
 
 def _layer_lora_params(b: _LayerBinding) -> tuple[nn.Parameter, ...]:
     return (
-        b.lora_q.a, b.lora_q.b, b.lora_k.a, b.lora_k.b, b.lora_v.a, b.lora_v.b,
-        b.lora_o.a, b.lora_o.b, b.lora_g.a, b.lora_g.b, b.lora_u.a, b.lora_u.b,
-        b.lora_d.a, b.lora_d.b
+        b.lora_q.a,
+        b.lora_q.b,
+        b.lora_k.a,
+        b.lora_k.b,
+        b.lora_v.a,
+        b.lora_v.b,
+        b.lora_o.a,
+        b.lora_o.b,
+        b.lora_g.a,
+        b.lora_g.b,
+        b.lora_u.a,
+        b.lora_u.b,
+        b.lora_d.a,
+        b.lora_d.b,
     )
 
 
@@ -4127,21 +4138,48 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             x_mid_s = x_mid if keep_x_mid else empty
             ctx.save_for_backward(
                 *base_s,
-                y_o, gate_pre, down_state, gate_up, x_mid_s,
-                rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
-                h_q, h_k, h_v, h_o, h_g, h_u, h_d, *extra_attn
+                y_o,
+                gate_pre,
+                down_state,
+                gate_up,
+                x_mid_s,
+                rstd_in,
+                rstd_post_attn,
+                rstd_pre_ff,
+                rstd_post_ff,
+                q_rstd,
+                k_rstd,
+                h_q,
+                h_k,
+                h_v,
+                h_o,
+                h_g,
+                h_u,
+                h_d,
+                *extra_attn,
             )
         elif tier == TIER_ATTN_KEPT_DOWN_EXEMPT:
             del gate_up
             ctx.save_for_backward(
                 *base_s,
-                y_o, gate_pre, down_state,
-                rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
-                h_q, h_k, h_v, h_o,
+                y_o,
+                gate_pre,
+                down_state,
+                rstd_in,
+                rstd_post_attn,
+                rstd_pre_ff,
+                rstd_post_ff,
+                q_rstd,
+                k_rstd,
+                h_q,
+                h_k,
+                h_v,
+                h_o,
                 h_g if h_g is not None else empty,
                 h_u if h_u is not None else empty,
                 h_d if h_d is not None else empty,
-                *res_saved, *extra_attn
+                *res_saved,
+                *extra_attn,
             )
         elif tier == TIER_DOWN_EXEMPT_CKPT:
             del gate_up, h_g, h_u, h_d
@@ -4653,8 +4691,14 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         del dyo_row_fp8
         needs_dx = ctx.needs_input_grad[0]
         d_attn_2d, d_qkvg, d_a_o, qkvg_nvfp4_entry, qkvg_nvfp4_plan, use_fused_o_bwd = _bwd_o_gate_step(
-            d_gated, d_h_o, attn_out.detach().reshape(tokens, q_cols), gate_pre, binding, seed_o,
-            needs_dx=needs_dx, dao_dtype=a_o.dtype,
+            d_gated,
+            d_h_o,
+            attn_out.detach().reshape(tokens, q_cols),
+            gate_pre,
+            binding,
+            seed_o,
+            needs_dx=needs_dx,
+            dao_dtype=a_o.dtype,
         )
         del gate_pre
         if use_fused_o_bwd:
@@ -4739,9 +4783,19 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 )
 
             dx_in, (d_a_q, d_a_k, d_a_v) = _bwd_qkvg_shared_step(
-                d_qkvg, x_2d, rstd_in, d_x_mid, binding, batch, seq_len, seed_q,
-                needs_dx=needs_dx, qkvg_plan=qkvg_nvfp4_plan, prefix_preq=qkvg_prefix_preq,
-                use_bmm_kv_dh=use_bmm_kv_dh, on_da_qkv=_eager_da_qkv,
+                d_qkvg,
+                x_2d,
+                rstd_in,
+                d_x_mid,
+                binding,
+                batch,
+                seq_len,
+                seed_q,
+                needs_dx=needs_dx,
+                qkvg_plan=qkvg_nvfp4_plan,
+                prefix_preq=qkvg_prefix_preq,
+                use_bmm_kv_dh=use_bmm_kv_dh,
+                on_da_qkv=_eager_da_qkv,
             )
             del d_qkvg, d_x_mid, rstd_in
         else:
@@ -4770,8 +4824,14 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
             if needs_dx:
                 d_h1 = _qkvg_bwd_dx_mm(
-                    d_qkvg, binding, hidden, dt, qkvg_nvfp4_entry=qkvg_nvfp4_entry,
-                    qkvg_nvfp4_plan=qkvg_nvfp4_plan, qkvg_bwd_aug=None, prefix_prequantized=qkvg_prefix_preq,
+                    d_qkvg,
+                    binding,
+                    hidden,
+                    dt,
+                    qkvg_nvfp4_entry=qkvg_nvfp4_entry,
+                    qkvg_nvfp4_plan=qkvg_nvfp4_plan,
+                    qkvg_bwd_aug=None,
+                    prefix_prequantized=qkvg_prefix_preq,
                 )
                 fused_masked_lora_dx_add_(
                     d_h1,
@@ -5105,8 +5165,18 @@ def run_fused_decoder_layer(
         )
         dropout_seeds = _sample_layer_dropout_seeds(1, has_drop)[0]
     return _MuseGlimmerFusedLayerFn.apply(
-        hidden_states, *_layer_lora_params(binding), cos, sin, binding, attn_fn, tier, mlp_tile, dropout_seeds,
-        None, -1, save_x_mid
+        hidden_states,
+        *_layer_lora_params(binding),
+        cos,
+        sin,
+        binding,
+        attn_fn,
+        tier,
+        mlp_tile,
+        dropout_seeds,
+        None,
+        -1,
+        save_x_mid,
     )
 
 
@@ -5311,14 +5381,24 @@ def _static_bwd_layer(
     x_mid_val: torch.Tensor | None = save.x_mid
     if x_mid_val is None and save.invert_post_ff:
         x_mid_val, _ = fused_post_norm_res_pre_norm_recompute(
-            save.x_in, save.y_o, binding.w_post_attn, save.rstd_post_attn,
-            binding.w_pre_ff, save.rstd_pre_ff, write_h_next=False,
+            save.x_in,
+            save.y_o,
+            binding.w_post_attn,
+            save.rstd_post_attn,
+            binding.w_pre_ff,
+            save.rstd_pre_ff,
+            write_h_next=False,
         )
 
     # 1. Post-FF RMSNorm + MLP backward (overwrite save.gate_up in place -> 0 d_gate_up alloc!)
     d_y_down, d_swiglu, d_h_d = _post_ff_norm_bwd_and_down_mm(
-        dx_out, save.down_state, binding.w_post_ff, save.rstd_post_ff, binding,
-        residual=(x_mid_val if save.invert_post_ff else None), return_dh=True,
+        dx_out,
+        save.down_state,
+        binding.w_post_ff,
+        save.rstd_post_ff,
+        binding,
+        residual=(x_mid_val if save.invert_post_ff else None),
+        return_dh=True,
     )
     d_h_d, d_gate_up, gu_nvfp4_entry, gu_nvfp4_plan, dgu_amax = _bwd_swiglu_packed_step(
         d_y_down, d_swiglu, d_h_d, save.gate_up, binding, seed_d, inplace_gate_up=True
@@ -5382,7 +5462,13 @@ def _static_bwd_layer(
 
     def _run_db_gu() -> None:
         _paired_lora_db_step(
-            d_gate_up, 0, inter, save.h_g, save.h_u, binding.lora_g.scaling, binding.lora_u.scaling,
+            d_gate_up,
+            0,
+            inter,
+            save.h_g,
+            save.h_u,
+            binding.lora_g.scaling,
+            binding.lora_u.scaling,
             grad_pair=(binding.lora_g.b.grad, binding.lora_u.b.grad),
         )
 
@@ -5396,10 +5482,19 @@ def _static_bwd_layer(
         else None
     )
     d_x_mid, d_y_o = fused_sandwich_bwd(
-        d_h2, dx_out, save.x_in if recomp_xmid_fused else x_mid_val, save.y_o,
-        binding.w_pre_ff, save.rstd_pre_ff, binding.w_post_attn, save.rstd_post_attn,
-        recompute_x_mid=recomp_xmid_fused, h_pre_drop_out=d_h2,
-        drop_p=binding.drop_gu, drop_seed=seed_gu, row_fp8_out=dyo_row_fp8,
+        d_h2,
+        dx_out,
+        save.x_in if recomp_xmid_fused else x_mid_val,
+        save.y_o,
+        binding.w_pre_ff,
+        save.rstd_pre_ff,
+        binding.w_post_attn,
+        save.rstd_post_attn,
+        recompute_x_mid=recomp_xmid_fused,
+        h_pre_drop_out=d_h2,
+        drop_p=binding.drop_gu,
+        drop_seed=seed_gu,
+        row_fp8_out=dyo_row_fp8,
     )
 
     def _run_da_gu() -> None:
@@ -5424,13 +5519,20 @@ def _static_bwd_layer(
     )
     del dyo_row_fp8
     d_attn_2d, d_qkvg, _, _, qkvg_nvfp4_plan, use_fused_o_bwd = _bwd_o_gate_step(
-        d_gated, d_h_o, save.attn_out.reshape(tokens, q_cols), save.gate_pre, binding, seed_o,
-        needs_dx=needs_dx, dao_dst=binding.lora_o.a.grad,
+        d_gated,
+        d_h_o,
+        save.attn_out.reshape(tokens, q_cols),
+        save.gate_pre,
+        binding,
+        seed_o,
+        needs_dx=needs_dx,
+        dao_dst=binding.lora_o.a.grad,
     )
     if use_fused_o_bwd:
         ev_o_done = _dispatch_dw(
             lambda: _acc_mm(binding.lora_o.b.grad, d_y_o.t(), save.h_o, binding.lora_o.scaling),
-            d_y_o, allow_attn_only=True,
+            d_y_o,
+            allow_attn_only=True,
         )
     else:
 
@@ -5467,7 +5569,13 @@ def _static_bwd_layer(
     def _run_db_qkv() -> None:
         _acc_mm(binding.lora_q.b.grad, d_qkvg[:, :q_cols].t(), save.h_q, binding.lora_q.scaling)
         _paired_lora_db_step(
-            d_qkvg, q_cols, k_cols, save.h_k, save.h_v, binding.lora_k.scaling, binding.lora_v.scaling,
+            d_qkvg,
+            q_cols,
+            k_cols,
+            save.h_k,
+            save.h_v,
+            binding.lora_k.scaling,
+            binding.lora_v.scaling,
             grad_pair=(binding.lora_k.b.grad, binding.lora_v.b.grad),
         )
 
@@ -5489,9 +5597,19 @@ def _static_bwd_layer(
         _dispatch_dw(_run_da, dh_qkv, h_src)
 
     dx_in, _ = _bwd_qkvg_shared_step(
-        d_qkvg, save.x_in, save.rstd_in, d_x_mid, binding, batch, seq_len, seed_qkv,
-        needs_dx=needs_dx, qkvg_plan=qkvg_nvfp4_plan, prefix_preq=qkvg_prefix_preq,
-        use_bmm_kv_dh=True, on_da_qkv=_static_da_qkv,
+        d_qkvg,
+        save.x_in,
+        save.rstd_in,
+        d_x_mid,
+        binding,
+        batch,
+        seq_len,
+        seed_qkv,
+        needs_dx=needs_dx,
+        qkvg_plan=qkvg_nvfp4_plan,
+        prefix_preq=qkvg_prefix_preq,
+        use_bmm_kv_dh=True,
+        on_da_qkv=_static_da_qkv,
     )
 
     if dw_stream is not None and overlap_mode == "all":
@@ -7030,11 +7148,26 @@ def _build_text_model_forward(original):
             else:
                 next_in_norm = None
             hidden_states = _MuseGlimmerFusedLayerFn.apply(
-                hidden_states, *_layer_lora_params(binding),
-                cos if use_rope else None, sin if use_rope else None,
-                binding, attn_fn, tiers[i], mlp_tile, seeds[i], offload_session, i,
-                x_mid_flags[i], i in invertible_post_mlp, fwd_arena, swa_recomp_flags[i],
-                partial_resident[i], use_int8_partial, save_tier1_lora_h, next_in_norm, use_int4_partial
+                hidden_states,
+                *_layer_lora_params(binding),
+                cos if use_rope else None,
+                sin if use_rope else None,
+                binding,
+                attn_fn,
+                tiers[i],
+                mlp_tile,
+                seeds[i],
+                offload_session,
+                i,
+                x_mid_flags[i],
+                i in invertible_post_mlp,
+                fwd_arena,
+                swa_recomp_flags[i],
+                partial_resident[i],
+                use_int8_partial,
+                save_tier1_lora_h,
+                next_in_norm,
+                use_int4_partial,
             )
 
         del fwd_arena

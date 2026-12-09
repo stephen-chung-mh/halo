@@ -284,9 +284,25 @@ def _launch_w_aug_plan(
     batched_pack_nvfp4_bwd_fn: Callable,
 ) -> None:
     mxfp8_plan, nvfp4_plan, nvfp4_bwd_plan = plan_triple
-    for sub_rows, k_base, r_pad, sp, qp, sfp, ro, co, rl, sc in mxfp8_plan:
-        batched_pack_mxfp8_fn(sp, qp, sfp, ro, co, rl, sc, sub_rows=sub_rows, k_base=k_base, r_pad=r_pad)
-    for sub_rows, k_base, r_pad, max_active, sp, qp, sfp, sgp, ro, co, rl, sc in nvfp4_plan:
+    for sub_rows, k_base, r_pad, max_active, vec16, sp, qp, sfp, ro, co, rl, sc in mxfp8_plan:
+        if batched_pack_mxfp8_fn is batched_pack_mxfp8_lora_b:
+            batched_pack_mxfp8_fn(
+                sp,
+                qp,
+                sfp,
+                ro,
+                co,
+                rl,
+                sc,
+                sub_rows=sub_rows,
+                k_base=k_base,
+                r_pad=r_pad,
+                max_active_tiles=max_active,
+                vec16=vec16,
+            )
+        else:
+            batched_pack_mxfp8_fn(sp, qp, sfp, ro, co, rl, sc, sub_rows=sub_rows, k_base=k_base, r_pad=r_pad)
+    for sub_rows, k_base, r_pad, max_active, vec16, sp, qp, sfp, sgp, ro, co, rl, sc in nvfp4_plan:
         if batched_pack_nvfp4_fn is batched_pack_nvfp4_lora_b:
             batched_pack_nvfp4_fn(
                 sp,
@@ -301,11 +317,28 @@ def _launch_w_aug_plan(
                 k_base=k_base,
                 r_pad=r_pad,
                 max_active_tiles=max_active,
+                vec16=vec16,
             )
         else:
             batched_pack_nvfp4_fn(sp, qp, sfp, sgp, ro, co, rl, sc, sub_rows=sub_rows, k_base=k_base, r_pad=r_pad)
-    for k_sub, k_total, max_r, sp, qp, sfp, sgp, ro, co, rl, sc in nvfp4_bwd_plan:
-        batched_pack_nvfp4_bwd_fn(sp, qp, sfp, sgp, ro, co, rl, sc, k_sub=k_sub, k_total=k_total, max_r=max_r)
+    for k_sub, k_total, max_r, vec16, sp, qp, sfp, sgp, ro, co, rl, sc in nvfp4_bwd_plan:
+        if batched_pack_nvfp4_bwd_fn is batched_pack_nvfp4_bwd_lora_b:
+            batched_pack_nvfp4_bwd_fn(
+                sp,
+                qp,
+                sfp,
+                sgp,
+                ro,
+                co,
+                rl,
+                sc,
+                k_sub=k_sub,
+                k_total=k_total,
+                max_r=max_r,
+                vec16=vec16,
+            )
+        else:
+            batched_pack_nvfp4_bwd_fn(sp, qp, sfp, sgp, ro, co, rl, sc, k_sub=k_sub, k_total=k_total, max_r=max_r)
 
 
 def sync_w_aug_packs(
@@ -522,6 +555,18 @@ def sync_w_aug_packs(
                 sub_rows,
                 k_base,
                 r_pad,
+                max((((int(it[4]) % 128) + int(it[5]) + 127) // 128) for it in items),
+                (
+                    k_base % 16 == 0
+                    and r_pad % 16 == 0
+                    and all(
+                        (int(it[0]) % 16 == 0)
+                        and (int(it[1]) % 16 == 0)
+                        and (int(it[4]) % 8 == 0)
+                        and (int(it[5]) % 8 == 0)
+                        for it in items
+                    )
+                ),
                 torch.tensor([it[0] for it in items], device=dev, dtype=torch.int64),
                 torch.tensor([it[1] for it in items], device=dev, dtype=torch.int64),
                 torch.tensor([it[2] for it in items], device=dev, dtype=torch.int64),
@@ -538,6 +583,17 @@ def sync_w_aug_packs(
                 k_base,
                 r_pad,
                 max((((int(it[5]) % 64) + int(it[6]) + 63) // 64) for it in items),
+                (
+                    k_base % 32 == 0
+                    and r_pad % 32 == 0
+                    and all(
+                        (int(it[0]) % 16 == 0)
+                        and (int(it[1]) % 16 == 0)
+                        and (int(it[5]) % 8 == 0)
+                        and (int(it[6]) % 8 == 0)
+                        for it in items
+                    )
+                ),
                 torch.tensor([it[0] for it in items], device=dev, dtype=torch.int64),
                 torch.tensor([it[1] for it in items], device=dev, dtype=torch.int64),
                 torch.tensor([it[2] for it in items], device=dev, dtype=torch.int64),
@@ -554,6 +610,16 @@ def sync_w_aug_packs(
                 k_sub,
                 k_total,
                 max(it[6] for it in items),
+                (
+                    k_total % 32 == 0
+                    and all(
+                        (int(it[0]) % 16 == 0)
+                        and (int(it[1]) % 16 == 0)
+                        and (int(it[5]) % 32 == 0)
+                        and (int(it[6]) % 8 == 0)
+                        for it in items
+                    )
+                ),
                 torch.tensor([it[0] for it in items], device=dev, dtype=torch.int64),
                 torch.tensor([it[1] for it in items], device=dev, dtype=torch.int64),
                 torch.tensor([it[2] for it in items], device=dev, dtype=torch.int64),

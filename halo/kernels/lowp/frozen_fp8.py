@@ -689,6 +689,8 @@ def _batched_pack_mxfp8_lora_b_kernel(
     BLOCK_M: tl.constexpr,
     FLOOR: tl.constexpr,
     FMAX: tl.constexpr,
+    PRUNE_ACTIVE: tl.constexpr = False,
+    VEC16: tl.constexpr = False,
 ):
     """Batched 1-launch MXFP8 quantizer updating disjoint LoRA-B border columns across all layers."""
     item = tl.program_id(0)
@@ -701,32 +703,36 @@ def _batched_pack_mxfp8_lora_b_kernel(
     col_off = tl.load(col_offs_ptr + item)
     r_live = tl.load(r_lives_ptr + item)
     scale = tl.load(scales_ptr + item)
+    g_rel = (col_off // 128) + pid_g if PRUNE_ACTIVE else pid_g
+    if PRUNE_ACTIVE and g_rel * 128 >= col_off + r_live:
+        return
     m_rel = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     m_mask = m_rel < sub_rows
     m_rel64 = m_rel.to(tl.int64)
     m_abs64 = row_off + m_rel64
-    c_rel = pid_g * 128 + tl.arange(0, 128)
+    c_rel = g_rel * 128 + tl.arange(0, 128)
     c_src = c_rel - col_off
-    src_mask = m_mask[:, None] & (c_src >= 0)[None, :] & (c_src < r_live)[None, :]
-    x_2d = (
-        tl.load(src_base + m_rel64[:, None] * r_live.to(tl.int64) + c_src[None, :], mask=src_mask, other=0.0).to(
-            tl.float32
+    ps = src_base + m_rel64[:, None] * r_live.to(tl.int64) + c_src[None, :]
+    pq = q_base + m_abs64[:, None] * K_AUG + (K_BASE + c_rel)[None, :]
+    if VEC16:
+        c_blk8 = (g_rel * 16) + (tl.arange(0, 128) >> 3)
+        src_mask = (
+            m_mask[:, None] & (c_blk8 >= (col_off >> 3))[None, :] & (c_blk8 < ((col_off + r_live) >> 3))[None, :]
         )
-        * scale
-    )
+        ps = tl.max_contiguous(tl.multiple_of(ps, (1, 8)), (1, 8))
+        pq = tl.max_contiguous(tl.multiple_of(pq, (1, 16)), (1, 16))
+    else:
+        src_mask = m_mask[:, None] & (c_src >= 0)[None, :] & (c_src < r_live)[None, :]
+    x_2d = tl.load(ps, mask=src_mask, other=0.0).to(tl.float32) * scale
     x_blk = tl.reshape(x_2d, (BLOCK_M, 4, 32))
     exp, inv = _ue8m0_exp_and_inv(tl.max(tl.abs(x_blk), axis=2), FLOOR, FMAX)
     q_2d = tl.reshape((x_blk * inv[:, :, None]).to(tl.float8e4nv), (BLOCK_M, 128))
-    tl.store(
-        q_base + m_abs64[:, None] * K_AUG + (K_BASE + c_rel)[None, :],
-        q_2d,
-        mask=m_mask[:, None] & (c_rel < R_PAD)[None, :],
-    )
+    tl.store(pq, q_2d, mask=m_mask[:, None] & (c_rel < R_PAD)[None, :], eviction_policy="evict_first")
     exp_u32 = (exp & 0xFF).to(tl.uint32)
     even, odd = tl.split(tl.reshape(exp_u32, (BLOCK_M, 1, 2, 2)))
     lo16, hi16 = tl.split(even | (odd << 8))
     sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
-    g_tile = (K_BASE // 128) + pid_g
+    g_tile = (K_BASE // 128) + g_rel
     m_tile = m_abs64 // 128
     m_sub = (m_abs64 % 128) // 32
     m_in32 = m_abs64 % 32
@@ -747,6 +753,8 @@ def batched_pack_mxfp8_lora_b(
     k_base: int,
     r_pad: int,
     floor: float = 0.0,
+    max_active_tiles: int | None = None,
+    vec16: bool = False,
 ) -> None:
     """Launch a single batched Triton kernel packing uniform-row LoRA-B slices into MXFP8 ``W_aug`` borders."""
     n_items = int(src_ptrs.numel())
@@ -754,7 +762,11 @@ def batched_pack_mxfp8_lora_b(
         return
     k_aug = k_base + r_pad
     k_sf_pad_aug = ((k_aug // 32 + 3) // 4) * 4
-    _batched_pack_mxfp8_lora_b_kernel[(n_items, triton.cdiv(sub_rows, 32), r_pad // 128)](
+    total_tiles = r_pad // 128
+    prune = max_active_tiles is not None and 0 < max_active_tiles < total_tiles
+    n_tiles = max_active_tiles if prune else total_tiles
+    use_vec16 = bool(vec16 and k_base % 16 == 0 and r_pad % 16 == 0)
+    _batched_pack_mxfp8_lora_b_kernel[(n_items, triton.cdiv(sub_rows, 32), n_tiles)](
         src_ptrs,
         q_ptrs,
         sf_ptrs,
@@ -770,6 +782,8 @@ def batched_pack_mxfp8_lora_b(
         BLOCK_M=32,
         FLOOR=floor,
         FMAX=E4M3_MAX,
+        PRUNE_ACTIVE=prune,
+        VEC16=use_vec16,
         num_warps=4,
     )
 

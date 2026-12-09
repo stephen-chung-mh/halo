@@ -1915,6 +1915,7 @@ def _batched_pack_nvfp4_lora_b_kernel(
     K_SF_PAD_AUG: tl.constexpr,
     BLOCK_M: tl.constexpr,
     PRUNE_ACTIVE: tl.constexpr = False,
+    VEC16: tl.constexpr = False,
 ):
     """Batched 1-launch NVFP4 quantizer updating disjoint bi-scaled LoRA-B border columns across layers."""
     item = tl.program_id(0)
@@ -1940,13 +1941,16 @@ def _batched_pack_nvfp4_lora_b_kernel(
     m_abs64 = row_off + m_rel64
     c_rel = g_rel * 64 + tl.arange(0, 64)
     c_src = c_rel - col_off
-    src_mask = m_mask[:, None] & (c_src >= 0)[None, :] & (c_src < r_live)[None, :]
-    x_2d = (
-        tl.load(src_base + m_rel64[:, None] * r_live.to(tl.int64) + c_src[None, :], mask=src_mask, other=0.0).to(
-            tl.float32
+    ps = src_base + m_rel64[:, None] * r_live.to(tl.int64) + c_src[None, :]
+    if VEC16:
+        c_blk8 = (g_rel * 8) + (tl.arange(0, 64) >> 3)
+        src_mask = (
+            m_mask[:, None] & (c_blk8 >= (col_off >> 3))[None, :] & (c_blk8 < ((col_off + r_live) >> 3))[None, :]
         )
-        * scale
-    )
+        ps = tl.max_contiguous(tl.multiple_of(ps, (1, 8)), (1, 8))
+    else:
+        src_mask = m_mask[:, None] & (c_src >= 0)[None, :] & (c_src < r_live)[None, :]
+    x_2d = tl.load(ps, mask=src_mask, other=0.0).to(tl.float32) * scale
     x_e, x_o = tl.split(tl.reshape(x_2d, (BLOCK_M, 4, 8, 2)))
     g_max_raw = tl.maximum(tl.max(tl.abs(x_e), axis=2), tl.max(tl.abs(x_o), axis=2))
     has_nz = g_max_raw > 0.0
@@ -1963,7 +1967,10 @@ def _batched_pack_nvfp4_lora_b_kernel(
     )
     packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_M, 32))
     qk_offs = (K_BASE // 2) + g_rel * 32 + tl.arange(0, 32)
-    tl.store(q_base + m_abs64[:, None] * (K_AUG // 2) + qk_offs[None, :], packed_2d, mask=m_mask[:, None])
+    pq = q_base + m_abs64[:, None] * (K_AUG // 2) + qk_offs[None, :]
+    if VEC16:
+        pq = tl.max_contiguous(tl.multiple_of(pq, (1, 16)), (1, 16))
+    tl.store(pq, packed_2d, mask=m_mask[:, None], eviction_policy="evict_first")
 
     m_tile = m_abs64 // 128
     m_quad = (m_abs64 % 128) // 32
@@ -1993,6 +2000,7 @@ def batched_pack_nvfp4_lora_b(
     k_base: int,
     r_pad: int,
     max_active_tiles: int | None = None,
+    vec16: bool = False,
 ) -> None:
     """Launch a single batched Triton kernel packing uniform-row LoRA-B slices into NVFP4 ``W_aug`` borders.
 
@@ -2007,6 +2015,7 @@ def batched_pack_nvfp4_lora_b(
     total_tiles = r_pad // 64
     prune = max_active_tiles is not None and 0 < max_active_tiles < total_tiles
     n_tiles = max_active_tiles if prune else total_tiles
+    use_vec16 = bool(vec16 and k_base % 32 == 0 and r_pad % 32 == 0)
     _batched_pack_nvfp4_lora_b_kernel[(n_items, triton.cdiv(sub_rows, 32), n_tiles)](
         src_ptrs,
         q_ptrs,
@@ -2022,6 +2031,7 @@ def batched_pack_nvfp4_lora_b(
         K_SF_PAD_AUG=k_sf_pad_aug,
         BLOCK_M=32,
         PRUNE_ACTIVE=prune,
+        VEC16=use_vec16,
         num_warps=4,
     )
 
@@ -2103,6 +2113,7 @@ def _batched_pack_nvfp4_bwd_lora_b_kernel(
     K_TOTAL: tl.constexpr,
     K_SF_PAD: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    VEC16: tl.constexpr = False,
 ):
     """Batched 1-launch NVFP4 quantizer updating disjoint trailing N-rows ``scaling * B^T`` for backward adjoints."""
     item = tl.program_id(0)
@@ -2125,11 +2136,13 @@ def _batched_pack_nvfp4_bwd_lora_b_kernel(
     k_rel = pid_k * 64 + tl.arange(0, 64)
     k_mask = k_rel < K_SUB
 
-    b_kr = tl.load(
-        src_base + k_rel[:, None].to(tl.int64) * r_live.to(tl.int64) + r_local[None, :],
-        mask=k_mask[:, None] & r_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
+    ps = src_base + k_rel[:, None].to(tl.int64) * r_live.to(tl.int64) + r_local[None, :]
+    if VEC16:
+        r_mask_load = (r_local >> 3) < (r_live >> 3)
+        ps = tl.max_contiguous(tl.multiple_of(ps, (1, 8)), (1, 8))
+    else:
+        r_mask_load = r_mask
+    b_kr = tl.load(ps, mask=k_mask[:, None] & r_mask_load[None, :], other=0.0).to(tl.float32)
     w_rk = tl.trans(b_kr) * scale
 
     w_e, w_o = tl.split(tl.reshape(w_rk, (BLOCK_R, 4, 8, 2)))
@@ -2148,7 +2161,10 @@ def _batched_pack_nvfp4_bwd_lora_b_kernel(
     )
     packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_R, 32))
     qk_offs = (col_off // 2) + pid_k * 32 + tl.arange(0, 32)
-    tl.store(q_base + n_abs64[:, None] * (K_TOTAL // 2) + qk_offs[None, :], packed_2d, mask=r_mask[:, None])
+    pq = q_base + n_abs64[:, None] * (K_TOTAL // 2) + qk_offs[None, :]
+    if VEC16:
+        pq = tl.max_contiguous(tl.multiple_of(pq, (1, 16)), (1, 16))
+    tl.store(pq, packed_2d, mask=r_mask[:, None], eviction_policy="evict_first")
 
     m_tile = n_abs64 // 128
     m_quad = (n_abs64 % 128) // 32
@@ -2174,6 +2190,7 @@ def batched_pack_nvfp4_bwd_lora_b(
     k_sub: int,
     k_total: int,
     max_r: int,
+    vec16: bool = False,
 ) -> None:
     """Launch a single batched Triton kernel packing ``scaling * B^T`` into trailing N-rows of NVFP4 ``W_bwd_aug``."""
     n_items = int(src_ptrs.numel())
@@ -2182,6 +2199,7 @@ def batched_pack_nvfp4_bwd_lora_b(
     if k_sub % 64 != 0 or k_total % 64 != 0:
         raise ValueError(f"batched_pack_nvfp4_bwd_lora_b requires 64-aligned k_sub={k_sub}, k_total={k_total}")
     k_sf_pad = _round_up(k_total // 16, 4)
+    use_vec16 = bool(vec16 and k_total % 32 == 0)
     _batched_pack_nvfp4_bwd_lora_b_kernel[(n_items, triton.cdiv(max_r, 32), k_sub // 64)](
         src_ptrs,
         q_ptrs,
@@ -2195,6 +2213,7 @@ def batched_pack_nvfp4_bwd_lora_b(
         K_TOTAL=k_total,
         K_SF_PAD=k_sf_pad,
         BLOCK_R=32,
+        VEC16=use_vec16,
         num_warps=4,
     )
 

@@ -2937,7 +2937,8 @@ def fused_o_dx_sigmoid_gate_dao(
         and 1 <= r_dim <= 128
     ):
         r_pad = max(16, triton.next_power_of_2(r_dim))
-        bm, bn = 64, 32
+        bm = 64
+        bn = 16 if (rows <= 2048 and _is_blackwell(d_gated.device)) else 32
         split_m = 4 if (rows > 2048 and rows >= 4 * bm) else 1
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, d_gated.device)
         part_buf = (
@@ -2975,7 +2976,7 @@ def fused_o_dx_sigmoid_gate_dao(
             BM=bm,
             BN=bn,
             SPLIT_M=split_m,
-            num_warps=_num_warps if _num_warps is not None else (8 if rows <= 2048 else 4),
+            num_warps=_num_warps if _num_warps is not None else (4 if bn == 16 else (8 if rows <= 2048 else 4)),
         )
         if part_buf is not None:
             reduced = part_buf.sum(dim=0)
