@@ -237,5 +237,29 @@ def test_inverted_gradient_produces_rounded_midpoint(dtype):
     assert torch.equal(dx_recomputed.view(torch.int16), expected_dx.view(torch.int16))
 
 
+def test_tail_alias_slice_and_4way_bijection_contracts():
+    """Tail-aliasing returns disjoint 256B-aligned slices inside logits_buf and 4-way mapping is bijective."""
+    buf = torch.empty((3584, 256), dtype=torch.bfloat16)
+    c_fit = buf[:2048]
+    tail_mx = lowp_ce._tail_alias_slice(c_fit, buf, 2048 * 256)
+    assert tail_mx is not None and tail_mx.numel() == 2048 * 256
+    assert tail_mx.storage_offset() % 256 == 0
+    assert tail_mx.storage_offset() >= c_fit.numel() * c_fit.element_size()
+
+    # Full chunk has zero tail bytes -> must return None
+    assert lowp_ce._tail_alias_slice(buf, buf, 16) is None
+    # Separate storage or non-zero offset -> must return None
+    assert lowp_ce._tail_alias_slice(c_fit.clone(), buf, 256) is None
+    assert lowp_ce._tail_alias_slice(buf[1:513], buf, 256) is None
+
+    for m in (16, 17, 53, 128, 512, 1024, 1536, 2048, 3584, 3637):
+        m_pad16 = lowp_ce._round_up(m, 16)
+        q_cnt = m_pad16 // 4
+        phys = [(r % q_cnt) * 4 + (r // q_cnt) for r in range(m)]
+        assert len(set(phys)) == m
+        assert max(phys) < m_pad16
+        assert min(phys) >= 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
