@@ -89,7 +89,7 @@ def _repair_remote_module(module) -> None:
     _shim_dispatchless_eager_attention(module)
     patch_remote_llama_flash_template(module)
     _fix_legacy_tied_weights_keys(module)
-    from halo.models.families.nemotron_h import set_composite_head_accessors
+    from halo.models.families.nemotron_h import set_composite_head_accessors  # noqa: PLC0415
 
     set_composite_head_accessors(module)
 

@@ -360,7 +360,7 @@ def load_model_and_tokenizer(
         mtp_head=mtp_head,
     )
     if use_liger_kernel:
-        from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
+        from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load  # noqa: PLC0415
 
         finalize_liger_after_direct_load(training_config, use_liger_kernel, model)
     if context.policy_from_checkpoint:

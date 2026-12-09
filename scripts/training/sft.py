@@ -497,7 +497,7 @@ def main():
     )
 
     if args.generate_eval_examples:
-        from halo.callbacks.generate_examples import GenerateExamplesCallback
+        from halo.callbacks.generate_examples import GenerateExamplesCallback  # noqa: PLC0415
 
         generate_callback = GenerateExamplesCallback.from_config(args, sft_config, generate_dataset, tokenizer)
     else:

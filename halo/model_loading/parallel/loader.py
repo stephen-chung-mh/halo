@@ -62,14 +62,14 @@ logger = logging.getLogger(__name__)
 
 def apply_liger_kernel(*args, **kwargs):
     """Lazy wrapper avoiding eager ``liger_kernel`` import when ``use_liger_kernel=False``."""
-    from halo.model_loading.liger.dispatch import apply_liger_kernel as _apply_liger_kernel
+    from halo.model_loading.liger.dispatch import apply_liger_kernel as _apply_liger_kernel  # noqa: PLC0415
 
     return _apply_liger_kernel(*args, **kwargs)
 
 
 def attach_mtp_head(*args, **kwargs):
     """Lazy wrapper avoiding eager ``mtp_head`` (``liger``) import when ``mtp_head is None``."""
-    from halo.model_loading.parallel.mtp_head import attach_mtp_head as _attach_mtp_head
+    from halo.model_loading.parallel.mtp_head import attach_mtp_head as _attach_mtp_head  # noqa: PLC0415
 
     return _attach_mtp_head(*args, **kwargs)
 
@@ -250,7 +250,7 @@ def _dispatch_model_loading(
     if pc.is_tp_mode:
         return load_tp_model(*rung, preserve_checkpoint_precision=preserve_checkpoint_precision)
     if pc.has_ep_group and pc.is_cp_mode:
-        from halo.model_loading.parallel.cp import load_ep_cp_model
+        from halo.model_loading.parallel.cp import load_ep_cp_model  # noqa: PLC0415
 
         model = load_ep_cp_model(*rung, preserve_checkpoint_precision=preserve_checkpoint_precision)
         if is_global_main_process():
@@ -264,7 +264,7 @@ def _dispatch_model_loading(
             )
         return model
     if pc.is_cp_mode:
-        from halo.model_loading.parallel.cp import load_cp_model
+        from halo.model_loading.parallel.cp import load_cp_model  # noqa: PLC0415
 
         model = load_cp_model(
             *rung, preserve_checkpoint_precision=preserve_checkpoint_precision, wraps_experts=wraps_experts

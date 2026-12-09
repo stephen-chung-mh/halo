@@ -720,7 +720,7 @@ def prepare_script_preference_data(
         {"train": train_dataset, "test": eval_dataset, "generate": generate_dataset}, tokenizer, args, training_config
     )
     if args.generate_eval_examples:
-        from halo.callbacks.generate_examples import GenerateExamplesCallback
+        from halo.callbacks.generate_examples import GenerateExamplesCallback  # noqa: PLC0415
 
         generate_callback = GenerateExamplesCallback.from_config(args, training_config, generate_dataset, tokenizer)
     else:

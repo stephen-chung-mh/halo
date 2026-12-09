@@ -13,7 +13,6 @@ from transformers.cache_utils import Cache, DynamicCache
 from transformers.masking_utils import create_recurrent_attention_mask, create_sliding_window_causal_mask
 from transformers.modeling_outputs import BaseModelOutputWithPast, MoeModelOutputWithPast
 
-from halo.models.families.qwen4_exp.forwards import document_forwards_installed, document_padding_mask
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import find_attr_name
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names
@@ -200,6 +199,11 @@ def qwen4_exp_stream_forward(
             f"{type(self).__name__} runs as a non-first pipeline stage on uncached training rows only; it was "
             f"called with a cache (cache={type(cache).__name__}, use_cache={use_cache})."
         )
+    from halo.models.families.qwen4_exp.forwards import (  # noqa: PLC0415
+        document_forwards_installed,
+        document_padding_mask,
+    )
+
     if not document_forwards_installed():
         raise RuntimeError(
             f"{type(self).__name__} is a non-first pipeline stage, whose layers read the 2-D padding mask of the "

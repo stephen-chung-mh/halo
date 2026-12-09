@@ -43,6 +43,7 @@ def find_ulysses_model(model: nn.Module) -> UlyssesModel | None:
         return None
     return mod.find_ulysses_model(model)
 
+
 # Accelerate's TorchDynamoPlugin default too; reduce-overhead's CUDA graphs measure slower on EP MoE.
 DEFAULT_TORCH_COMPILE_MODE = "default"
 
