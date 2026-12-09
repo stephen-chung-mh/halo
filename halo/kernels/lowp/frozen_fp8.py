@@ -591,7 +591,7 @@ def cast_1x32_mxfp8_swizzled(
     return q, sf_u8.view(torch.float8_e8m0fnu)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _pack_mxfp8_tail_slice_kernel(
     src_ptr,
     q_aug_ptr,
@@ -1255,7 +1255,7 @@ def pack_frozen_weight_fp8(
     )
 
 
-@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["rows", "base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _swiglu_fwd_fp8_drop_kernel(
     gu_ptr,
     sw_drop_ptr,
@@ -1960,7 +1960,7 @@ def fused_post_norm_res_pre_norm_fp8_fwd(
     return (x_mid if write_x_mid else None), q, sf_ret, rstd_post, rstd_pre
 
 
-@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["rows", "base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _attn_sigmoid_gate_fp8_fwd_kernel(
     attn_ptr,
     gate_in_ptr,
@@ -2325,7 +2325,7 @@ def fused_post_norm_res_pre_norm_nvfp4_fwd(
     return x_mid, rstd_post, rstd_pre
 
 
-@triton.jit(do_not_specialize=["base_row", "thresh_u16", "drop_scale", "drop_seed"])
+@triton.jit(do_not_specialize=["rows", "base_row", "thresh_u16", "drop_scale", "drop_seed"])
 def _swiglu_fwd_nvfp4_drop_kernel(
     gu_ptr,
     sw_drop_ptr,

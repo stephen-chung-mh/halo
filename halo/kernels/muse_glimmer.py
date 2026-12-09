@@ -1583,7 +1583,7 @@ def fused_sandwich_bwd(
 # ---------------------------------------------------------------------------
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len"])
 def _qkv_qk_norm_scale_rope_fwd_kernel(
     qkvg_ptr,
     cos_ptr,
@@ -1678,7 +1678,7 @@ def _qkv_qk_norm_scale_rope_fwd_kernel(
         tl.store(v_out_ptr + out_base + HALF_D + idx, v2, mask=h_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len"])
 def _qkv_qk_norm_scale_rope_bwd_kernel(
     dq_rot_ptr,
     dk_rot_ptr,
@@ -1787,7 +1787,7 @@ def _qkv_qk_norm_scale_rope_bwd_kernel(
         tl.store(dqkvg_ptr + out_base + HALF_D + idx, v2, mask=h_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len"])
 def _qkv_qk_norm_scale_rope_fwd_1tok_kernel(
     qkvg_ptr,
     cos_ptr,
@@ -1873,7 +1873,7 @@ def _qkv_qk_norm_scale_rope_fwd_1tok_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len"])
 def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
     dq_rot_ptr,
     dk_rot_ptr,

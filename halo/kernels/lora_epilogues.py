@@ -1891,7 +1891,7 @@ def _b32_int4_row_views(
     return q_view, s_view
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _glu_fwd_and_quant_b32_int4_kernel(
     gate_up_ptr,
     sw_out_ptr,

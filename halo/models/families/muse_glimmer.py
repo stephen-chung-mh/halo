@@ -3495,6 +3495,7 @@ def _attn_sigmoid_gate_fwd_step(
     )
     o_dual_buf = fwd_arena.o_drop_buf if use_o_dual else None
     gate_view = qkvg[:, q_cols + 2 * k_cols :]
+    use_gate_u8 = dt in (torch.bfloat16, torch.float16) and env_flag("HALO_MUSE_GLIMMER_GATE_PRE_U8", True)
     can_o_fp8 = not use_o_aug and _can_fused_fp8_prequant(binding, "o", tokens, q_cols, dev, dt)
     o_be = binding.fp8.o.backend if (can_o_fp8 and binding.fp8 is not None and binding.fp8.o is not None) else ""
     if can_o_fp8 and o_dual_buf is not None:
@@ -3509,6 +3510,7 @@ def _attn_sigmoid_gate_fwd_step(
             attn_out_2d,
             gate_view,
             save_gate=save_gate,
+            gate_u8=use_gate_u8,
             q_out=gated_q_dst,
             drop_out=o_dual_buf,
             drop_p=binding.drop_o,
@@ -3534,6 +3536,7 @@ def _attn_sigmoid_gate_fwd_step(
         attn_out_2d,
         gate_view,
         save_gate=save_gate,
+        gate_u8=use_gate_u8,
         gated_out=gated_dst,
         drop_out=o_dual_buf,
         drop_p=(binding.drop_o if use_o_dual else 0.0),
@@ -4347,7 +4350,13 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                     attn_out = ctx.attn_fn(q_leaf, k_leaf, v_leaf, binding.attn_scaling, ctx.window_size)
                 del q_rot, k_rot, v_out
             gated_attn, gate_pre = fused_attn_sigmoid_gate_fwd(
-                attn_out.detach().reshape(tokens, q_cols), qkvg[:, q_cols + 2 * k_cols :], save_gate=True
+                attn_out.detach().reshape(tokens, q_cols),
+                qkvg[:, q_cols + 2 * k_cols :],
+                save_gate=True,
+                gate_u8=(
+                    attn_out.dtype in (torch.bfloat16, torch.float16)
+                    and env_flag("HALO_MUSE_GLIMMER_GATE_PRE_U8", True)
+                ),
             )
             del qkvg
             y_o = _base_mm_nt(gated_attn, binding.w_o, binding.fp8, "o")
@@ -6414,7 +6423,12 @@ def _build_text_model_forward(original):
             and vocab_size % 32 == 0
         )
 
-        def activation_budget(tile_rows: int) -> int:
+        use_gate_u8 = hidden_states.dtype in (torch.bfloat16, torch.float16) and env_flag(
+            "HALO_MUSE_GLIMMER_GATE_PRE_U8", True
+        )
+        use_arena_credit = env_flag("HALO_MUSE_GLIMMER_FWD_ARENA_CREDIT", True)
+
+        def activation_budget(tile_rows: int, *, fwd_arena_bytes: int = 0, arena_allocated: bool = False) -> int:
             return _available_activation_bytes(
                 hidden_states.device,
                 tokens=tokens,
@@ -6427,6 +6441,8 @@ def _build_text_model_forward(original):
                 compact_margin=compact_margin,
                 tile_rows=tile_rows,
                 prefer_mxfp8_chunk=prefer_mxfp8_ce,
+                fwd_arena_bytes=(fwd_arena_bytes if use_arena_credit else 0),
+                arena_allocated=arena_allocated,
             )
 
         def allocate_arena(tile_rows: int) -> _ForwardTransientArena | None:
@@ -6493,19 +6509,32 @@ def _build_text_model_forward(original):
                     lora_rank=lora_rank,
                     invertible_post_mlp=inv_cand,
                     use_int4_gu=use_int4_gu,
+                    gate_pre_u8=use_gate_u8,
                 )
 
-            predicted = activation_budget(req_mlp_tile) - arena_est
+            predicted = (
+                activation_budget(req_mlp_tile, fwd_arena_bytes=arena_est, arena_allocated=False)
+                if use_arena_credit
+                else (activation_budget(req_mlp_tile) - arena_est)
+            )
             if resident_tile(predicted) == req_mlp_tile:
                 fwd_arena = allocate_arena(req_mlp_tile)
-                avail_bytes = activation_budget(req_mlp_tile)
+                avail_bytes = activation_budget(
+                    req_mlp_tile,
+                    fwd_arena_bytes=(fwd_arena.nbytes if fwd_arena is not None else 0),
+                    arena_allocated=(fwd_arena is not None),
+                )
                 # Host staging uses 8192 rows. A larger tile must still fit fully resident after allocation.
                 mlp_tile = req_mlp_tile if avail_bytes >= predicted else resident_tile(avail_bytes)
                 if mlp_tile == _MLP_TILE_TOKENS:
                     fwd_arena = None
         if mlp_tile == _MLP_TILE_TOKENS:
             fwd_arena = allocate_arena(mlp_tile)
-            avail_bytes = activation_budget(mlp_tile)
+            avail_bytes = activation_budget(
+                mlp_tile,
+                fwd_arena_bytes=(fwd_arena.nbytes if fwd_arena is not None else 0),
+                arena_allocated=(fwd_arena is not None),
+            )
         packed_row_bytes = (
             (b32_int4_packed_row_bytes(b0.inter_dim) if use_int4_gu else b128_int8_packed_row_bytes(b0.inter_dim))
             if b0.inter_dim % 128 == 0
@@ -6551,6 +6580,7 @@ def _build_text_model_forward(original):
                 prefer_local_tier0=prefer_local,
                 max_tier0=tier0_cap,
                 save_tier1_lora_h=keep_tier1_lora_h,
+                gate_pre_u8=use_gate_u8,
             )
 
         # Strict 3-level Pareto escalation: exact Tier-0 -> residual inversion -> inversion + SWA FA replay.
@@ -6611,6 +6641,7 @@ def _build_text_model_forward(original):
                         invertible_post_mlp=invertible_post_mlp,
                         save_tier1_lora_h=save_tier1_lora_h,
                         allow_single_tile=allow_single_tile,
+                        gate_pre_u8=use_gate_u8,
                     )
                     if mixed_cap is not None:
                         max_tier0 = mixed_cap
@@ -6767,6 +6798,7 @@ def _build_text_model_forward(original):
                         invertible_post_mlp=invertible_post_mlp,
                         swa_fa_recompute=swa_fa_recompute,
                         save_tier1_lora_h=save_tier1_lora_h,
+                        gate_pre_u8=use_gate_u8,
                     )
                     lowp_active = precision_plan.is_lowp_active
                     min_tiles_per_layer = 2.0 if lowp_active else 2.75
@@ -6839,6 +6871,7 @@ def _build_text_model_forward(original):
             invertible_post_mlp=invertible_post_mlp,
             swa_fa_recompute=swa_fa_recompute,
             save_tier1_lora_h=save_tier1_lora_h,
+            gate_pre_u8=use_gate_u8,
         )
         offload_int8_active = offload_session is not None and offload_session.dtype == torch.uint8
         int8_scratch_reserve = 0
@@ -6919,6 +6952,7 @@ def _build_text_model_forward(original):
             layer_types=layer_types,
             invertible_post_mlp=invertible_post_mlp,
             swa_fa_recompute=swa_fa_recompute,
+            gate_pre_u8=use_gate_u8,
         )
         if fwd_arena is not None and (offload_int8_active or int8_scratch_reserve > 0):
             fwd_arena.gu_scratch = torch.empty(
@@ -7224,7 +7258,7 @@ def _warm_muse_glimmer(model: nn.Module) -> None:
         )
     final_norm = getattr(backbone, "norm", None)
     if final_norm is not None and not _has_hooks(final_norm):
-        dummy_x = torch.zeros((1, 1, layer0.hidden_size), device=w_q.device, dtype=w_q.dtype)
+        dummy_x = torch.zeros((1, 16, layer0.hidden_size), device=w_q.device, dtype=w_q.dtype)
         frozen_uncentered_rmsnorm(dummy_x, final_norm, trusted_uncentered=True)
         del dummy_x
     if not _shared_lora_dropout_enabled():
