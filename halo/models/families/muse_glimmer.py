@@ -6,7 +6,7 @@ from __future__ import annotations
 import functools
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from operator import attrgetter, is_
 
@@ -1782,6 +1782,22 @@ def _mlp_tiled_forward(
     owns_gu_scratch = gu_scratch is None
     saved_res: dict[int, torch.Tensor] = {}
     tile_indices = offload_session.forward_tiles(layer_idx) if offload else range((tokens + tile - 1) // tile)
+    copy_h_gu = h_gu_all is not None and h_gu_pre is not h_gu_all
+
+    def _store_h_gu(t0_i: int, t1_i: int, hg_i: torch.Tensor | None, hu_i: torch.Tensor | None) -> None:
+        if copy_h_gu:
+            assert h_gu_all is not None
+            if has_gu_aug_cols:
+                h_gu_all[t0_i:t1_i].copy_(h2[t0_i:t1_i, hidden:])
+            else:
+                assert hg_i is not None and hu_i is not None
+                h_gu_all[t0_i:t1_i, :r_g].copy_(hg_i)
+                h_gu_all[t0_i:t1_i, r_g:].copy_(hu_i)
+
+    def _down_lora_hd(sw_drop_i: torch.Tensor, t0_i: int, t1_i: int) -> torch.Tensor:
+        out_t = h_d_all[t0_i:t1_i] if h_d_all is not None else None
+        return torch.mm(sw_drop_i, lc.a_d.t(), out=out_t) if out_t is not None else torch.mm(sw_drop_i, lc.a_d.t())
+
     for ti in tile_indices:
         t0 = ti * tile
         t1 = min(t0 + tile, tokens)
@@ -1892,9 +1908,7 @@ def _mlp_tiled_forward(
                     offload_session.commit_fwd_tile(layer_idx, ti, rows)
                 else:
                     saved_res[ti] = packed_u8
-                if h_gu_all is not None and h_gu_pre is not h_gu_all:
-                    h_gu_all[t0:t1, :r_g].copy_(hg_t)
-                    h_gu_all[t0:t1, r_g:].copy_(hu_t)
+                _store_h_gu(t0, t1, hg_t, hu_t)
                 del hg_t, hu_t, gu_t
             else:
                 gu_t, hg_t, hu_t = _gu_lora_forward(
@@ -1912,12 +1926,7 @@ def _mlp_tiled_forward(
                     precomputed_h_gu=pre_h_t,
                     need_h=need_h_tile,
                 )
-                if h_gu_all is not None and h_gu_pre is not h_gu_all:
-                    if has_gu_aug_cols:
-                        h_gu_all[t0:t1].copy_(h2[t0:t1, hidden:])
-                    else:
-                        h_gu_all[t0:t1, :r_g].copy_(hg_t)
-                        h_gu_all[t0:t1, r_g:].copy_(hu_t)
+                _store_h_gu(t0, t1, hg_t, hu_t)
                 del hg_t, hu_t
                 if use_b128_nvfp4_down or use_b128_mxfp8_down:
                     host_slot = offload_session.acquire_fwd_slot(layer_idx, ti, rows) if use_int8_host else None
@@ -1978,11 +1987,7 @@ def _mlp_tiled_forward(
                     if use_b128_nvfp4_down:
                         assert binding.fp8.nvfp4_fwd_down is not None
                         if nvfp4_down_tail > 0:
-                            hd_t = (
-                                torch.mm(sw_drop_t, lc.a_d.t(), out=h_d_all[t0:t1])
-                                if h_d_all is not None
-                                else torch.mm(sw_drop_t, lc.a_d.t())
-                            )
+                            hd_t = _down_lora_hd(sw_drop_t, t0, t1)
                             pack_nvfp4_tail_slice(
                                 hd_t,
                                 d_plan.out_q,
@@ -2000,11 +2005,7 @@ def _mlp_tiled_forward(
                         del d_plan
                     elif down_tail > 0:
                         assert binding.fp8.down is not None
-                        hd_t = (
-                            torch.mm(sw_drop_t, lc.a_d.t(), out=h_d_all[t0:t1])
-                            if h_d_all is not None
-                            else torch.mm(sw_drop_t, lc.a_d.t())
-                        )
+                        hd_t = _down_lora_hd(sw_drop_t, t0, t1)
                         pack_mxfp8_tail_slice(hd_t, sw_q_t, sw_sf_t, k_base=inter, r_pad=down_tail)
                         frozen_fp8_mm_nt_prequant(sw_q_t, sw_sf_t, binding.fp8.down, out=yd_t)
                         del sw_q_t, sw_sf_t, sw_drop_t, hd_t
@@ -2013,11 +2014,7 @@ def _mlp_tiled_forward(
                         assert binding.fp8.down is not None
                         frozen_fp8_mm_nt_prequant(sw_q_t, sw_sf_t, binding.fp8.down, out=yd_t)
                         del sw_q_t, sw_sf_t
-                    hd_t = (
-                        torch.mm(sw_drop_t, lc.a_d.t(), out=h_d_all[t0:t1])
-                        if h_d_all is not None
-                        else torch.mm(sw_drop_t, lc.a_d.t())
-                    )
+                    hd_t = _down_lora_hd(sw_drop_t, t0, t1)
                     if not defer_down_lora_b:
                         fused_lora_b_add_(yd_t, hd_t, lc.b_d, binding.lora_d.scaling)
                     del sw_drop_t, hd_t
@@ -2051,9 +2048,7 @@ def _mlp_tiled_forward(
                     precomputed_h_gu=pre_h_t,
                     need_h=need_h_tile,
                 )
-                if h_gu_all is not None and h_gu_pre is not h_gu_all:
-                    h_gu_all[t0:t1, :r_g].copy_(hg_t)
-                    h_gu_all[t0:t1, r_g:].copy_(hu_t)
+                _store_h_gu(t0, t1, hg_t, hu_t)
                 del hg_t, hu_t
                 if offload:
                     offload_session.commit_fwd_tile(layer_idx, ti, rows)
@@ -2093,12 +2088,7 @@ def _mlp_tiled_forward(
                 precomputed_h_gu=pre_h_t,
                 need_h=need_h_tile,
             )
-            if h_gu_all is not None and h_gu_pre is not h_gu_all:
-                if has_gu_aug_cols:
-                    h_gu_all[t0:t1].copy_(h2[t0:t1, hidden:])
-                else:
-                    h_gu_all[t0:t1, :r_g].copy_(hg_t)
-                    h_gu_all[t0:t1, r_g:].copy_(hu_t)
+            _store_h_gu(t0, t1, hg_t, hu_t)
             del hg_t, hu_t
             if is_res:
                 saved_res[ti] = gu_t
@@ -3471,6 +3461,347 @@ def _qkvg_bwd_dx_and_dh(
     return d_h1_pre, dh_qkv
 
 
+def _attn_sigmoid_gate_fwd_step(
+    attn_out_2d: torch.Tensor,
+    qkvg: torch.Tensor,
+    binding: _LayerBinding,
+    seed_o: int | torch.Tensor,
+    *,
+    save_gate: bool,
+    fwd_arena: _ForwardTransientArena | None,
+):
+    """Run post-attention sigmoid gate with optional FP8/RowFP8 prequant across eager and static-graph paths."""
+    tokens, q_cols = attn_out_2d.shape
+    k_cols = binding.n_kv_heads * binding.head_dim
+    dev, dt, lc = attn_out_2d.device, attn_out_2d.dtype, binding.lora_cache
+    is_bw = attn_out_2d.is_cuda and _is_blackwell(dev)
+    use_o_aug = lc.w_o_aug is not None and (tokens >= 2048 or not is_bw)
+    if use_o_aug:
+        if fwd_arena is not None and fwd_arena.o_aug_cols == lc.o_aug_cols:
+            gated_aug = fwd_arena.gated_aug
+        else:
+            gated_aug = torch.empty((tokens, q_cols + lc.o_aug_cols), device=dev, dtype=dt)
+        gated_dst = gated_aug[:, :q_cols]
+    else:
+        gated_aug = None
+        gated_dst = fwd_arena.gated_attn if fwd_arena is not None else None
+
+    use_o_dual = (
+        fwd_arena is not None
+        and fwd_arena.o_drop_buf is not None
+        and fwd_arena.o_drop_disjoint_from_gate
+        and binding.drop_o > 0.0
+        and (attn_out_2d.is_cuda or dt != torch.bfloat16)
+    )
+    o_dual_buf = fwd_arena.o_drop_buf if use_o_dual else None
+    gate_view = qkvg[:, q_cols + 2 * k_cols :]
+    can_o_fp8 = not use_o_aug and _can_fused_fp8_prequant(binding, "o", tokens, q_cols, dev, dt)
+    o_be = binding.fp8.o.backend if (can_o_fp8 and binding.fp8 is not None and binding.fp8.o is not None) else ""
+    if can_o_fp8 and o_dual_buf is not None:
+        o_tail = _mxfp8_aug_tail(binding.fp8, "o", tokens) if o_be == "mxfp8" else 0
+        gated_q_dst = _arena_fp8_alias_if_disjoint(
+            fwd_arena.gated_attn if fwd_arena is not None else None,
+            tokens,
+            q_cols + o_tail,
+            (attn_out_2d, gate_view, o_dual_buf),
+        )
+        gated_q, gated_sf, gate_pre = fused_attn_sigmoid_gate_fp8_fwd(
+            attn_out_2d,
+            gate_view,
+            save_gate=save_gate,
+            q_out=gated_q_dst,
+            drop_out=o_dual_buf,
+            drop_p=binding.drop_o,
+            drop_seed=seed_o,
+            backend=o_be,
+            k_pad_tail=o_tail,
+        )
+        return None, gated_aug, o_dual_buf, (gated_q, gated_sf), gate_pre
+
+    want_rowfp8 = (not use_o_aug) and _can_hopper_rowfp8(binding, tokens, q_cols, "o", dev, dt)
+    o_row_fp8 = (
+        _alloc_rowfp8_buf(
+            tokens,
+            q_cols,
+            dev,
+            alias_buf=(fwd_arena.gated_attn if (use_o_dual and fwd_arena is not None) else None),
+            forbidden=(attn_out_2d, qkvg, o_dual_buf),
+        )
+        if want_rowfp8
+        else None
+    )
+    gated_attn, gate_pre = fused_attn_sigmoid_gate_fwd(
+        attn_out_2d,
+        gate_view,
+        save_gate=save_gate,
+        gated_out=gated_dst,
+        drop_out=o_dual_buf,
+        drop_p=(binding.drop_o if use_o_dual else 0.0),
+        drop_seed=seed_o,
+        row_fp8_out=o_row_fp8,
+    )
+    return gated_attn, gated_aug, o_dual_buf, o_row_fp8, gate_pre
+
+
+def _paired_lora_db_step(
+    dy: torch.Tensor,
+    col_offset: int,
+    col_width: int,
+    h0: torch.Tensor,
+    h1: torch.Tensor,
+    scale0: float,
+    scale1: float,
+    *,
+    grad_pair: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Compute or accumulate paired sibling LoRA-B gradients via strided batched GEMM."""
+    tokens, rank, dt = dy.shape[0], h0.shape[1], dy.dtype
+    dy_t = dy.as_strided(
+        (2, col_width, tokens), (col_width, 1, dy.stride(0)), storage_offset=dy.storage_offset() + col_offset
+    )
+    h_pair = _as_stacked_pair(h0, h1, rank)
+    if grad_pair is not None and scale0 == scale1:
+        db_view = _contiguous_grad_view(grad_pair, (2, col_width, rank))
+        if db_view is not None:
+            db_view.baddbmm_(dy_t, h_pair, beta=1.0, alpha=scale0)
+            return None
+    if scale0 == scale1:
+        db_pair = torch.baddbmm(_zero_1x1x1(dy.device, dt), dy_t, h_pair, beta=0.0, alpha=scale0)
+    else:
+        db_pair = torch.bmm(dy_t, h_pair)
+        if scale0 != 1.0:
+            db_pair[0].mul_(scale0)
+        if scale1 != 1.0:
+            db_pair[1].mul_(scale1)
+    if grad_pair is not None:
+        grad_pair[0].add_(db_pair[0])
+        grad_pair[1].add_(db_pair[1])
+        return None
+    return db_pair[0], db_pair[1]
+
+
+def _bwd_swiglu_packed_step(
+    d_y_down: torch.Tensor,
+    d_swiglu: torch.Tensor,
+    d_h_d: torch.Tensor | None,
+    gate_up: torch.Tensor,
+    binding: _LayerBinding,
+    seed_d: int | torch.Tensor,
+    *,
+    inplace_gate_up: bool,
+):
+    """Run ``down_proj`` LoRA-A add + packed SwiGLU backward across eager and static-graph paths."""
+    tokens, inter, dt, lc = d_swiglu.shape[0], binding.inter_dim, d_swiglu.dtype, binding.lora_cache
+    if d_h_d is None:
+        d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
+    _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
+    gu_entry = binding.fp8.nvfp4_gu if binding.fp8 is not None else None
+    gu_plan = (
+        prepare_nvfp4_delayed_prequant(
+            gu_entry, tokens, role="gu", device=d_swiglu.device, mode_override=_binding_nvfp4_bwd_mode(binding)
+        )
+        if (d_swiglu.is_cuda and inter >= 4096 and inter % 64 == 0)
+        else None
+    )
+    dgu_amax = (
+        torch.empty((tokens,), device=d_swiglu.device, dtype=torch.int32)
+        if (gu_plan is None and _can_hopper_regime3_swiglu_bwd(binding, tokens, 2 * inter, d_swiglu.device, dt))
+        else None
+    )
+    d_gate_up = fused_swiglu_packed_bwd_with_out(
+        gate_up,
+        d_swiglu,
+        write_swiglu_inplace=True,
+        inplace_gate_up=inplace_gate_up,
+        drop_p=binding.drop_d,
+        drop_seed=seed_d,
+        row_amax_out=dgu_amax,
+        nvfp4_plan=gu_plan,
+    )
+    return d_h_d, d_gate_up, gu_entry, gu_plan, dgu_amax
+
+
+def _bwd_o_gate_step(
+    d_gated: torch.Tensor,
+    d_h_o: torch.Tensor,
+    attn_out_2d: torch.Tensor,
+    gate_pre: torch.Tensor,
+    binding: _LayerBinding,
+    seed_o: int | torch.Tensor,
+    *,
+    needs_dx: bool,
+    dao_dst: torch.Tensor | None = None,
+    dao_dtype: torch.dtype | None = None,
+):
+    """Run ``o_proj`` LoRA-A + sigmoid-gate backward and allocate ``d_qkvg`` across eager and static-graph paths."""
+    tokens, q_cols = d_gated.shape
+    k_cols = binding.n_kv_heads * binding.head_dim
+    dev, dt, lc = d_gated.device, d_gated.dtype, binding.lora_cache
+    use_fused_o_bwd = (
+        d_gated.is_cuda
+        and tokens <= 1024
+        and q_cols % 32 == 0
+        and 1 <= lc.a_o.shape[0] <= 128
+        and dt in (torch.bfloat16, torch.float16)
+        and d_h_o.dtype == dt
+        and lc.a_o.dtype == dt
+    )
+    qkvg_prefix = q_cols + 2 * k_cols
+    qkvg_entry = binding.fp8.nvfp4_qkvg if binding.fp8 is not None else None
+    qkvg_plan = (
+        prepare_nvfp4_delayed_prequant(
+            qkvg_entry, tokens, role="qkvg", device=dev, mode_override=_binding_nvfp4_bwd_mode(binding)
+        )
+        if (
+            needs_dx
+            and not use_fused_o_bwd
+            and d_gated.is_cuda
+            and tokens >= 2048
+            and dt == torch.bfloat16
+            and q_cols >= 1024
+            and q_cols % 64 == 0
+            and qkvg_prefix % 64 == 0
+            and qkvg_entry is not None
+        )
+        else None
+    )
+    skip_bf16_dgate = (qkvg_plan is not None) or (not needs_dx and not use_fused_o_bwd)
+    d_qkvg = torch.empty((tokens, qkvg_prefix if skip_bf16_dgate else (qkvg_prefix + q_cols)), device=dev, dtype=dt)
+    if use_fused_o_bwd:
+        d_a_o = (
+            dao_dst
+            if dao_dst is not None
+            else torch.empty((lc.a_o.shape[0], q_cols), device=dev, dtype=(dao_dtype or dt))
+        )
+        d_attn_2d = fused_o_dx_sigmoid_gate_dao(
+            d_gated,
+            d_h_o,
+            lc.a_o,
+            attn_out_2d,
+            gate_pre,
+            d_qkvg[:, qkvg_prefix:],
+            d_a_o,
+            accum_dao=dao_dst is not None,
+            drop_p=binding.drop_o,
+            drop_seed=seed_o,
+        )
+        return d_attn_2d, d_qkvg, d_a_o, qkvg_entry, qkvg_plan, True
+
+    _add_dropped_mm_(d_gated, d_h_o, lc.a_o, binding.drop_o, seed_o)
+    d_attn_2d = fused_attn_sigmoid_gate_bwd(
+        d_gated,
+        attn_out_2d,
+        gate_pre,
+        None if skip_bf16_dgate else d_qkvg[:, qkvg_prefix:],
+        recompute_gated_inplace=True,
+        drop_p=binding.drop_o,
+        drop_seed=seed_o,
+        nvfp4_plan=qkvg_plan,
+        nvfp4_col_offset=qkvg_prefix,
+    )
+    return d_attn_2d, d_qkvg, None, qkvg_entry, qkvg_plan, False
+
+
+def _bwd_qkvg_shared_step(
+    d_qkvg: torch.Tensor,
+    x_2d: torch.Tensor,
+    rstd_in: torch.Tensor,
+    d_x_mid: torch.Tensor,
+    binding: _LayerBinding,
+    batch: int,
+    seq_len: int,
+    seed_qkv: int | torch.Tensor,
+    *,
+    needs_dx: bool,
+    qkvg_plan: Nvfp4DelayedPrequantPlan | None,
+    prefix_preq: bool,
+    use_bmm_kv_dh: bool,
+    on_da_qkv: Callable[[torch.Tensor, torch.Tensor], object],
+):
+    """Run shared-dropout ``qkvg`` backward + ``input_layernorm`` backward across eager and static-graph paths."""
+    tokens, hidden = x_2d.shape
+    dt, lc = d_qkvg.dtype, binding.lora_cache
+    q_cols, k_cols = binding.n_q_heads * binding.head_dim, binding.n_kv_heads * binding.head_dim
+    r_q, r_k, r_v = lc.a_q.shape[0], lc.a_k.shape[0], lc.a_v.shape[0]
+    qkvg_entry = binding.fp8.nvfp4_qkvg if binding.fp8 is not None else None
+    qkvg_bwd_aug = (
+        _nvfp4_bwd_aug_entry(binding.fp8, "qkvg", d_qkvg.device)
+        if (needs_dx and d_qkvg.is_cuda and lc.b_q.dtype == dt and lc.b_k.dtype == dt and lc.b_v.dtype == dt)
+        else None
+    )
+
+    def _dx() -> torch.Tensor:
+        return _qkvg_bwd_dx_mm(
+            d_qkvg,
+            binding,
+            hidden,
+            dt,
+            qkvg_nvfp4_entry=qkvg_entry,
+            qkvg_nvfp4_plan=qkvg_plan,
+            qkvg_bwd_aug=qkvg_bwd_aug,
+            prefix_prequantized=prefix_preq,
+        )
+
+    d_h1_pre, dh_qkv = _qkvg_bwd_dx_and_dh(
+        d_qkvg,
+        binding,
+        tokens,
+        hidden,
+        q_cols,
+        k_cols,
+        r_q,
+        r_k,
+        r_v,
+        dt,
+        qkvg_nvfp4_entry=qkvg_entry,
+        qkvg_nvfp4_plan=qkvg_plan,
+        qkvg_bwd_aug=qkvg_bwd_aug,
+        use_bmm_kv_dh=use_bmm_kv_dh,
+        prefix_prequantized=prefix_preq,
+    )
+    if (
+        needs_dx
+        and d_qkvg.is_cuda
+        and binding.drop_qkv > 0.0
+        and dh_qkv.shape[1] not in (64, 128)
+        and (_is_blackwell(d_qkvg.device) or tokens >= 2048)
+    ):
+        # Reuse dy_add's paired-lane dropout keep mask to emit h1_drop in-place over tmp_h1 (0 bit diffs, -51 launches).
+        d_h1 = d_h1_pre if d_h1_pre is not None else _dx()
+        tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
+        dx_in = centered_rmsnorm_bwd_dx(
+            d_h1,
+            x_2d,
+            binding.w_in,
+            rstd_in,
+            add_to=d_x_mid,
+            dy_add=tmp_h1,
+            dy_add_drop_p=binding.drop_qkv,
+            dy_add_seed=seed_qkv,
+            h_drop_out=tmp_h1,
+        ).view(batch, seq_len, hidden)
+        del d_h1
+        return dx_in, on_da_qkv(dh_qkv, tmp_h1)
+
+    h1_drop = centered_rmsnorm_recompute(x_2d, binding.w_in, rstd_in, drop_p=binding.drop_qkv, drop_seed=seed_qkv)
+    da_res = on_da_qkv(dh_qkv, h1_drop)
+    del h1_drop
+    dx_in = None
+    if needs_dx:
+        d_h1 = d_h1_pre if d_h1_pre is not None else _dx()
+        _add_dropped_mm_(d_h1, dh_qkv, lc.a_qkv_cat, binding.drop_qkv, seed_qkv)
+        dx_in = centered_rmsnorm_bwd_dx(d_h1, x_2d, binding.w_in, rstd_in, add_to=d_x_mid).view(batch, seq_len, hidden)
+    return dx_in, da_res
+
+
+def _layer_lora_params(b: _LayerBinding) -> tuple[nn.Parameter, ...]:
+    return (
+        b.lora_q.a, b.lora_q.b, b.lora_k.a, b.lora_k.b, b.lora_v.a, b.lora_v.b,
+        b.lora_o.a, b.lora_o.b, b.lora_g.a, b.lora_g.b, b.lora_u.a, b.lora_u.b,
+        b.lora_d.a, b.lora_d.b
+    )
+
+
 def _apply_final_norm(model: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
     if hidden_states.is_cuda and not _has_hooks(model.norm):
         return frozen_uncentered_rmsnorm(hidden_states, model.norm, trusted_uncentered=True)
@@ -3567,76 +3898,9 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             del q_rot, k_rot, v_out
 
         is_blackwell = x_2d.is_cuda and _is_blackwell(x_2d.device)
-        use_o_aug = lc.w_o_aug is not None and (tokens >= 2048 or not is_blackwell)
-        if use_o_aug:
-            if fwd_arena is not None and fwd_arena.o_aug_cols == lc.o_aug_cols:
-                gated_aug = fwd_arena.gated_aug
-            else:
-                gated_aug = torch.empty((tokens, q_cols + lc.o_aug_cols), device=x_2d.device, dtype=dt)
-            gated_dst = gated_aug[:, :q_cols]
-        else:
-            gated_aug = None
-            gated_dst = fwd_arena.gated_attn if fwd_arena is not None else None
-
-        use_o_gate_dual = (
-            fwd_arena is not None
-            and fwd_arena.o_drop_buf is not None
-            and fwd_arena.o_drop_disjoint_from_gate
-            and binding.drop_o > 0.0
-            and (x_2d.is_cuda or dt != torch.bfloat16)
+        gated_attn, gated_aug, o_dual_buf, gated_fp8, gate_pre = _attn_sigmoid_gate_fwd_step(
+            attn_out_2d, qkvg, binding, seed_o, save_gate=keep_attn, fwd_arena=fwd_arena
         )
-        o_dual_buf = fwd_arena.o_drop_buf if use_o_gate_dual else None
-        gated_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
-        can_o_fp8 = not use_o_aug and _can_fused_fp8_prequant(binding, "o", tokens, q_cols, x_2d.device, dt)
-        o_fp8_backend = (
-            binding.fp8.o.backend if (can_o_fp8 and binding.fp8 is not None and binding.fp8.o is not None) else ""
-        )
-        if can_o_fp8 and o_dual_buf is not None:
-            gate_view = qkvg[:, q_cols + 2 * k_cols :]
-            o_fp8_tail = _mxfp8_aug_tail(binding.fp8, "o", tokens) if o_fp8_backend == "mxfp8" else 0
-            gated_q_dst = _arena_fp8_alias_if_disjoint(
-                fwd_arena.gated_attn if fwd_arena is not None else None,
-                tokens,
-                q_cols + o_fp8_tail,
-                (attn_out_2d, gate_view, o_dual_buf),
-            )
-            gated_q, gated_sf, gate_pre = fused_attn_sigmoid_gate_fp8_fwd(
-                attn_out_2d,
-                gate_view,
-                save_gate=keep_attn,
-                q_out=gated_q_dst,
-                drop_out=o_dual_buf,
-                drop_p=binding.drop_o,
-                drop_seed=seed_o,
-                backend=o_fp8_backend,
-                k_pad_tail=o_fp8_tail,
-            )
-            gated_attn = None
-            gated_fp8 = (gated_q, gated_sf)
-        else:
-            want_o_rowfp8 = (not use_o_aug) and _can_hopper_rowfp8(binding, tokens, q_cols, "o", x_2d.device, dt)
-            o_row_fp8 = (
-                _alloc_rowfp8_buf(
-                    tokens,
-                    q_cols,
-                    x_2d.device,
-                    alias_buf=(fwd_arena.gated_attn if (use_o_gate_dual and fwd_arena is not None) else None),
-                    forbidden=(attn_out_2d, qkvg, o_dual_buf),
-                )
-                if want_o_rowfp8
-                else None
-            )
-            gated_attn, gate_pre = fused_attn_sigmoid_gate_fwd(
-                attn_out_2d,
-                qkvg[:, q_cols + 2 * k_cols :],
-                save_gate=keep_attn,
-                gated_out=gated_dst,
-                drop_out=o_dual_buf,
-                drop_p=(binding.drop_o if use_o_gate_dual else 0.0),
-                drop_seed=seed_o,
-                row_fp8_out=o_row_fp8,
-            )
-            gated_fp8 = o_row_fp8
         del qkvg
         if not keep_attn or drop_attn:
             del attn_out, attn_out_2d
@@ -3858,129 +4122,33 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         cos_s = cos if ctx.has_rope else empty
         sin_s = sin if ctx.has_rope else empty
 
+        base_s = (x_2d, a_q, b_q, a_k, b_k, a_v, b_v, a_o, b_o, a_g, b_g, a_u, b_u, a_d, b_d, cos_s, sin_s)
         if tier == TIER_FULL_SAVE:
             x_mid_s = x_mid if keep_x_mid else empty
             ctx.save_for_backward(
-                x_2d,
-                a_q,
-                b_q,
-                a_k,
-                b_k,
-                a_v,
-                b_v,
-                a_o,
-                b_o,
-                a_g,
-                b_g,
-                a_u,
-                b_u,
-                a_d,
-                b_d,
-                cos_s,
-                sin_s,
-                y_o,
-                gate_pre,
-                down_state,
-                gate_up,
-                x_mid_s,
-                rstd_in,
-                rstd_post_attn,
-                rstd_pre_ff,
-                rstd_post_ff,
-                q_rstd,
-                k_rstd,
-                h_q,
-                h_k,
-                h_v,
-                h_o,
-                h_g,
-                h_u,
-                h_d,
-                *extra_attn,
+                *base_s,
+                y_o, gate_pre, down_state, gate_up, x_mid_s,
+                rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
+                h_q, h_k, h_v, h_o, h_g, h_u, h_d, *extra_attn
             )
         elif tier == TIER_ATTN_KEPT_DOWN_EXEMPT:
             del gate_up
             ctx.save_for_backward(
-                x_2d,
-                a_q,
-                b_q,
-                a_k,
-                b_k,
-                a_v,
-                b_v,
-                a_o,
-                b_o,
-                a_g,
-                b_g,
-                a_u,
-                b_u,
-                a_d,
-                b_d,
-                cos_s,
-                sin_s,
-                y_o,
-                gate_pre,
-                down_state,
-                rstd_in,
-                rstd_post_attn,
-                rstd_pre_ff,
-                rstd_post_ff,
-                q_rstd,
-                k_rstd,
-                h_q,
-                h_k,
-                h_v,
-                h_o,
+                *base_s,
+                y_o, gate_pre, down_state,
+                rstd_in, rstd_post_attn, rstd_pre_ff, rstd_post_ff, q_rstd, k_rstd,
+                h_q, h_k, h_v, h_o,
                 h_g if h_g is not None else empty,
                 h_u if h_u is not None else empty,
                 h_d if h_d is not None else empty,
-                *res_saved,
-                *extra_attn,
+                *res_saved, *extra_attn
             )
         elif tier == TIER_DOWN_EXEMPT_CKPT:
             del gate_up, h_g, h_u, h_d
-            ctx.save_for_backward(
-                x_2d,
-                a_q,
-                b_q,
-                a_k,
-                b_k,
-                a_v,
-                b_v,
-                a_o,
-                b_o,
-                a_g,
-                b_g,
-                a_u,
-                b_u,
-                a_d,
-                b_d,
-                cos_s,
-                sin_s,
-                down_state,
-                rstd_post_ff,
-            )
+            ctx.save_for_backward(*base_s, down_state, rstd_post_ff)
         else:
             del gate_up, h_g, h_u, h_d, down_state, rstd_post_ff
-            ctx.save_for_backward(
-                x_2d,
-                a_q,
-                b_q,
-                a_k,
-                b_k,
-                a_v,
-                b_v,
-                a_o,
-                b_o,
-                a_g,
-                b_g,
-                a_u,
-                b_u,
-                a_d,
-                b_d,
-                cos_s,
-                sin_s,
-            )
+            ctx.save_for_backward(*base_s)
 
         return x_out.view(batch, seq_len, hidden)
 
@@ -4322,30 +4490,8 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                     return_dh=True,
                 )
                 del down_state, rstd_post_ff, grad_out
-                if d_h_d is None:
-                    d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
-                _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
-                if d_swiglu.is_cuda and inter >= 4096 and inter % 64 == 0:
-                    gu_nvfp4_plan = prepare_nvfp4_delayed_prequant(
-                        gu_nvfp4_entry,
-                        tokens,
-                        role="gu",
-                        device=d_swiglu.device,
-                        mode_override=_binding_nvfp4_bwd_mode(binding),
-                    )
-                if gu_nvfp4_plan is None and _can_hopper_regime3_swiglu_bwd(
-                    binding, tokens, 2 * inter, d_swiglu.device, dt
-                ):
-                    dgu_amax = torch.empty((tokens,), device=d_swiglu.device, dtype=torch.int32)
-                d_gate_up = fused_swiglu_packed_bwd_with_out(
-                    gate_up,
-                    d_swiglu,
-                    write_swiglu_inplace=True,
-                    inplace_gate_up=inplace_tier0_gu,
-                    drop_p=binding.drop_d,
-                    drop_seed=seed_d,
-                    row_amax_out=dgu_amax,
-                    nvfp4_plan=gu_nvfp4_plan,
+                d_h_d, d_gate_up, gu_nvfp4_entry, gu_nvfp4_plan, dgu_amax = _bwd_swiglu_packed_step(
+                    d_y_down, d_swiglu, d_h_d, gate_up, binding, seed_d, inplace_gate_up=inplace_tier0_gu
                 )
                 if h_d is None:
                     h_d = torch.mm(d_swiglu, lc.a_d.t())
@@ -4384,25 +4530,11 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             )
             del gu_nvfp4_plan, dgu_amax
             if use_bmm_gu:
-                dy_t = d_gate_up.as_strided((2, inter, tokens), (inter, 1, d_gate_up.stride(0)))
-                h_pair = _as_stacked_pair(h_g, h_u, r_g)
-                if binding.lora_g.scaling == binding.lora_u.scaling:
-                    db_pair = torch.baddbmm(
-                        _zero_1x1x1(d_gate_up.device, dt),
-                        dy_t,
-                        h_pair,
-                        beta=0.0,
-                        alpha=binding.lora_g.scaling,
-                    )
-                else:
-                    db_pair = torch.bmm(dy_t, h_pair)
-                    if binding.lora_g.scaling != 1.0:
-                        db_pair[0].mul_(binding.lora_g.scaling)
-                    if binding.lora_u.scaling != 1.0:
-                        db_pair[1].mul_(binding.lora_u.scaling)
-                d_b_g = db_pair[0]
-                d_b_u = db_pair[1]
-                del h_pair, db_pair
+                db_gu = _paired_lora_db_step(
+                    d_gate_up, 0, inter, h_g, h_u, binding.lora_g.scaling, binding.lora_u.scaling
+                )
+                assert db_gu is not None
+                d_b_g, d_b_u = db_gu
             else:
                 d_b_g = _scaled_mm_grad(d_gate_up[:, :inter].t(), h_g, binding.lora_g.scaling, b_g.dtype)
                 d_b_u = _scaled_mm_grad(d_gate_up[:, inter:].t(), h_u, binding.lora_u.scaling, b_u.dtype)
@@ -4519,80 +4651,20 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
             allow_cpu_adjoint=(_force_w_aug_override is True),
         )
         del dyo_row_fp8
-        use_fused_o_bwd = (
-            d_gated.is_cuda
-            and tokens <= 1024
-            and q_cols % 32 == 0
-            and 1 <= lc.a_o.shape[0] <= 128
-            and dt in (torch.bfloat16, torch.float16)
-            and d_h_o.dtype == dt
-            and lc.a_o.dtype == dt
-        )
         needs_dx = ctx.needs_input_grad[0]
-        qkvg_prefix_cols = q_cols + 2 * k_cols
-        qkvg_nvfp4_entry = binding.fp8.nvfp4_qkvg if binding.fp8 is not None else None
-        qkvg_nvfp4_plan = (
-            prepare_nvfp4_delayed_prequant(
-                qkvg_nvfp4_entry,
-                tokens,
-                role="qkvg",
-                device=x_2d.device,
-                mode_override=_binding_nvfp4_bwd_mode(binding),
-            )
-            if (
-                needs_dx
-                and not use_fused_o_bwd
-                and x_2d.is_cuda
-                and tokens >= 2048
-                and dt == torch.bfloat16
-                and q_cols >= 1024
-                and q_cols % 64 == 0
-                and qkvg_prefix_cols % 64 == 0
-                and qkvg_nvfp4_entry is not None
-            )
-            else None
+        d_attn_2d, d_qkvg, d_a_o, qkvg_nvfp4_entry, qkvg_nvfp4_plan, use_fused_o_bwd = _bwd_o_gate_step(
+            d_gated, d_h_o, attn_out.detach().reshape(tokens, q_cols), gate_pre, binding, seed_o,
+            needs_dx=needs_dx, dao_dtype=a_o.dtype,
         )
-        skip_bf16_dgate = (qkvg_nvfp4_plan is not None) or (not needs_dx and not use_fused_o_bwd)
-        d_qkvg = torch.empty(
-            (tokens, qkvg_prefix_cols if skip_bf16_dgate else (qkvg_prefix_cols + q_cols)),
-            device=x_2d.device,
-            dtype=dt,
-        )
+        del gate_pre
         if use_fused_o_bwd:
-            d_a_o = torch.empty((lc.a_o.shape[0], q_cols), device=x_2d.device, dtype=a_o.dtype)
-            d_attn_2d = fused_o_dx_sigmoid_gate_dao(
-                d_gated,
-                d_h_o,
-                lc.a_o,
-                attn_out.detach().reshape(tokens, q_cols),
-                gate_pre,
-                d_qkvg[:, qkvg_prefix_cols:],
-                d_a_o,
-                accum_dao=False,
-                drop_p=binding.drop_o,
-                drop_seed=seed_o,
-            )
-            del gate_pre, d_gated
+            del d_gated
             d_b_o = _scaled_mm_grad(d_y_o.t(), h_o, binding.lora_o.scaling, b_o.dtype)
             del d_y_o, d_h_o, h_o
         else:
-            _add_dropped_mm_(d_gated, d_h_o, lc.a_o, binding.drop_o, seed_o)
-            d_attn_2d = fused_attn_sigmoid_gate_bwd(
-                d_gated,
-                attn_out.detach().reshape(tokens, q_cols),
-                gate_pre,
-                None if skip_bf16_dgate else d_qkvg[:, qkvg_prefix_cols:],
-                recompute_gated_inplace=True,
-                drop_p=binding.drop_o,
-                drop_seed=seed_o,
-                nvfp4_plan=qkvg_nvfp4_plan,
-                nvfp4_col_offset=qkvg_prefix_cols,
-            )
-            gated_recomp = d_gated
-            del gate_pre, d_gated
             d_b_o = _scaled_mm_grad(d_y_o.t(), h_o, binding.lora_o.scaling, b_o.dtype)
-            d_a_o = _mm_to_dtype(d_h_o.t(), gated_recomp, a_o.dtype)
-            del d_y_o, d_h_o, gated_recomp, h_o
+            d_a_o = _mm_to_dtype(d_h_o.t(), d_gated, a_o.dtype)
+            del d_y_o, d_h_o, d_gated, h_o
 
         # --- 5. FlashAttention backward + zero-save inverse-RoPE QK-norm backward ---
         d_attn_4d = d_attn_2d.view(batch, seq_len, binding.n_q_heads, binding.head_dim)
@@ -4637,22 +4709,11 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         d_b_q = _scaled_mm_grad(d_qkvg[:, :q_cols].t(), h_q, binding.lora_q.scaling, b_q.dtype)
         use_bmm_kv_db = d_qkvg.is_cuda and r_k == r_v and d_qkvg.stride(1) == 1 and b_k.dtype == dt and b_v.dtype == dt
         if use_bmm_kv_db:
-            kv_off = d_qkvg.storage_offset() + q_cols
-            kv_t = d_qkvg.as_strided((2, k_cols, tokens), (k_cols, 1, d_qkvg.stride(0)), storage_offset=kv_off)
-            h_kv_b = _as_stacked_pair(h_k, h_v, r_k)
-            if binding.lora_k.scaling == binding.lora_v.scaling:
-                db_kv = torch.baddbmm(
-                    _zero_1x1x1(d_qkvg.device, dt), kv_t, h_kv_b, beta=0.0, alpha=binding.lora_k.scaling
-                )
-            else:
-                db_kv = torch.bmm(kv_t, h_kv_b)
-                if binding.lora_k.scaling != 1.0:
-                    db_kv[0].mul_(binding.lora_k.scaling)
-                if binding.lora_v.scaling != 1.0:
-                    db_kv[1].mul_(binding.lora_v.scaling)
-            del h_kv_b
-            d_b_k, d_b_v = db_kv[0], db_kv[1]
-            del db_kv
+            db_kv = _paired_lora_db_step(
+                d_qkvg, q_cols, k_cols, h_k, h_v, binding.lora_k.scaling, binding.lora_v.scaling
+            )
+            assert db_kv is not None
+            d_b_k, d_b_v = db_kv
         else:
             d_b_k = _scaled_mm_grad(d_qkvg[:, q_cols : q_cols + k_cols].t(), h_k, binding.lora_k.scaling, b_k.dtype)
             d_b_v = _scaled_mm_grad(
@@ -4666,120 +4727,23 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
         )
         dx_in = None
 
-        qkvg_bwd_aug = (
-            _nvfp4_bwd_aug_entry(binding.fp8, "qkvg", d_qkvg.device)
-            if (
-                needs_dx
-                and shared_qkv
-                and d_qkvg.is_cuda
-                and lc.b_q.dtype == dt
-                and lc.b_k.dtype == dt
-                and lc.b_v.dtype == dt
-            )
-            else None
-        )
-
-        def _qkvg_bwd_dx() -> torch.Tensor:
-            return _qkvg_bwd_dx_mm(
-                d_qkvg,
-                binding,
-                hidden,
-                dt,
-                qkvg_nvfp4_entry=qkvg_nvfp4_entry,
-                qkvg_nvfp4_plan=qkvg_nvfp4_plan,
-                qkvg_bwd_aug=qkvg_bwd_aug,
-                prefix_prequantized=qkvg_prefix_preq,
-            )
-
         if shared_qkv:
-            d_h1_pre, dh_qkv = _qkvg_bwd_dx_and_dh(
-                d_qkvg,
-                binding,
-                tokens,
-                hidden,
-                q_cols,
-                k_cols,
-                r_q,
-                r_k,
-                r_v,
-                dt,
-                qkvg_nvfp4_entry=qkvg_nvfp4_entry,
-                qkvg_nvfp4_plan=qkvg_nvfp4_plan,
-                qkvg_bwd_aug=qkvg_bwd_aug,
-                use_bmm_kv_dh=use_bmm_kv_dh,
-                prefix_prequantized=qkvg_prefix_preq,
-            )
             da_qkv_dt = a_q.dtype if (a_q.dtype == a_k.dtype == a_v.dtype) else torch.float32
-            use_fused_h1_drop = (
-                needs_dx
-                and d_qkvg.is_cuda
-                and binding.drop_qkv > 0.0
-                and dh_qkv.shape[1] not in (64, 128)
-                and (_is_blackwell(d_qkvg.device) or tokens >= 2048)
+
+            def _eager_da_qkv(dh_qkv: torch.Tensor, h_src: torch.Tensor):
+                d_a_qkv = _mm_to_dtype(dh_qkv.t(), h_src, da_qkv_dt)
+                return (
+                    d_a_qkv[:r_q] if d_a_qkv.dtype == a_q.dtype else d_a_qkv[:r_q].to(a_q.dtype),
+                    d_a_qkv[r_q : r_q + r_k] if d_a_qkv.dtype == a_k.dtype else d_a_qkv[r_q : r_q + r_k].to(a_k.dtype),
+                    d_a_qkv[r_q + r_k :] if d_a_qkv.dtype == a_v.dtype else d_a_qkv[r_q + r_k :].to(a_v.dtype),
+                )
+
+            dx_in, (d_a_q, d_a_k, d_a_v) = _bwd_qkvg_shared_step(
+                d_qkvg, x_2d, rstd_in, d_x_mid, binding, batch, seq_len, seed_q,
+                needs_dx=needs_dx, qkvg_plan=qkvg_nvfp4_plan, prefix_preq=qkvg_prefix_preq,
+                use_bmm_kv_dh=use_bmm_kv_dh, on_da_qkv=_eager_da_qkv,
             )
-            if use_fused_h1_drop:
-                # Reuse dy_add's paired-lane dropout keep mask to emit h1_drop in-place over tmp_h1 (0 bit diffs, -51 launches).
-                d_h1 = d_h1_pre if d_h1_pre is not None else _qkvg_bwd_dx()
-                del d_qkvg
-                tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
-                dx_in = centered_rmsnorm_bwd_dx(
-                    d_h1,
-                    x_2d,
-                    binding.w_in,
-                    rstd_in,
-                    add_to=d_x_mid,
-                    dy_add=tmp_h1,
-                    dy_add_drop_p=binding.drop_qkv,
-                    dy_add_seed=seed_q,
-                    h_drop_out=tmp_h1,
-                ).view(batch, seq_len, hidden)
-                del d_h1
-                d_a_qkv = _mm_to_dtype(dh_qkv.t(), tmp_h1, da_qkv_dt)
-                del tmp_h1
-                d_a_q = d_a_qkv[:r_q] if d_a_qkv.dtype == a_q.dtype else d_a_qkv[:r_q].to(a_q.dtype)
-                d_a_k = (
-                    d_a_qkv[r_q : r_q + r_k] if d_a_qkv.dtype == a_k.dtype else d_a_qkv[r_q : r_q + r_k].to(a_k.dtype)
-                )
-                d_a_v = d_a_qkv[r_q + r_k :] if d_a_qkv.dtype == a_v.dtype else d_a_qkv[r_q + r_k :].to(a_v.dtype)
-                del dh_qkv, d_x_mid, rstd_in
-            else:
-                h1_drop = centered_rmsnorm_recompute(
-                    x_2d, binding.w_in, rstd_in, drop_p=binding.drop_qkv, drop_seed=seed_q
-                )
-                d_a_qkv = _mm_to_dtype(dh_qkv.t(), h1_drop, da_qkv_dt)
-                d_a_q = d_a_qkv[:r_q] if d_a_qkv.dtype == a_q.dtype else d_a_qkv[:r_q].to(a_q.dtype)
-                d_a_k = (
-                    d_a_qkv[r_q : r_q + r_k] if d_a_qkv.dtype == a_k.dtype else d_a_qkv[r_q : r_q + r_k].to(a_k.dtype)
-                )
-                d_a_v = d_a_qkv[r_q + r_k :] if d_a_qkv.dtype == a_v.dtype else d_a_qkv[r_q + r_k :].to(a_v.dtype)
-                del h1_drop
-                if needs_dx:
-                    d_h1 = d_h1_pre if d_h1_pre is not None else _qkvg_bwd_dx()
-                    if (
-                        d_h1.is_cuda
-                        and (_is_blackwell(d_h1.device) or tokens >= 2048)
-                        and binding.drop_qkv > 0.0
-                        and dh_qkv.shape[1] not in (64, 128)
-                    ):
-                        # Fuse QKV LoRA-A dropout-add directly into input_layernorm backward (0 bit diffs, -51 launches).
-                        tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
-                        dx_in = centered_rmsnorm_bwd_dx(
-                            d_h1,
-                            x_2d,
-                            binding.w_in,
-                            rstd_in,
-                            add_to=d_x_mid,
-                            dy_add=tmp_h1,
-                            dy_add_drop_p=binding.drop_qkv,
-                            dy_add_seed=seed_q,
-                        ).view(batch, seq_len, hidden)
-                        del tmp_h1
-                    else:
-                        _add_dropped_mm_(d_h1, dh_qkv, lc.a_qkv_cat, binding.drop_qkv, seed_q)
-                        dx_in = centered_rmsnorm_bwd_dx(d_h1, x_2d, binding.w_in, rstd_in, add_to=d_x_mid).view(
-                            batch, seq_len, hidden
-                        )
-                del d_qkvg, dh_qkv, d_x_mid, rstd_in
+            del d_qkvg, d_x_mid, rstd_in
         else:
             d_h_q = torch.mm(d_qkvg[:, :q_cols], lc.b_q)
             if use_bmm_kv_dh:
@@ -4805,7 +4769,10 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 out_dtypes=(a_q.dtype, a_k.dtype, a_v.dtype),
             )
             if needs_dx:
-                d_h1 = _qkvg_bwd_dx()
+                d_h1 = _qkvg_bwd_dx_mm(
+                    d_qkvg, binding, hidden, dt, qkvg_nvfp4_entry=qkvg_nvfp4_entry,
+                    qkvg_nvfp4_plan=qkvg_nvfp4_plan, qkvg_bwd_aug=None, prefix_prequantized=qkvg_prefix_preq,
+                )
                 fused_masked_lora_dx_add_(
                     d_h1,
                     (d_h_q, d_h_k, d_h_v),
@@ -5138,31 +5105,8 @@ def run_fused_decoder_layer(
         )
         dropout_seeds = _sample_layer_dropout_seeds(1, has_drop)[0]
     return _MuseGlimmerFusedLayerFn.apply(
-        hidden_states,
-        binding.lora_q.a,
-        binding.lora_q.b,
-        binding.lora_k.a,
-        binding.lora_k.b,
-        binding.lora_v.a,
-        binding.lora_v.b,
-        binding.lora_o.a,
-        binding.lora_o.b,
-        binding.lora_g.a,
-        binding.lora_g.b,
-        binding.lora_u.a,
-        binding.lora_u.b,
-        binding.lora_d.a,
-        binding.lora_d.b,
-        cos,
-        sin,
-        binding,
-        attn_fn,
-        tier,
-        mlp_tile,
-        dropout_seeds,
-        None,
-        -1,
-        save_x_mid,
+        hidden_states, *_layer_lora_params(binding), cos, sin, binding, attn_fn, tier, mlp_tile, dropout_seeds,
+        None, -1, save_x_mid
     )
 
 
@@ -5223,59 +5167,9 @@ def _static_fwd_layer(
     attn_out, attn_lse = attn_fn.forward(
         q_rot, k_rot, v_out, binding.attn_scaling, _layer_window_size(binding.sliding_window, seq_len)
     )
-    use_o_aug = lc.w_o_aug is not None and (tokens >= 2048 or not is_bw)
-    gated_aug = fwd_arena.gated_aug if use_o_aug else None
-    use_o_dual = fwd_arena.o_drop_buf is not None and fwd_arena.o_drop_disjoint_from_gate and binding.drop_o > 0.0
-    o_dual_buf = fwd_arena.o_drop_buf if use_o_dual else None
-    gated_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
-    can_o_fp8 = not use_o_aug and _can_fused_fp8_prequant(binding, "o", tokens, q_cols, x.device, dt)
-    o_fp8_backend = (
-        binding.fp8.o.backend if (can_o_fp8 and binding.fp8 is not None and binding.fp8.o is not None) else ""
+    gated_attn, gated_aug, o_dual_buf, gated_fp8, gate_pre = _attn_sigmoid_gate_fwd_step(
+        attn_out.reshape(tokens, q_cols), qkvg, binding, seed_o, save_gate=True, fwd_arena=fwd_arena
     )
-    if can_o_fp8 and o_dual_buf is not None:
-        attn_2d = attn_out.reshape(tokens, q_cols)
-        gate_view = qkvg[:, q_cols + 2 * k_cols :]
-        o_fp8_tail = _mxfp8_aug_tail(binding.fp8, "o", tokens) if o_fp8_backend == "mxfp8" else 0
-        gated_q_dst = _arena_fp8_alias_if_disjoint(
-            fwd_arena.gated_attn, tokens, q_cols + o_fp8_tail, (attn_2d, gate_view, o_dual_buf)
-        )
-        gated_q, gated_sf, gate_pre = fused_attn_sigmoid_gate_fp8_fwd(
-            attn_2d,
-            gate_view,
-            save_gate=True,
-            q_out=gated_q_dst,
-            drop_out=o_dual_buf,
-            drop_p=binding.drop_o,
-            drop_seed=seed_o,
-            backend=o_fp8_backend,
-            k_pad_tail=o_fp8_tail,
-        )
-        gated_attn = None
-        gated_fp8 = (gated_q, gated_sf)
-    else:
-        want_o_rowfp8 = (not use_o_aug) and _can_hopper_rowfp8(binding, tokens, q_cols, "o", x.device, dt)
-        o_row_fp8 = (
-            _alloc_rowfp8_buf(
-                tokens,
-                q_cols,
-                x.device,
-                alias_buf=(fwd_arena.gated_attn if use_o_dual else None),
-                forbidden=(attn_out, qkvg, o_dual_buf),
-            )
-            if want_o_rowfp8
-            else None
-        )
-        gated_attn, gate_pre = fused_attn_sigmoid_gate_fwd(
-            attn_out.reshape(tokens, q_cols),
-            qkvg[:, q_cols + 2 * k_cols :],
-            save_gate=True,
-            gated_out=(gated_aug[:, :q_cols] if gated_aug is not None else fwd_arena.gated_attn),
-            drop_out=o_dual_buf,
-            drop_p=(binding.drop_o if use_o_dual else 0.0),
-            drop_seed=seed_o,
-            row_fp8_out=o_row_fp8,
-        )
-        gated_fp8 = o_row_fp8
     y_o, h_o = _o_proj_fwd(
         gated_attn,
         gated_aug,
@@ -5403,65 +5297,31 @@ def _static_bwd_layer(
     q_cols = binding.n_q_heads * binding.head_dim
     k_cols = binding.n_kv_heads * binding.head_dim
     inter = binding.inter_dim
-    r_q, r_k = lc.a_q.shape[0], lc.a_k.shape[0]
+    r_q, r_k, r_v = lc.a_q.shape[0], lc.a_k.shape[0], lc.a_v.shape[0]
     r_g = lc.a_g.shape[0]
     seed_qkv, seed_o, seed_gu, seed_d = layer_seeds
     dx_out = grad_out.reshape(tokens, hidden)
-    is_bw = _is_blackwell(grad_out.device)
     window_size = _layer_window_size(binding.sliding_window, seq_len)
     main_stream = torch.cuda.current_stream(grad_out.device)
 
     def _acc_mm(dst: torch.Tensor, lhs: torch.Tensor, rhs: torch.Tensor, alpha: float = 1.0) -> None:
         dst.addmm_(lhs, rhs, beta=1.0, alpha=alpha)
 
-    if save.x_mid is not None:
-        x_mid_val = save.x_mid
-    else:
+    recomp_xmid_fused = save.x_mid is None and not save.invert_post_ff
+    x_mid_val: torch.Tensor | None = save.x_mid
+    if x_mid_val is None and save.invert_post_ff:
         x_mid_val, _ = fused_post_norm_res_pre_norm_recompute(
-            save.x_in,
-            save.y_o,
-            binding.w_post_attn,
-            save.rstd_post_attn,
-            binding.w_pre_ff,
-            save.rstd_pre_ff,
-            write_h_next=False,
+            save.x_in, save.y_o, binding.w_post_attn, save.rstd_post_attn,
+            binding.w_pre_ff, save.rstd_pre_ff, write_h_next=False,
         )
 
     # 1. Post-FF RMSNorm + MLP backward (overwrite save.gate_up in place -> 0 d_gate_up alloc!)
     d_y_down, d_swiglu, d_h_d = _post_ff_norm_bwd_and_down_mm(
-        dx_out,
-        save.down_state,
-        binding.w_post_ff,
-        save.rstd_post_ff,
-        binding,
-        residual=(x_mid_val if save.invert_post_ff else None),
-        return_dh=True,
+        dx_out, save.down_state, binding.w_post_ff, save.rstd_post_ff, binding,
+        residual=(x_mid_val if save.invert_post_ff else None), return_dh=True,
     )
-    if d_h_d is None:
-        d_h_d = _scaled_mm_grad(d_y_down, lc.b_d, binding.lora_d.scaling, dt)
-    _add_dropped_mm_(d_swiglu, d_h_d, lc.a_d, binding.drop_d, seed_d)
-    gu_nvfp4_entry = binding.fp8.nvfp4_gu if binding.fp8 is not None else None
-    gu_nvfp4_plan = (
-        prepare_nvfp4_delayed_prequant(
-            gu_nvfp4_entry, tokens, role="gu", device=grad_out.device, mode_override=_binding_nvfp4_bwd_mode(binding)
-        )
-        if (inter >= 4096 and inter % 64 == 0 and grad_out.is_cuda)
-        else None
-    )
-    dgu_amax: torch.Tensor | None = (
-        torch.empty((tokens,), device=grad_out.device, dtype=torch.int32)
-        if (gu_nvfp4_plan is None and _can_hopper_regime3_swiglu_bwd(binding, tokens, 2 * inter, grad_out.device, dt))
-        else None
-    )
-    d_gate_up = fused_swiglu_packed_bwd_with_out(
-        save.gate_up,
-        d_swiglu,
-        write_swiglu_inplace=True,
-        inplace_gate_up=True,
-        drop_p=binding.drop_d,
-        drop_seed=seed_d,
-        row_amax_out=dgu_amax,
-        nvfp4_plan=gu_nvfp4_plan,
+    d_h_d, d_gate_up, gu_nvfp4_entry, gu_nvfp4_plan, dgu_amax = _bwd_swiglu_packed_step(
+        d_y_down, d_swiglu, d_h_d, save.gate_up, binding, seed_d, inplace_gate_up=True
     )
 
     keep_until_join: list[torch.Tensor] = []
@@ -5521,21 +5381,10 @@ def _static_bwd_layer(
     del gu_nvfp4_plan, dgu_amax
 
     def _run_db_gu() -> None:
-        dy_t = d_gate_up.as_strided((2, inter, tokens), (inter, 1, d_gate_up.stride(0)))
-        h_pair = _as_stacked_pair(save.h_g, save.h_u, r_g)
-        db_gu_view = _contiguous_grad_view((binding.lora_g.b.grad, binding.lora_u.b.grad), (2, inter, r_g))
-        if db_gu_view is not None:
-            db_gu_view.baddbmm_(dy_t, h_pair, beta=1.0, alpha=binding.lora_g.scaling)
-        else:
-            db_pair = torch.baddbmm(
-                _zero_1x1x1(d_gate_up.device, dt),
-                dy_t,
-                h_pair,
-                beta=0.0,
-                alpha=binding.lora_g.scaling,
-            )
-            binding.lora_g.b.grad.add_(db_pair[0])
-            binding.lora_u.b.grad.add_(db_pair[1])
+        _paired_lora_db_step(
+            d_gate_up, 0, inter, save.h_g, save.h_u, binding.lora_g.scaling, binding.lora_u.scaling,
+            grad_pair=(binding.lora_g.b.grad, binding.lora_u.b.grad),
+        )
 
     _dispatch_dw(_run_db_gu, d_gate_up)
     _add_dropped_mm_(d_h2, dh_gu, lc.a_gu_cat, binding.drop_gu, seed_gu)
@@ -5547,18 +5396,10 @@ def _static_bwd_layer(
         else None
     )
     d_x_mid, d_y_o = fused_sandwich_bwd(
-        d_h2,
-        dx_out,
-        x_mid_val,
-        save.y_o,
-        binding.w_pre_ff,
-        save.rstd_pre_ff,
-        binding.w_post_attn,
-        save.rstd_post_attn,
-        h_pre_drop_out=d_h2,
-        drop_p=binding.drop_gu,
-        drop_seed=seed_gu,
-        row_fp8_out=dyo_row_fp8,
+        d_h2, dx_out, save.x_in if recomp_xmid_fused else x_mid_val, save.y_o,
+        binding.w_pre_ff, save.rstd_pre_ff, binding.w_post_attn, save.rstd_post_attn,
+        recompute_x_mid=recomp_xmid_fused, h_pre_drop_out=d_h2,
+        drop_p=binding.drop_gu, drop_seed=seed_gu, row_fp8_out=dyo_row_fp8,
     )
 
     def _run_da_gu() -> None:
@@ -5582,75 +5423,16 @@ def _static_bwd_layer(
         dyo_row_fp8=dyo_row_fp8,
     )
     del dyo_row_fp8
-    use_fused_o_bwd = (
-        d_gated.is_cuda
-        and tokens <= 1024
-        and q_cols % 32 == 0
-        and 1 <= lc.a_o.shape[0] <= 128
-        and dt in (torch.bfloat16, torch.float16)
-        and d_h_o.dtype == dt
-        and lc.a_o.dtype == dt
-    )
-    qkvg_prefix_cols = q_cols + 2 * k_cols
-    qkvg_nvfp4_entry = binding.fp8.nvfp4_qkvg if binding.fp8 is not None else None
-    qkvg_nvfp4_plan = (
-        prepare_nvfp4_delayed_prequant(
-            qkvg_nvfp4_entry,
-            tokens,
-            role="qkvg",
-            device=grad_out.device,
-            mode_override=_binding_nvfp4_bwd_mode(binding),
-        )
-        if (
-            needs_dx
-            and not use_fused_o_bwd
-            and grad_out.is_cuda
-            and tokens >= 2048
-            and dt == torch.bfloat16
-            and q_cols >= 1024
-            and q_cols % 64 == 0
-            and qkvg_prefix_cols % 64 == 0
-            and qkvg_nvfp4_entry is not None
-        )
-        else None
-    )
-    skip_bf16_dgate = (qkvg_nvfp4_plan is not None) or (not needs_dx and not use_fused_o_bwd)
-    d_qkvg = torch.empty(
-        (tokens, qkvg_prefix_cols if skip_bf16_dgate else (qkvg_prefix_cols + q_cols)),
-        device=grad_out.device,
-        dtype=dt,
+    d_attn_2d, d_qkvg, _, _, qkvg_nvfp4_plan, use_fused_o_bwd = _bwd_o_gate_step(
+        d_gated, d_h_o, save.attn_out.reshape(tokens, q_cols), save.gate_pre, binding, seed_o,
+        needs_dx=needs_dx, dao_dst=binding.lora_o.a.grad,
     )
     if use_fused_o_bwd:
-        d_attn_2d = fused_o_dx_sigmoid_gate_dao(
-            d_gated,
-            d_h_o,
-            lc.a_o,
-            save.attn_out.reshape(tokens, q_cols),
-            save.gate_pre,
-            d_qkvg[:, qkvg_prefix_cols:],
-            binding.lora_o.a.grad,
-            accum_dao=True,
-            drop_p=binding.drop_o,
-            drop_seed=seed_o,
+        ev_o_done = _dispatch_dw(
+            lambda: _acc_mm(binding.lora_o.b.grad, d_y_o.t(), save.h_o, binding.lora_o.scaling),
+            d_y_o, allow_attn_only=True,
         )
-
-        def _run_dw_o() -> None:
-            _acc_mm(binding.lora_o.b.grad, d_y_o.t(), save.h_o, binding.lora_o.scaling)
-
-        ev_o_done = _dispatch_dw(_run_dw_o, d_y_o, allow_attn_only=True)
     else:
-        _add_dropped_mm_(d_gated, d_h_o, lc.a_o, binding.drop_o, seed_o)
-        d_attn_2d = fused_attn_sigmoid_gate_bwd(
-            d_gated,
-            save.attn_out.reshape(tokens, q_cols),
-            save.gate_pre,
-            None if skip_bf16_dgate else d_qkvg[:, qkvg_prefix_cols:],
-            recompute_gated_inplace=True,
-            drop_p=binding.drop_o,
-            drop_seed=seed_o,
-            nvfp4_plan=qkvg_nvfp4_plan,
-            nvfp4_col_offset=qkvg_prefix_cols,
-        )
 
         def _run_dw_o() -> None:
             _acc_mm(binding.lora_o.b.grad, d_y_o.t(), save.h_o, binding.lora_o.scaling)
@@ -5684,99 +5466,33 @@ def _static_bwd_layer(
     # 5. QKV LoRA backward + input_layernorm backward
     def _run_db_qkv() -> None:
         _acc_mm(binding.lora_q.b.grad, d_qkvg[:, :q_cols].t(), save.h_q, binding.lora_q.scaling)
-        kv_t = d_qkvg.as_strided((2, k_cols, tokens), (k_cols, 1, d_qkvg.stride(0)), storage_offset=q_cols)
-        h_kv = _as_stacked_pair(save.h_k, save.h_v, r_k)
-        db_kv_view = _contiguous_grad_view((binding.lora_k.b.grad, binding.lora_v.b.grad), (2, k_cols, r_k))
-        if db_kv_view is not None:
-            db_kv_view.baddbmm_(kv_t, h_kv, beta=1.0, alpha=binding.lora_k.scaling)
-        else:
-            db_kv = torch.baddbmm(
-                _zero_1x1x1(d_qkvg.device, dt),
-                kv_t,
-                h_kv,
-                beta=0.0,
-                alpha=binding.lora_k.scaling,
-            )
-            binding.lora_k.b.grad.add_(db_kv[0])
-            binding.lora_v.b.grad.add_(db_kv[1])
+        _paired_lora_db_step(
+            d_qkvg, q_cols, k_cols, save.h_k, save.h_v, binding.lora_k.scaling, binding.lora_v.scaling,
+            grad_pair=(binding.lora_k.b.grad, binding.lora_v.b.grad),
+        )
 
     _dispatch_dw(_run_db_qkv, d_qkvg)
 
-    qkvg_bwd_aug = (
-        _nvfp4_bwd_aug_entry(binding.fp8, "qkvg", grad_out.device)
-        if (needs_dx and grad_out.is_cuda and lc.b_q.dtype == dt and lc.b_k.dtype == dt and lc.b_v.dtype == dt)
-        else None
-    )
-
-    def _qkvg_bwd_dx() -> torch.Tensor:
-        return _qkvg_bwd_dx_mm(
-            d_qkvg,
-            binding,
-            hidden,
-            dt,
-            qkvg_nvfp4_entry=qkvg_nvfp4_entry,
-            qkvg_nvfp4_plan=qkvg_nvfp4_plan,
-            qkvg_bwd_aug=qkvg_bwd_aug,
-            prefix_prequantized=qkvg_prefix_preq,
-        )
-
-    d_h1_pre, dh_qkv = _qkvg_bwd_dx_and_dh(
-        d_qkvg,
-        binding,
-        tokens,
-        hidden,
-        q_cols,
-        k_cols,
-        r_q,
-        r_k,
-        r_k,
-        dt,
-        qkvg_nvfp4_entry=qkvg_nvfp4_entry,
-        qkvg_nvfp4_plan=qkvg_nvfp4_plan,
-        qkvg_bwd_aug=qkvg_bwd_aug,
-        use_bmm_kv_dh=True,
-        prefix_prequantized=qkvg_prefix_preq,
-    )
-
-    def _acc_da_qkv(h_src: torch.Tensor) -> None:
-        da_qkv_view = _contiguous_grad_view(
-            (binding.lora_q.a.grad, binding.lora_k.a.grad, binding.lora_v.a.grad), (r_q + 2 * r_k, hidden)
-        )
-        if da_qkv_view is not None:
-            _acc_mm(da_qkv_view, dh_qkv.t(), h_src)
-        else:
-            d_a_qkv = torch.mm(dh_qkv.t(), h_src)
-            binding.lora_q.a.grad.add_(d_a_qkv[:r_q])
-            binding.lora_k.a.grad.add_(d_a_qkv[r_q : r_q + r_k])
-            binding.lora_v.a.grad.add_(d_a_qkv[r_q + r_k :])
-
-    dx_in = None
-    if (is_bw or tokens >= 2048) and needs_dx and binding.drop_qkv > 0.0:
-        d_h1 = d_h1_pre if d_h1_pre is not None else _qkvg_bwd_dx()
-        tmp_h1 = torch.mm(dh_qkv, lc.a_qkv_cat)
-        dx_in = centered_rmsnorm_bwd_dx(
-            d_h1,
-            save.x_in,
-            binding.w_in,
-            save.rstd_in,
-            add_to=d_x_mid,
-            dy_add=tmp_h1,
-            dy_add_drop_p=binding.drop_qkv,
-            dy_add_seed=seed_qkv,
-            h_drop_out=tmp_h1,
-        ).view(batch, seq_len, hidden)
-        _dispatch_dw(lambda: _acc_da_qkv(tmp_h1), dh_qkv, tmp_h1)
-    else:
-        h1_drop = centered_rmsnorm_recompute(
-            save.x_in, binding.w_in, save.rstd_in, drop_p=binding.drop_qkv, drop_seed=seed_qkv
-        )
-        _dispatch_dw(lambda: _acc_da_qkv(h1_drop), dh_qkv, h1_drop)
-        if needs_dx:
-            d_h1 = d_h1_pre if d_h1_pre is not None else _qkvg_bwd_dx()
-            _add_dropped_mm_(d_h1, dh_qkv, lc.a_qkv_cat, binding.drop_qkv, seed_qkv)
-            dx_in = centered_rmsnorm_bwd_dx(d_h1, save.x_in, binding.w_in, save.rstd_in, add_to=d_x_mid).view(
-                batch, seq_len, hidden
+    def _static_da_qkv(dh_qkv: torch.Tensor, h_src: torch.Tensor) -> None:
+        def _run_da() -> None:
+            da_qkv_view = _contiguous_grad_view(
+                (binding.lora_q.a.grad, binding.lora_k.a.grad, binding.lora_v.a.grad), (r_q + r_k + r_v, hidden)
             )
+            if da_qkv_view is not None:
+                _acc_mm(da_qkv_view, dh_qkv.t(), h_src)
+            else:
+                d_a_qkv = torch.mm(dh_qkv.t(), h_src)
+                binding.lora_q.a.grad.add_(d_a_qkv[:r_q])
+                binding.lora_k.a.grad.add_(d_a_qkv[r_q : r_q + r_k])
+                binding.lora_v.a.grad.add_(d_a_qkv[r_q + r_k :])
+
+        _dispatch_dw(_run_da, dh_qkv, h_src)
+
+    dx_in, _ = _bwd_qkvg_shared_step(
+        d_qkvg, save.x_in, save.rstd_in, d_x_mid, binding, batch, seq_len, seed_qkv,
+        needs_dx=needs_dx, qkvg_plan=qkvg_nvfp4_plan, prefix_preq=qkvg_prefix_preq,
+        use_bmm_kv_dh=True, on_da_qkv=_static_da_qkv,
+    )
 
     if dw_stream is not None and overlap_mode == "all":
         ev_layer_done = torch.cuda.Event()
@@ -7314,39 +7030,11 @@ def _build_text_model_forward(original):
             else:
                 next_in_norm = None
             hidden_states = _MuseGlimmerFusedLayerFn.apply(
-                hidden_states,
-                binding.lora_q.a,
-                binding.lora_q.b,
-                binding.lora_k.a,
-                binding.lora_k.b,
-                binding.lora_v.a,
-                binding.lora_v.b,
-                binding.lora_o.a,
-                binding.lora_o.b,
-                binding.lora_g.a,
-                binding.lora_g.b,
-                binding.lora_u.a,
-                binding.lora_u.b,
-                binding.lora_d.a,
-                binding.lora_d.b,
-                cos if use_rope else None,
-                sin if use_rope else None,
-                binding,
-                attn_fn,
-                tiers[i],
-                mlp_tile,
-                seeds[i],
-                offload_session,
-                i,
-                x_mid_flags[i],
-                i in invertible_post_mlp,
-                fwd_arena,
-                swa_recomp_flags[i],
-                partial_resident[i],
-                use_int8_partial,
-                save_tier1_lora_h,
-                next_in_norm,
-                use_int4_partial,
+                hidden_states, *_layer_lora_params(binding),
+                cos if use_rope else None, sin if use_rope else None,
+                binding, attn_fn, tiers[i], mlp_tile, seeds[i], offload_session, i,
+                x_mid_flags[i], i in invertible_post_mlp, fwd_arena, swa_recomp_flags[i],
+                partial_resident[i], use_int8_partial, save_tier1_lora_h, next_in_norm, use_int4_partial
             )
 
         del fwd_arena

@@ -25,7 +25,7 @@ def split_drop_seed(seed: int | torch.Tensor, device: torch.device) -> tuple[int
     if dummy is None:
         dummy = torch.zeros((1,), device=device, dtype=torch.int32)
         _dummy_seed_cache[device] = dummy
-    return int(seed) & 0x7FFFFFFF, dummy, False
+    return int(seed) & 0x7FFFFFFF, dummy, True
 
 
 def scalar_seed_int(seed: int | torch.Tensor) -> int:
@@ -38,7 +38,7 @@ def scalar_seed_int(seed: int | torch.Tensor) -> int:
 def resolve_seed_u32(seed_val, seed_ptr, HAS_SEED_PTR: tl.constexpr):
     """Read per-step dropout seed from device memory inside CUDA Graphs or use immediate scalar in eager mode."""
     if HAS_SEED_PTR:
-        return tl.load(seed_ptr).to(tl.uint32)
+        return tl.load(seed_ptr).to(tl.uint32) ^ seed_val.to(tl.uint32)
     return seed_val.to(tl.uint32)
 
 

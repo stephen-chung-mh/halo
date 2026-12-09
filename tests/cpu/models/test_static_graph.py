@@ -488,6 +488,11 @@ def test_static_graph_seed_host_ring_rotates_distinct_slots():
         assert int(g.static_seeds_dev[0, 0].item()) == step
     assert len(set(ptrs[:64])) == 64
     assert ptrs[64] == ptrs[0]
+    for li in range(2):
+        for j in range(2):
+            assert g.static_seeds_dev[li, j].data_ptr() % 16 == 0
+    s_i, s_ptr, has_ptr = split_drop_seed(12345, torch.device("cpu"))
+    assert s_i == 12345 and s_ptr.data_ptr() % 16 == 0 and has_ptr is True
 
 
 def test_nvfp4_graph_phase_table_multi_occurrence_and_warmup_reset():

@@ -149,6 +149,8 @@ def _estimate_head_cache_bytes(
         if need_fp8_bwd:
             if bwd_fp8_backend == "deepgemm":
                 total += _round_up(vocab_size, 128) * hidden_dim
+            elif bwd_fp8_backend == "mxfp8":
+                total += vocab_size * hidden_dim + _round_up(hidden_dim, 128) * _round_up(vocab_size // 32, 4)
             elif bwd_fp8_backend == "scaled_mm":
                 total += vocab_size * hidden_dim
     if need_nv4:
@@ -447,7 +449,7 @@ def _can_alias_dx_perm(m: int, vocab_size: int, hidden_dim: int) -> bool:
     return _aligned_dx_perm_byte_offset(m, vocab_size) + m * hidden_dim * 2 <= 2 * m * vocab_size
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["m_rows"])
 def _add_2spike_rows_unperm_kernel(
     dx_perm_ptr,
     dx_out_ptr,
@@ -999,7 +1001,7 @@ def _ce_2spike_mxfp8_1x32_kernel(
         tl.store(out_sf_i32_ptr + sf_row_base + g_tiles.to(tl.int64) * 128, sf_word, mask=g_tiles < k_sf_pad_q)
 
 
-@triton.jit(do_not_specialize=["inv_denom_scalar"])
+@triton.jit(do_not_specialize=["inv_denom_scalar", "m_rows"])
 def _ce_2spike_mxfp8_1x32_paired_inplace_kernel(
     logits_ptr,
     bias_ptr,

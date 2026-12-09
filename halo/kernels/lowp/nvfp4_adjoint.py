@@ -1190,9 +1190,9 @@ def _const_step_ptr(device: torch.device, mod3: int) -> torch.Tensor:
     idx = device.index or 0
     tbl = _const_ring_steps.get(idx)
     if tbl is None:
-        tbl = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+        tbl = torch.tensor([[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0]], dtype=torch.int32, device=device)
         _const_ring_steps[idx] = tbl
-    return tbl[mod3 : mod3 + 1]
+    return tbl[mod3, :1]
 
 
 def _graph_step_ptr(device: torch.device) -> torch.Tensor:
@@ -1213,8 +1213,8 @@ class Nvfp4GraphPhaseTable:
     def __init__(self, device: torch.device) -> None:
         self.device = device
         self.slots: list[_WeightSlotState] = []
-        # Pre-allocate outside stream capture so no cudaMemsetAsync node is captured inside g_bwd.
-        self._slabs: list[torch.Tensor] = [torch.zeros((self._SLAB_LEN,), dtype=torch.int32, device=device)]
+        # Pre-allocate 16 B-aligned (stride 4) rows outside capture so every step_ptr keeps tt.divisibility=16.
+        self._slabs: list[torch.Tensor] = [torch.zeros((self._SLAB_LEN, 4), dtype=torch.int32, device=device)]
         self._const_slabs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         self._phase_cache: dict[tuple[int, ...], list[torch.Tensor]] = {}
         self._finalized = False
@@ -1223,9 +1223,9 @@ class Nvfp4GraphPhaseTable:
         idx = len(self.slots)
         slab_idx, offset = divmod(idx, self._SLAB_LEN)
         while len(self._slabs) <= slab_idx:
-            self._slabs.append(torch.empty((self._SLAB_LEN,), dtype=torch.int32, device=self.device))
+            self._slabs.append(torch.zeros((self._SLAB_LEN, 4), dtype=torch.int32, device=self.device))
         self.slots.append(slot)
-        return self._slabs[slab_idx][offset : offset + 1]
+        return self._slabs[slab_idx][offset, :1]
 
     def finalize(self) -> None:
         if self._finalized:
@@ -1238,9 +1238,9 @@ class Nvfp4GraphPhaseTable:
             used = min(self._SLAB_LEN, n - slab_idx * self._SLAB_LEN)
             self._const_slabs.append(
                 (
-                    torch.full((used,), 0, dtype=torch.int32, device=self.device),
-                    torch.full((used,), 1, dtype=torch.int32, device=self.device),
-                    torch.full((used,), 2, dtype=torch.int32, device=self.device),
+                    torch.full((used, 4), 0, dtype=torch.int32, device=self.device),
+                    torch.full((used, 4), 1, dtype=torch.int32, device=self.device),
+                    torch.full((used, 4), 2, dtype=torch.int32, device=self.device),
                 )
             )
 
@@ -1267,14 +1267,15 @@ class Nvfp4GraphPhaseTable:
         cached = self._phase_cache.get(phase_key)
         if cached is not None:
             for slab, src_dev in zip(self._slabs, cached, strict=True):
-                slab[: src_dev.numel()].copy_(src_dev)
+                slab[: src_dev.shape[0]].copy_(src_dev)
             return
         # Build GPU-resident slices once per periodic pattern (zero pinned-host overwrite race).
         dev_slices: list[torch.Tensor] = []
         for slab_idx, slab in enumerate(self._slabs):
             start = slab_idx * self._SLAB_LEN
             used = min(self._SLAB_LEN, n - start)
-            src_dev = torch.tensor(phases[start : start + used], dtype=torch.int32, device=self.device)
+            src_dev = torch.zeros((used, 4), dtype=torch.int32, device=self.device)
+            src_dev[:, 0] = torch.tensor(phases[start : start + used], dtype=torch.int32, device=self.device)
             slab[:used].copy_(src_dev)
             dev_slices.append(src_dev)
         if len(self._phase_cache) < self._MAX_PHASE_CACHE:
