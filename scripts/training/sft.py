@@ -5,7 +5,6 @@ import logging
 
 from trl import SFTConfig
 
-from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.callbacks.mtp import MtpAcceptanceGate
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback
 from halo.config_validation import reject_non_default_args
@@ -497,7 +496,12 @@ def main():
         {"train": train_dataset, "test": eval_dataset, "generate": generate_dataset}, tokenizer, args, sft_config
     )
 
-    generate_callback = GenerateExamplesCallback.from_config(args, sft_config, generate_dataset, tokenizer)
+    if args.generate_eval_examples:
+        from halo.callbacks.generate_examples import GenerateExamplesCallback
+
+        generate_callback = GenerateExamplesCallback.from_config(args, sft_config, generate_dataset, tokenizer)
+    else:
+        generate_callback = None
     if generate_callback is None and args.generate_eval_examples and is_global_main_process():
         logger.warning(
             "generate_eval_examples skipped: %s.",

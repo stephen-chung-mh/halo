@@ -30,7 +30,6 @@ from halo.data.collators.collator_rules import (
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.entrypoints.script import ScriptContext
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
-from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.parallel.frozen_models import load_reference_model_for_preference
 from halo.model_loading.parallel.loader import load_distributed_model, resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import fetch_checkpoint_config, probe_checkpoint
@@ -360,7 +359,10 @@ def load_model_and_tokenizer(
         check_tokenizer=partial(reject_dropped_chat_template, args),
         mtp_head=mtp_head,
     )
-    finalize_liger_after_direct_load(training_config, use_liger_kernel, model)
+    if use_liger_kernel:
+        from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
+
+        finalize_liger_after_direct_load(training_config, use_liger_kernel, model)
     if context.policy_from_checkpoint:
         model.config._name_or_path = model_config.model_name_or_path
     return model, tokenizer

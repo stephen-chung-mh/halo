@@ -21,11 +21,6 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.model_loading.liger.dispatch import (
-    sanitize_liger_config,
-    trl_reapplication_config,
-    warn_if_flce_unreachable,
-)
 from halo.model_loading.parallel.frozen_models import (
     PREFERENCE_REFERENCE_ALTERNATIVES,
     ReferenceAlternatives,
@@ -344,6 +339,8 @@ class DistributedTrainerMixin(
         training_args.fsdp = ""
         # HF re-applies Liger at train() on the wrapped model, bypassing the load-time filtering.
         if getattr(training_args, "use_liger_kernel", False):
+            from halo.model_loading.liger.dispatch import sanitize_liger_config, trl_reapplication_config
+
             safe_config = dict(getattr(training_args, "liger_kernel_config", None) or {})
             safe_config.setdefault("fused_linear_cross_entropy", False)
             training_args.liger_kernel_config = trl_reapplication_config(
@@ -374,6 +371,8 @@ class DistributedTrainerMixin(
         self._restore_trl_overrides()
         model_config = getattr(self.model, "config", None)
         if self.POLICY_GRADIENT_LOSS and model_config is not None:
+            from halo.model_loading.liger.dispatch import warn_if_flce_unreachable
+
             warn_if_flce_unreachable(model_config, type(self).__name__)
         if is_global_main_process():
             optim = optim_name(self.args.optim)

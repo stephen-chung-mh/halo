@@ -1,16 +1,19 @@
 """Wrapping the trainer's model for its parallel mode: the mode ladder, the FSDP2 wraps and what they leave out."""
 
+from __future__ import annotations
+
 import logging
 import os
+import sys
 import time
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fsdp2_for_tp
 from halo.distributed.mesh import tp_local_rank
 from halo.log import KEY_PREVIEW_COUNT
@@ -27,7 +30,18 @@ from halo.trainers.construction.trainer_rules import (
 )
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
+if TYPE_CHECKING:
+    from halo.distributed.context_parallel.ulysses_model import UlyssesModel
+
 logger = logging.getLogger(__name__)
+
+
+def find_ulysses_model(model: nn.Module) -> UlyssesModel | None:
+    """Lazy wrapper avoiding eager ``ulysses_model`` (``fla``/``liger_kernel``) imports on non-CP runs."""
+    mod = sys.modules.get("halo.distributed.context_parallel.ulysses_model")
+    if mod is None:
+        return None
+    return mod.find_ulysses_model(model)
 
 # Accelerate's TorchDynamoPlugin default too; reduce-overhead's CUDA graphs measure slower on EP MoE.
 DEFAULT_TORCH_COMPILE_MODE = "default"
