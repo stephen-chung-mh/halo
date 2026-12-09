@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from halo.kernels.lowp.nvfp4_adjoint import _nvfp4_frobenius_energy_ratio, pack_nvfp4_weight_mse
@@ -138,6 +139,7 @@ def test_remat_planner_fwd_arena_time_disjoint_algebra(monkeypatch) -> None:
         inter_dim=kw["inter_dim"],
         vocab_size=kw["vocab_size"],
         element_size=kw["element_size"],
+        device=dev,
         tile_rows=kw["tile_rows"],
     )
     b_before = _available_activation_bytes(dev, **kw, fwd_arena_bytes=arena_bytes, arena_allocated=False)
@@ -185,3 +187,7 @@ def test_blackwell_cudnn_sdpa_regime_predicate_cpu() -> None:
     assert not _want_blackwell_cudnn_sdpa(*_mk(1, 16384), (-1, -1), False, sm_major=10)
     assert not _want_blackwell_cudnn_sdpa(*_mk(32, 1024), (-1, -1), False, sm_major=10)
     assert not _want_blackwell_cudnn_sdpa(*_mk(1, 1024, d=256), (-1, -1), False, sm_major=10)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

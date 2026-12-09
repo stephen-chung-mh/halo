@@ -1074,6 +1074,7 @@ def _get_or_init_slot(
     slot = _slot_state_cache.get(key)
     if (
         slot is not None
+        and w_absmax_override is None
         and owner_ver is not None
         and src_ver is not None
         and slot.owner_ref() is owner
