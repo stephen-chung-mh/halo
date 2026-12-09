@@ -337,7 +337,7 @@ def _eval_mse_e4m3_u8(w_e, w_o, base_u8, delta: tl.constexpr, s_glob):
     return err, sf_c, packed_u32
 
 
-@triton.jit(do_not_specialize=["n_rows", "k_cols", "stride_wn", "stride_wk"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _col_rms_and_amax_partial_kernel(
     w_ptr,
     out_sq_ptr,
@@ -407,7 +407,7 @@ def _weight_col_rms_and_amax(weight_nk: torch.Tensor) -> tuple[torch.Tensor, tor
     return w_rms, w_amax
 
 
-@triton.jit(do_not_specialize=["K", "N", "stride_wk", "stride_wn", "K_AUG", "K_SF_PAD"])
+@triton.jit(do_not_specialize=["N"])
 def _pack_nvfp4_weight_mse_kernel(
     w_ptr,
     sq_ptr,
@@ -707,7 +707,7 @@ def pack_nvfp4_weight_mse(
     return q_u8, swizzle_nvfp4_scales(sf_lin), s_glob
 
 
-@triton.jit(do_not_specialize=["M", "K", "stride_xm", "K_SF_PAD"])
+@triton.jit(do_not_specialize=["M"])
 def _quant_nvfp4_ptx_dyn_kernel(
     x_ptr,
     out_q_ptr,
@@ -779,7 +779,7 @@ def _quant_nvfp4_ptx_dyn_kernel(
     tl.store(out_sf_ptr + sf_idx, s_f8, mask=m_mask[:, None] & g_mask[None, :])
 
 
-@triton.jit(do_not_specialize=["M", "K_PREFIX", "TOTAL_K", "stride_xm", "HEADROOM", "K_SF_PAD"])
+@triton.jit(do_not_specialize=["M", "HEADROOM"])
 def _quant_nvfp4_ptx_delayed_kernel(
     x_ptr,
     out_q_ptr,
@@ -1929,7 +1929,7 @@ def quantize_nvfp4_prefix(
     )
 
 
-@triton.jit(do_not_specialize=["rows", "stride_src_m", "stride_q_m", "K_BASE", "R_LIVE", "K_SF_PAD_AUG"])
+@triton.jit(do_not_specialize=["rows"])
 def _pack_nvfp4_tail_slice_kernel(
     src_ptr,
     q_aug_ptr,

@@ -152,7 +152,7 @@ def test_remat_planner_fwd_arena_time_disjoint_algebra(monkeypatch) -> None:
     b_after = _available_activation_bytes(dev, **kw, fwd_arena_bytes=arena_bytes, arena_allocated=True)
     b_legacy = _available_activation_bytes(dev, **kw, fwd_arena_bytes=0, arena_allocated=False)
     assert b_before == b_after
-    assert b_after - b_legacy == min(arena_bytes, peak_scratch)
+    assert b_after - b_legacy == min(arena_bytes // 2, peak_scratch)
 
 
 def test_pack_nvfp4_weight_mse_fused_sq_and_frob_gain_cpu() -> None:

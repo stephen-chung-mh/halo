@@ -3440,7 +3440,7 @@ def _attn_sigmoid_gate_fwd_step(
     )
     o_dual_buf = fwd_arena.o_drop_buf if use_o_dual else None
     gate_view = qkvg[:, q_cols + 2 * k_cols :]
-    use_gate_u8 = dt in (torch.bfloat16, torch.float16)
+    use_gate_u8 = dt in (torch.bfloat16, torch.float16) and tokens >= 8192
     can_o_fp8 = not use_o_aug and _can_fused_fp8_prequant(binding, "o", tokens, q_cols, dev, dt)
     o_be = binding.fp8.o.backend if (can_o_fp8 and binding.fp8 is not None and binding.fp8.o is not None) else ""
     if can_o_fp8 and o_dual_buf is not None:
@@ -4298,7 +4298,7 @@ class _MuseGlimmerFusedLayerFn(torch.autograd.Function):
                 attn_out.detach().reshape(tokens, q_cols),
                 qkvg[:, q_cols + 2 * k_cols :],
                 save_gate=True,
-                gate_u8=(attn_out.dtype in (torch.bfloat16, torch.float16)),
+                gate_u8=False,
             )
             del qkvg
             y_o = _base_mm_nt(gated_attn, binding.w_o, binding.fp8, "o")
@@ -6365,7 +6365,7 @@ def _build_text_model_forward(original):
             and vocab_size % 32 == 0
         )
 
-        use_gate_u8 = hidden_states.dtype in (torch.bfloat16, torch.float16)
+        use_gate_u8 = hidden_states.dtype in (torch.bfloat16, torch.float16) and tokens >= 8192
 
         def activation_budget(tile_rows: int, *, fwd_arena_bytes: int = 0, arena_allocated: bool = False) -> int:
             return _available_activation_bytes(
