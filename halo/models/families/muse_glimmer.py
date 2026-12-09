@@ -1012,14 +1012,8 @@ def _qkv_lora_forward(
     lc = binding.lora_cache
     rows = h1_fp8[0].shape[0] if h1_fp8 is not None else h1.shape[0]
     hidden = binding.w_qkvg.shape[1]
-    qkvg_tail = _mxfp8_aug_tail(binding.fp8, "qkvg", rows)
-    if qkvg_tail > 0:
-        assert binding.fp8 is not None and binding.fp8.qkvg is not None
-        if h1_fp8 is not None and h1_fp8[0].shape[1] == hidden + qkvg_tail:
-            h1_q, h1_sf = h1_fp8
-        else:
-            assert h1 is not None
-            h1_q, h1_sf = cast_1x32_mxfp8_swizzled(h1, floor=1e-4, k_pad_tail=qkvg_tail)
+
+    def _qkv_lora_a(*, need_cat: bool = False):
         if binding.drop_qkv <= 0.0 or _same_seed(*seeds_qkv):
             if h1_dropped is not None:
                 h1_d = h1_dropped
@@ -1031,17 +1025,22 @@ def _qkv_lora_forward(
                     else stateless_dropout(h1, binding.drop_qkv, seeds_qkv[0])
                 )
             h_qkv = torch.mm(h1_d, lc.a_qkv_cat.t())
-            r_q = lc.a_q.shape[0]
-            r_k = lc.a_k.shape[0]
-            h_q = h_qkv[:, :r_q]
-            h_k = h_qkv[:, r_q : r_q + r_k]
-            h_v = h_qkv[:, r_q + r_k :]
+            r_q, r_k = lc.a_q.shape[0], lc.a_k.shape[0]
+            return h_qkv[:, :r_q], h_qkv[:, r_q : r_q + r_k], h_qkv[:, r_q + r_k :], h_qkv
+        assert h1 is not None
+        h_q, h_k, h_v = fused_masked_lora_a_fwd(h1, (lc.a_q, lc.a_k, lc.a_v), drop_p=binding.drop_qkv, seeds=seeds_qkv)
+        return h_q, h_k, h_v, (_concat_contiguous_h(h_q, h_k, h_v) if need_cat else None)
+
+    qkvg_tail = _mxfp8_aug_tail(binding.fp8, "qkvg", rows)
+    if qkvg_tail > 0:
+        assert binding.fp8 is not None and binding.fp8.qkvg is not None
+        if h1_fp8 is not None and h1_fp8[0].shape[1] == hidden + qkvg_tail:
+            h1_q, h1_sf = h1_fp8
         else:
             assert h1 is not None
-            h_q, h_k, h_v = fused_masked_lora_a_fwd(
-                h1, (lc.a_q, lc.a_k, lc.a_v), drop_p=binding.drop_qkv, seeds=seeds_qkv
-            )
-            h_qkv = _concat_contiguous_h(h_q, h_k, h_v)
+            h1_q, h1_sf = cast_1x32_mxfp8_swizzled(h1, floor=1e-4, k_pad_tail=qkvg_tail)
+        h_q, h_k, h_v, h_qkv = _qkv_lora_a(need_cat=True)
+        assert h_qkv is not None
         pack_mxfp8_tail_slice(h_qkv, h1_q, h1_sf, k_base=hidden, r_pad=qkvg_tail)
         qkvg = _prequant_mm_nt((h1_q, h1_sf), binding.fp8.qkvg, out=out)
         return qkvg, h_q, h_k, h_v
@@ -1050,23 +1049,7 @@ def _qkv_lora_forward(
     else:
         assert h1 is not None
         qkvg = _base_mm_nt(h1, binding.w_qkvg, binding.fp8, "qkvg", out=out)
-    if binding.drop_qkv <= 0.0 or _same_seed(*seeds_qkv):
-        if h1_dropped is not None:
-            h1_d = h1_dropped
-        else:
-            h1_d = (
-                stateless_dropout_(h1, binding.drop_qkv, seeds_qkv[0])
-                if inplace_h1
-                else stateless_dropout(h1, binding.drop_qkv, seeds_qkv[0])
-            )
-        h_qkv = torch.mm(h1_d, lc.a_qkv_cat.t())
-        r_q = lc.a_q.shape[0]
-        r_k = lc.a_k.shape[0]
-        h_q = h_qkv[:, :r_q]
-        h_k = h_qkv[:, r_q : r_q + r_k]
-        h_v = h_qkv[:, r_q + r_k :]
-    else:
-        h_q, h_k, h_v = fused_masked_lora_a_fwd(h1, (lc.a_q, lc.a_k, lc.a_v), drop_p=binding.drop_qkv, seeds=seeds_qkv)
+    h_q, h_k, h_v, _ = _qkv_lora_a()
     fused_qkv_lora_b_add_(
         qkvg,
         h_q,
@@ -1177,18 +1160,8 @@ def _gu_lora_forward(
             return gate_up, h_g, h_u
         return gate_up, None, None
 
-    rows = h2_fp8[0].shape[0] if h2_fp8 is not None else h2.shape[0]
-    gu_tail = _mxfp8_aug_tail(binding.fp8, "gu", rows)
-    if gu_tail > 0:
-        assert binding.fp8 is not None and binding.fp8.gu is not None
-        if h2_fp8 is not None and len(h2_fp8) == 2 and h2_fp8[0].shape[1] == hidden + gu_tail:
-            h2_q, h2_sf = h2_fp8
-            aug_ready = h2_fp8_aug_ready
-        else:
-            assert h2 is not None
-            h2_q, h2_sf = cast_1x32_mxfp8_swizzled(h2, floor=1e-4, k_pad_tail=gu_tail)
-            aug_ready = False
-        h_g, h_u, h_gu_cat = _compute_h_gu_lora_a(
+    def _gu_lora_a(*, need_cat: bool = False):
+        return _compute_h_gu_lora_a(
             h2,
             binding,
             seeds_gu=seeds_gu,
@@ -1196,44 +1169,42 @@ def _gu_lora_forward(
             inplace_h2=inplace_h2,
             h2_dropped=h2_dropped,
             precomputed_h_gu=precomputed_h_gu,
-            need_cat=not aug_ready,
+            need_cat=need_cat,
         )
+
+    rows = h2_fp8[0].shape[0] if h2_fp8 is not None else h2.shape[0]
+    gu_tail = _mxfp8_aug_tail(binding.fp8, "gu", rows)
+    if gu_tail > 0:
+        assert binding.fp8 is not None and binding.fp8.gu is not None
+        if h2_fp8 is not None and len(h2_fp8) == 2 and h2_fp8[0].shape[1] == hidden + gu_tail:
+            h2_q, h2_sf, aug_ready = h2_fp8[0], h2_fp8[1], h2_fp8_aug_ready
+        else:
+            assert h2 is not None
+            h2_q, h2_sf = cast_1x32_mxfp8_swizzled(h2, floor=1e-4, k_pad_tail=gu_tail)
+            aug_ready = False
+        h_g, h_u, h_gu_cat = _gu_lora_a(need_cat=not aug_ready)
         if not aug_ready:
             assert h_gu_cat is not None
             pack_mxfp8_tail_slice(h_gu_cat, h2_q, h2_sf, k_base=hidden, r_pad=gu_tail)
         gate_up = _prequant_mm_nt((h2_q, h2_sf), binding.fp8.gu, out=out)
-        if need_h:
-            return gate_up, h_g, h_u
-        return gate_up, None, None
+        return (gate_up, h_g, h_u) if need_h else (gate_up, None, None)
 
     nvfp4_gu_tail = _nvfp4_aug_tail(binding.fp8, "gu", rows)
     if nvfp4_gu_tail > 0:
         assert binding.fp8 is not None and binding.fp8.nvfp4_fwd_gu is not None
         nf_gu = binding.fp8.nvfp4_fwd_gu
         if h2_fp8 is not None and len(h2_fp8) == 3 and h2_fp8[0].shape[1] == (hidden + nvfp4_gu_tail) // 2:
-            h2_q, h2_sf, h2_sg = h2_fp8
-            aug_ready = h2_fp8_aug_ready
+            h2_q, h2_sf, h2_sg, aug_ready = h2_fp8[0], h2_fp8[1], h2_fp8[2], h2_fp8_aug_ready
         else:
             assert h2 is not None
             h2_q, h2_sf, h2_sg = quantize_nvfp4_delayed_with_tail(h2, nf_gu)
             aug_ready = False
-        h_g, h_u, h_gu_cat = _compute_h_gu_lora_a(
-            h2,
-            binding,
-            seeds_gu=seeds_gu,
-            base_row=base_row,
-            inplace_h2=inplace_h2,
-            h2_dropped=h2_dropped,
-            precomputed_h_gu=precomputed_h_gu,
-            need_cat=not aug_ready,
-        )
+        h_g, h_u, h_gu_cat = _gu_lora_a(need_cat=not aug_ready)
         if not aug_ready:
             assert h_gu_cat is not None
             pack_nvfp4_tail_slice(h_gu_cat, h2_q, h2_sf, h2_sg, k_base=hidden, r_pad=nvfp4_gu_tail)
         gate_up = nvfp4_frozen_prequant_mm_slice(h2_q, h2_sf, h2_sg, nf_gu, dtype=binding.w_gu.dtype, out=out)
-        if need_h:
-            return gate_up, h_g, h_u
-        return gate_up, None, None
+        return (gate_up, h_g, h_u) if need_h else (gate_up, None, None)
 
     if h2_fp8 is not None and binding.fp8 is not None and len(h2_fp8) == 3 and binding.fp8.nvfp4_fwd_gu is not None:
         gate_up = nvfp4_frozen_prequant_mm_slice(
@@ -1244,15 +1215,7 @@ def _gu_lora_forward(
     else:
         assert h2 is not None
         gate_up = _base_mm_nt(h2, binding.w_gu, binding.fp8, "gu", out=out)
-    h_g, h_u, _ = _compute_h_gu_lora_a(
-        h2,
-        binding,
-        seeds_gu=seeds_gu,
-        base_row=base_row,
-        inplace_h2=inplace_h2,
-        h2_dropped=h2_dropped,
-        precomputed_h_gu=precomputed_h_gu,
-    )
+    h_g, h_u, _ = _gu_lora_a()
     if (
         gate_up.is_cuda
         and lc.b_gu_scaled_view is not None
@@ -2747,6 +2710,14 @@ def _o_proj_fwd(
                 drop_buf=(fwd_arena.o_drop_buf if fwd_arena is not None else None),
             )
         return torch.mm(gated_aug, lc.w_o_aug.t()), gated_aug[:, q_cols:].clone()
+
+    def _o_lora_a() -> torch.Tensor:
+        if h_o_precomputed is not None:
+            return h_o_precomputed
+        if o_dual_buf is not None:
+            return torch.mm(o_dual_buf, lc.a_o.t())
+        return fused_drop_mm_fwd(gated_attn, lc.a_o, binding.drop_o, seed_o, inplace_x=True)
+
     rows = gated_fp8[0].shape[0] if gated_fp8 is not None else gated_attn.shape[0]
     o_tail = _mxfp8_aug_tail(binding.fp8, "o", rows)
     if o_tail > 0:
@@ -2756,14 +2727,7 @@ def _o_proj_fwd(
         else:
             assert gated_attn is not None
             gq, gsf = cast_1x32_mxfp8_swizzled(gated_attn, floor=1e-4, k_pad_tail=o_tail)
-        if h_o_precomputed is not None:
-            h_o = h_o_precomputed
-        else:
-            h_o = (
-                torch.mm(o_dual_buf, lc.a_o.t())
-                if o_dual_buf is not None
-                else fused_drop_mm_fwd(gated_attn, lc.a_o, binding.drop_o, seed_o, inplace_x=True)
-            )
+        h_o = _o_lora_a()
         pack_mxfp8_tail_slice(h_o, gq, gsf, k_base=q_cols, r_pad=o_tail)
         y_o = _prequant_mm_nt((gq, gsf), binding.fp8.o)
         return y_o, h_o
@@ -2772,14 +2736,7 @@ def _o_proj_fwd(
     else:
         assert gated_attn is not None
         y_o = _base_mm_nt(gated_attn, binding.w_o, binding.fp8, "o")
-    if h_o_precomputed is not None:
-        h_o = h_o_precomputed
-    else:
-        h_o = (
-            torch.mm(o_dual_buf, lc.a_o.t())
-            if o_dual_buf is not None
-            else fused_drop_mm_fwd(gated_attn, lc.a_o, binding.drop_o, seed_o, inplace_x=True)
-        )
+    h_o = _o_lora_a()
     fused_lora_b_add_(y_o, h_o, lc.b_o, binding.lora_o.scaling)
     return y_o, h_o
 
@@ -2930,22 +2887,34 @@ def _post_attn_pre_ff_norm_fwd(
         h2_fp8 = (nvfp4_gu_plan.out_q, nvfp4_gu_plan.out_sf, nvfp4_gu_plan.s_glob_buf)
         h2 = h2_out_dst
     elif (
-        use_h2_dual
-        and not use_gu_aug
-        and (
-            (tier == TIER_FULL_SAVE and (tokens <= 2048 or gu_fp8_backend == "mxfp8"))
-            or (gu_fp8_backend == "mxfp8" and mlp_tile % 128 == 0)
+        is_dual := (
+            use_h2_dual
+            and not use_gu_aug
+            and (
+                (tier == TIER_FULL_SAVE and (tokens <= 2048 or gu_fp8_backend == "mxfp8"))
+                or (gu_fp8_backend == "mxfp8" and mlp_tile % 128 == 0)
+            )
+            and h2_tile_safe
+            and hidden <= 8192
+            and _can_fused_fp8_prequant(binding, "gu", tokens, hidden, x_2d.device, x_2d.dtype)
         )
-        and h2_tile_safe
-        and hidden <= 8192
-        and _can_fused_fp8_prequant(binding, "gu", tokens, hidden, x_2d.device, x_2d.dtype)
-    ):
-        h2_q_dst = _arena_fp8_alias_if_disjoint(
-            fwd_arena.h2 if (fwd_arena is not None and (not is_tiled_mlp or fwd_arena.y_down_disjoint)) else None,
-            tokens,
-            hidden + gu_fp8_tail,
-            (x_2d, y_o, x_mid_dst, h2_dual_buf),
-        )
+    ) or want_mxfp8_nodual:
+        if is_dual:
+            h2_q_dst = _arena_fp8_alias_if_disjoint(
+                fwd_arena.h2 if (fwd_arena is not None and (not is_tiled_mlp or fwd_arena.y_down_disjoint)) else None,
+                tokens,
+                hidden + gu_fp8_tail,
+                (x_2d, y_o, x_mid_dst, h2_dual_buf),
+            )
+            h2_out_dst, drop_p_fp8, drop_seed_fp8, fp8_bk = h2_dual_buf, binding.drop_gu, seed_gu, gu_fp8_backend
+        else:
+            h2_q_dst = None
+            h2_out_dst = (
+                h2_dst if h2_dst is not None else torch.empty((tokens, hidden), device=x_2d.device, dtype=x_2d.dtype)
+            )
+            drop_p_fp8 = binding.drop_gu if can_inplace_h2_drop else 0.0
+            drop_seed_fp8 = seed_gu if can_inplace_h2_drop else 0
+            fp8_bk = "mxfp8"
         x_mid, h2_q, h2_sf, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fp8_fwd(
             x_2d,
             y_o,
@@ -2956,39 +2925,15 @@ def _post_attn_pre_ff_norm_fwd(
             write_x_mid=True,
             x_mid_out=x_mid_dst,
             q_out=h2_q_dst,
-            h_next_drop_out=h2_dual_buf,
-            drop_p=binding.drop_gu,
-            drop_seed=seed_gu,
-            backend=gu_fp8_backend,
-            k_pad_tail=gu_fp8_tail,
-        )
-        h2_fp8 = (h2_q, h2_sf)
-        h2 = h2_dual_buf
-    elif want_mxfp8_nodual:
-        h2_out_dst = (
-            h2_dst if h2_dst is not None else torch.empty((tokens, hidden), device=x_2d.device, dtype=x_2d.dtype)
-        )
-        # All tiles read h2_fp8 for base w_gu, so writing dropped h2 directly into h2_dst hoists full-seq a_gu with 0 extra bytes.
-        inplace_drop = can_inplace_h2_drop
-        x_mid, h2_q, h2_sf, rstd_post_attn, rstd_pre_ff = fused_post_norm_res_pre_norm_fp8_fwd(
-            x_2d,
-            y_o,
-            binding.w_post_attn,
-            binding.eps_post_attn,
-            binding.w_pre_ff,
-            binding.eps_pre_ff,
-            write_x_mid=True,
-            x_mid_out=x_mid_dst,
-            q_out=None,
             h_next_drop_out=h2_out_dst,
-            drop_p=(binding.drop_gu if inplace_drop else 0.0),
-            drop_seed=(seed_gu if inplace_drop else 0),
-            backend="mxfp8",
+            drop_p=drop_p_fp8,
+            drop_seed=drop_seed_fp8,
+            backend=fp8_bk,
             k_pad_tail=gu_fp8_tail,
         )
         h2_fp8 = (h2_q, h2_sf)
         h2 = h2_out_dst
-        if inplace_drop:
+        if not is_dual and can_inplace_h2_drop:
             h2_dual_buf = h2_out_dst
             use_h2_dual = True
     else:
@@ -6455,6 +6400,17 @@ def _build_text_model_forward(original):
                 o_aug_cols=o_aug_max,
             )
 
+        tier_geom = {
+            "tokens": tokens,
+            "hidden_size": hidden,
+            "q_dim": q_dim,
+            "kv_dim": kv_dim,
+            "inter_dim": b0.inter_dim,
+            "n_q_heads": b0.n_q_heads,
+            "element_size": hidden_states.element_size(),
+            "lora_rank": lora_rank,
+            "gate_pre_u8": use_gate_u8,
+        }
         fwd_arena = None
         if (
             req_mlp_tile > _MLP_TILE_TOKENS
@@ -6491,19 +6447,11 @@ def _build_text_model_forward(original):
                     req_mlp_tile,
                     n_layers=len(layers),
                     layer_types=layer_types,
-                    tokens=tokens,
-                    hidden_size=hidden,
-                    q_dim=q_dim,
-                    kv_dim=kv_dim,
-                    inter_dim=b0.inter_dim,
-                    n_q_heads=b0.n_q_heads,
-                    element_size=hidden_states.element_size(),
                     available_bytes_for_tile=available,
                     packed_tile_bytes=b32_int4_packed_tile_bytes(req_mlp_tile, b0.inter_dim),
-                    lora_rank=lora_rank,
                     invertible_post_mlp=inv_cand,
                     use_int4_gu=use_int4_gu,
-                    gate_pre_u8=use_gate_u8,
+                    **tier_geom,
                 )
 
             predicted = activation_budget(req_mlp_tile, fwd_arena_bytes=arena_est, arena_allocated=False)
@@ -6555,22 +6503,14 @@ def _build_text_model_forward(original):
             return resolve_layer_tiers(
                 len(layers),
                 layer_types,
-                tokens=tokens,
-                hidden_size=hidden,
-                q_dim=q_dim,
-                kv_dim=kv_dim,
-                inter_dim=b0.inter_dim,
-                n_q_heads=b0.n_q_heads,
-                element_size=hidden_states.element_size(),
                 available_bytes=max(0, available),
-                lora_rank=lora_rank,
                 override=override,
                 invertible_post_mlp=inv_layers,
                 swa_fa_recompute=swa_recomp,
                 prefer_local_tier0=prefer_local,
                 max_tier0=tier0_cap,
                 save_tier1_lora_h=keep_tier1_lora_h,
-                gate_pre_u8=use_gate_u8,
+                **tier_geom,
             )
 
         # Strict 3-level Pareto escalation: exact Tier-0 -> residual inversion -> inversion + SWA FA replay.
@@ -6615,23 +6555,15 @@ def _build_text_model_forward(original):
                     mixed_cap, max_offload_layers = resolve_mixed_int8_tier0_cap(
                         tiers_inv_free,
                         layer_types,
-                        tokens=tokens,
                         tile_rows=mlp_tile,
-                        hidden_size=hidden,
-                        q_dim=q_dim,
-                        kv_dim=kv_dim,
-                        inter_dim=b0.inter_dim,
-                        n_q_heads=b0.n_q_heads,
-                        element_size=hidden_states.element_size(),
                         available_bytes=avail_bytes,
                         raw_tile_bytes=raw_tile_bytes,
                         int8_tile_bytes=packed_tile_bytes,
                         stage_deduct_bytes=stage_deduct,
-                        lora_rank=lora_rank,
                         invertible_post_mlp=invertible_post_mlp,
                         save_tier1_lora_h=save_tier1_lora_h,
                         allow_single_tile=allow_single_tile,
-                        gate_pre_u8=use_gate_u8,
+                        **tier_geom,
                     )
                     if mixed_cap is not None:
                         max_tier0 = mixed_cap
@@ -6777,18 +6709,10 @@ def _build_text_model_forward(original):
                     used_t1_est = used_tier_bytes(
                         offload_tiers,
                         layer_types,
-                        tokens=tokens,
-                        hidden_size=hidden,
-                        q_dim=q_dim,
-                        kv_dim=kv_dim,
-                        inter_dim=b0.inter_dim,
-                        n_q_heads=b0.n_q_heads,
-                        element_size=hidden_states.element_size(),
-                        lora_rank=lora_rank,
                         invertible_post_mlp=invertible_post_mlp,
                         swa_fa_recompute=swa_fa_recompute,
                         save_tier1_lora_h=save_tier1_lora_h,
-                        gate_pre_u8=use_gate_u8,
+                        **tier_geom,
                     )
                     lowp_active = precision_plan.is_lowp_active
                     min_tiles_per_layer = 2.0 if lowp_active else 2.75
@@ -6850,18 +6774,10 @@ def _build_text_model_forward(original):
         used_base = used_tier_bytes(
             tiers,
             layer_types,
-            tokens=tokens,
-            hidden_size=hidden,
-            q_dim=q_dim,
-            kv_dim=kv_dim,
-            inter_dim=b0.inter_dim,
-            n_q_heads=b0.n_q_heads,
-            element_size=hidden_states.element_size(),
-            lora_rank=lora_rank,
             invertible_post_mlp=invertible_post_mlp,
             swa_fa_recompute=swa_fa_recompute,
             save_tier1_lora_h=save_tier1_lora_h,
-            gate_pre_u8=use_gate_u8,
+            **tier_geom,
         )
         offload_int8_active = offload_session is not None and offload_session.dtype == torch.uint8
         int8_scratch_reserve = 0
@@ -6930,19 +6846,11 @@ def _build_text_model_forward(original):
 
         x_mid_flags = resolve_x_mid_retention(
             tiers,
-            tokens=tokens,
-            hidden_size=hidden,
-            q_dim=q_dim,
-            kv_dim=kv_dim,
-            inter_dim=b0.inter_dim,
-            n_q_heads=b0.n_q_heads,
-            element_size=hidden_states.element_size(),
             available_bytes=max(0, plan_avail_bytes - partial_bytes_used - swa_restored_bytes - int8_scratch_reserve),
-            lora_rank=lora_rank,
             layer_types=layer_types,
             invertible_post_mlp=invertible_post_mlp,
             swa_fa_recompute=swa_fa_recompute,
-            gate_pre_u8=use_gate_u8,
+            **tier_geom,
         )
         if fwd_arena is not None and (offload_int8_active or int8_scratch_reserve > 0):
             fwd_arena.gu_scratch = torch.empty(

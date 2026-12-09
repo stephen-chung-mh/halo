@@ -198,39 +198,29 @@ def _get_or_pack_head_weights(
     if free_bytes + cached_free < need_bytes + _FREE_MEM_SAFETY_BYTES:
         return None
 
+    def _pack_fp8(backend: str, *, need_fwd: bool, need_bwd: bool) -> FrozenFP8Weight | None:
+        if backend == "deepgemm" and vocab_pad128 != vocab_size:
+            w_pad = torch.zeros((vocab_pad128, hidden_dim), device=w_eff.device, dtype=w_eff.dtype)
+            w_pad[:vocab_size].copy_(w_eff)
+            pack = pack_frozen_weight_fp8(w_pad, need_fwd=need_fwd, need_bwd=need_bwd, backend="deepgemm")
+            del w_pad
+            return pack
+        return pack_frozen_weight_fp8(w_eff, need_fwd=need_fwd, need_bwd=need_bwd, backend=backend)
+
     fp8_fwd: FrozenFP8Weight | None = None
     fp8_bwd: FrozenFP8Weight | None = None
     if need_fp8_fwd and need_fp8_bwd and fwd_fp8_backend == bwd_fp8_backend and fwd_fp8_backend is not None:
-        if fwd_fp8_backend == "deepgemm" and vocab_pad128 != vocab_size:
-            w_pad = torch.zeros((vocab_pad128, hidden_dim), device=w_eff.device, dtype=w_eff.dtype)
-            w_pad[:vocab_size].copy_(w_eff)
-            fp8_pack = pack_frozen_weight_fp8(w_pad, need_fwd=True, need_bwd=True, backend="deepgemm")
-            del w_pad
-        else:
-            fp8_pack = pack_frozen_weight_fp8(w_eff, need_fwd=True, need_bwd=True, backend=fwd_fp8_backend)
+        fp8_pack = _pack_fp8(fwd_fp8_backend, need_fwd=True, need_bwd=True)
         if fp8_pack is None:
             return None
-        fp8_fwd = fp8_pack
-        fp8_bwd = fp8_pack
+        fp8_fwd = fp8_bwd = fp8_pack
     else:
         if need_fp8_fwd and fwd_fp8_backend is not None:
-            if fwd_fp8_backend == "deepgemm" and vocab_pad128 != vocab_size:
-                w_pad = torch.zeros((vocab_pad128, hidden_dim), device=w_eff.device, dtype=w_eff.dtype)
-                w_pad[:vocab_size].copy_(w_eff)
-                fp8_fwd = pack_frozen_weight_fp8(w_pad, need_fwd=True, need_bwd=False, backend="deepgemm")
-                del w_pad
-            else:
-                fp8_fwd = pack_frozen_weight_fp8(w_eff, need_fwd=True, need_bwd=False, backend=fwd_fp8_backend)
+            fp8_fwd = _pack_fp8(fwd_fp8_backend, need_fwd=True, need_bwd=False)
             if fp8_fwd is None:
                 return None
         if need_fp8_bwd and bwd_fp8_backend is not None:
-            if bwd_fp8_backend == "deepgemm" and vocab_pad128 != vocab_size:
-                w_pad = torch.zeros((vocab_pad128, hidden_dim), device=w_eff.device, dtype=w_eff.dtype)
-                w_pad[:vocab_size].copy_(w_eff)
-                fp8_bwd = pack_frozen_weight_fp8(w_pad, need_fwd=False, need_bwd=True, backend="deepgemm")
-                del w_pad
-            else:
-                fp8_bwd = pack_frozen_weight_fp8(w_eff, need_fwd=False, need_bwd=True, backend=bwd_fp8_backend)
+            fp8_bwd = _pack_fp8(bwd_fp8_backend, need_fwd=False, need_bwd=True)
             if fp8_bwd is None:
                 return None
 
@@ -403,26 +393,35 @@ def warm_lowp_head_weights(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["m_rows"])
 def _add_2spike_rows_kernel(
-    dx_ptr,
+    dx_in_ptr,
+    dx_out_ptr,
     w_ptr,
     target_ptr,
     c_target_ptr,
     argmax_ptr,
     c_argmax_ptr,
-    stride_dx,
+    stride_dx_in,
+    stride_dx_out,
     stride_w,
+    m_rows,
     hidden,
     BLOCK_H: tl.constexpr,
+    UNPERM: tl.constexpr = False,
 ):
-    """Exact FP32-accumulated ``dx[r] += c_t[r] * W[t[r]] + c_a[r] * W[a[r]]`` skipping second gather when ``c_a == 0``."""
+    """Exact FP32-accumulated 2-spike gather into ``dx_out[row]``, optionally un-permuting 2-way ``dx_in``."""
     row = tl.program_id(0).to(tl.int64)
     col_start = tl.program_id(1) * BLOCK_H
     cols = col_start + tl.arange(0, BLOCK_H)
     mask = cols < hidden
-    dx_off = row * stride_dx + cols
-    acc = tl.load(dx_ptr + dx_off, mask=mask, other=0.0).to(tl.float32)
+    if UNPERM:
+        m64 = row * 0 + m_rows
+        half = (m64 + 1) // 2
+        src_row = tl.where(row < half, 2 * row, 2 * (m64 - 1 - row) + 1)
+    else:
+        src_row = row
+    acc = tl.load(dx_in_ptr + src_row * stride_dx_in + cols, mask=mask, other=0.0).to(tl.float32)
 
     c_t = tl.load(c_target_ptr + row)
     if c_t != 0.0:
@@ -436,7 +435,7 @@ def _add_2spike_rows_kernel(
         w_a = tl.load(w_ptr + a_idx * stride_w + cols, mask=mask, other=0.0).to(tl.float32)
         acc = acc + c_a * w_a
 
-    tl.store(dx_ptr + dx_off, acc.to(dx_ptr.dtype.element_ty), mask=mask)
+    tl.store(dx_out_ptr + row * stride_dx_out + cols, acc.to(dx_out_ptr.dtype.element_ty), mask=mask)
 
 
 def _aligned_dx_perm_byte_offset(m: int, vocab_size: int) -> int:
@@ -466,53 +465,6 @@ def _tail_alias_slice(logits_c: torch.Tensor, logits_buf: torch.Tensor | None, n
     if tail_off + nbytes > buf_bytes:
         return None
     return logits_buf.view(torch.uint8).view(-1)[tail_off : tail_off + nbytes]
-
-
-@triton.jit(do_not_specialize=["m_rows", "q_cnt"])
-def _add_2spike_rows_unperm_kernel(
-    dx_perm_ptr,
-    dx_out_ptr,
-    w_ptr,
-    target_ptr,
-    c_target_ptr,
-    argmax_ptr,
-    c_argmax_ptr,
-    stride_dx_perm,
-    stride_dx_out,
-    stride_w,
-    m_rows,
-    q_cnt,
-    hidden,
-    BLOCK_H: tl.constexpr,
-    PERM_WAY: tl.constexpr = 2,
-):
-    """Un-permute 2-way/4-way ``dx_perm[phys(row)]`` + exact FP32 2-spike gather directly into ``dx_out[row]``."""
-    row = tl.program_id(0).to(tl.int64)
-    m64 = row * 0 + m_rows
-    col_start = tl.program_id(1) * BLOCK_H
-    cols = col_start + tl.arange(0, BLOCK_H)
-    mask = cols < hidden
-    if PERM_WAY == 4:
-        q64 = row * 0 + q_cnt
-        phys = (row % q64) * 4 + (row // q64)
-    else:
-        half = (m64 + 1) // 2
-        phys = tl.where(row < half, 2 * row, 2 * (m64 - 1 - row) + 1)
-    acc = tl.load(dx_perm_ptr + phys * stride_dx_perm + cols, mask=mask, other=0.0).to(tl.float32)
-
-    c_t = tl.load(c_target_ptr + row)
-    if c_t != 0.0:
-        t_idx = tl.load(target_ptr + row).to(tl.int64)
-        w_t = tl.load(w_ptr + t_idx * stride_w + cols, mask=mask, other=0.0).to(tl.float32)
-        acc = acc + c_t * w_t
-
-    c_a = tl.load(c_argmax_ptr + row)
-    if c_a != 0.0:
-        a_idx = tl.load(argmax_ptr + row).to(tl.int64)
-        w_a = tl.load(w_ptr + a_idx * stride_w + cols, mask=mask, other=0.0).to(tl.float32)
-        acc = acc + c_a * w_a
-
-    tl.store(dx_out_ptr + row * stride_dx_out + cols, acc.to(dx_out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -713,8 +665,8 @@ def _ce_2spike_block_dz(
     return dz
 
 
-@triton.jit
-def _ce_2spike_nvfp4_emit_row(
+@triton.jit(do_not_specialize=["inv_denom_scalar"])
+def _ce_2spike_nvfp4_kernel(
     logits_ptr,
     bias_ptr,
     targets_ptr,
@@ -722,19 +674,15 @@ def _ce_2spike_nvfp4_emit_row(
     correct_ptr,
     inv_denom_ptr,
     inv_denom_scalar,
+    s_glob_ptr,
     out_q_ptr,
     out_sf_i32_ptr,
     c_target_ptr,
     argmax_idx_ptr,
     c_argmax_ptr,
-    row,
-    phys,
     stride_row,
-    v_half64,
     vocab_size,
     k_sf_pad_q,
-    s_glob,
-    inv_s_glob,
     logit_scale,
     softcap,
     inv_softcap,
@@ -745,13 +693,16 @@ def _ce_2spike_nvfp4_emit_row(
     USE_FAST_PTX: tl.constexpr,
     RETURN_ACC: tl.constexpr,
     BLOCK_V: tl.constexpr,
-    NEED_BARRIER: tl.constexpr,
 ):
-    """Emit one 2-spike NVFP4 row ``row -> phys`` with packed int32 swizzled scales."""
+    """Online softmax + 2-spike excision + fused Pass-2 Blackwell NVFP4 PTX emission with analytical ``s_glob``."""
+    row = tl.program_id(0).to(tl.int64)
     N_GRP: tl.constexpr = BLOCK_V // 16
     N_QUAD: tl.constexpr = BLOCK_V // 64
+    v_half64 = (row * 0 + vocab_size) // 2
     n_blk_total = vocab_size // 16
     row_offset = row * stride_row
+    s_glob = tl.maximum(tl.load(s_glob_ptr).to(tl.float32), 1e-12)
+    inv_s_glob = 1.0 / s_glob
     lse, eff, t_idx, b_idx, _ = _ce_2spike_pass1_and_excise(
         logits_ptr,
         bias_ptr,
@@ -778,7 +729,7 @@ def _ce_2spike_nvfp4_emit_row(
         BLOCK_V,
         False,
     )
-    sf_base = ((phys // 128) * k_sf_pad_q) * 128 + (phys % 32) * 4 + ((phys % 128) // 32)
+    sf_base = ((row // 128) * k_sf_pad_q) * 128 + (row % 32) * 4 + ((row % 128) // 32)
     for v_start in range(0, vocab_size, BLOCK_V):
         cols = v_start + tl.arange(0, BLOCK_V)
         dz = _ce_2spike_block_dz(
@@ -812,10 +763,8 @@ def _ce_2spike_nvfp4_emit_row(
             pack=1,
         )
         packed_u8 = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_V // 2,))
-        if NEED_BARRIER:
-            tl.debug_barrier()
         qk_offs = (v_start // 2) + tl.arange(0, BLOCK_V // 2)
-        tl.store(out_q_ptr + phys * v_half64 + qk_offs, packed_u8, mask=qk_offs < v_half64)
+        tl.store(out_q_ptr + row * v_half64 + qk_offs, packed_u8, mask=qk_offs < v_half64)
         q_idx = (v_start // 64) + tl.arange(0, N_QUAD)
         blk_idx = q_idx[:, None] * 4 + tl.arange(0, 4)[None, :]
         sf_u8 = tl.where(blk_idx < n_blk_total, tl.reshape(s_f8.to(tl.uint8, bitcast=True), (N_QUAD, 4)), 0).to(
@@ -825,199 +774,6 @@ def _ce_2spike_nvfp4_emit_row(
         lo16, hi16 = tl.split(even | (odd << 8))
         sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
         tl.store(out_sf_i32_ptr + sf_base + q_idx.to(tl.int64) * 128, sf_word, mask=q_idx < k_sf_pad_q)
-
-
-@triton.jit(do_not_specialize=["inv_denom_scalar"])
-def _ce_2spike_nvfp4_kernel(
-    logits_ptr,
-    bias_ptr,
-    targets_ptr,
-    losses_ptr,
-    correct_ptr,
-    inv_denom_ptr,
-    inv_denom_scalar,
-    s_glob_ptr,
-    out_q_ptr,
-    out_sf_i32_ptr,
-    c_target_ptr,
-    argmax_idx_ptr,
-    c_argmax_ptr,
-    stride_row,
-    vocab_size,
-    k_sf_pad_q,
-    logit_scale,
-    softcap,
-    inv_softcap,
-    HAS_BIAS: tl.constexpr,
-    HAS_LOGIT_SCALE: tl.constexpr,
-    HAS_SOFTCAP: tl.constexpr,
-    HAS_INV_DENOM_PTR: tl.constexpr,
-    USE_FAST_PTX: tl.constexpr,
-    RETURN_ACC: tl.constexpr,
-    BLOCK_V: tl.constexpr,
-):
-    """Online softmax + 2-spike excision + fused Pass-2 Blackwell NVFP4 PTX emission with analytical ``s_glob``."""
-    row = tl.program_id(0).to(tl.int64)
-    v_half64 = (row * 0 + vocab_size) // 2
-    s_glob = tl.maximum(tl.load(s_glob_ptr).to(tl.float32), 1e-12)
-    _ce_2spike_nvfp4_emit_row(
-        logits_ptr,
-        bias_ptr,
-        targets_ptr,
-        losses_ptr,
-        correct_ptr,
-        inv_denom_ptr,
-        inv_denom_scalar,
-        out_q_ptr,
-        out_sf_i32_ptr,
-        c_target_ptr,
-        argmax_idx_ptr,
-        c_argmax_ptr,
-        row,
-        row,
-        stride_row,
-        v_half64,
-        vocab_size,
-        k_sf_pad_q,
-        s_glob,
-        1.0 / s_glob,
-        logit_scale,
-        softcap,
-        inv_softcap,
-        HAS_BIAS,
-        HAS_LOGIT_SCALE,
-        HAS_SOFTCAP,
-        HAS_INV_DENOM_PTR,
-        USE_FAST_PTX,
-        RETURN_ACC,
-        BLOCK_V,
-        False,
-    )
-
-
-@triton.jit(do_not_specialize=["inv_denom_scalar", "m_rows", "q_cnt"])
-def _ce_2spike_nvfp4_4way_inplace_kernel(
-    logits_ptr,
-    bias_ptr,
-    targets_ptr,
-    losses_ptr,
-    correct_ptr,
-    inv_denom_ptr,
-    inv_denom_scalar,
-    s_glob_ptr,
-    out_q_ptr,
-    out_sf_i32_ptr,
-    c_target_ptr,
-    argmax_idx_ptr,
-    c_argmax_ptr,
-    m_rows,
-    q_cnt,
-    vocab_size,
-    k_sf_pad_q,
-    logit_scale,
-    softcap,
-    inv_softcap,
-    HAS_BIAS: tl.constexpr,
-    HAS_LOGIT_SCALE: tl.constexpr,
-    HAS_SOFTCAP: tl.constexpr,
-    HAS_INV_DENOM_PTR: tl.constexpr,
-    USE_FAST_PTX: tl.constexpr,
-    RETURN_ACC: tl.constexpr,
-    BLOCK_V: tl.constexpr,
-):
-    """4-way in-place NVFP4 2-spike CE aliasing ``q_nv4`` inside BF16 ``logits_c`` (zero extra q_nv4 allocation)."""
-    pid = tl.program_id(0).to(tl.int64)
-    z64 = pid * 0
-    v64 = z64 + vocab_size
-    m64 = z64 + m_rows
-    q64 = z64 + q_cnt
-    v_half64 = v64 // 2
-    N_QUAD: tl.constexpr = BLOCK_V // 64
-    s_glob = tl.maximum(tl.load(s_glob_ptr).to(tl.float32), 1e-12)
-    inv_s_glob = 1.0 / s_glob
-
-    if pid < m64:
-        _ce_2spike_nvfp4_emit_row(
-            logits_ptr,
-            bias_ptr,
-            targets_ptr,
-            losses_ptr,
-            correct_ptr,
-            inv_denom_ptr,
-            inv_denom_scalar,
-            out_q_ptr,
-            out_sf_i32_ptr,
-            c_target_ptr,
-            argmax_idx_ptr,
-            c_argmax_ptr,
-            pid,
-            4 * pid,
-            v64,
-            v_half64,
-            vocab_size,
-            k_sf_pad_q,
-            s_glob,
-            inv_s_glob,
-            logit_scale,
-            softcap,
-            inv_softcap,
-            HAS_BIAS,
-            HAS_LOGIT_SCALE,
-            HAS_SOFTCAP,
-            HAS_INV_DENOM_PTR,
-            USE_FAST_PTX,
-            RETURN_ACC,
-            BLOCK_V,
-            True,
-        )
-    tl.debug_barrier()
-
-    for k in tl.static_range(1, 4):
-        rk = pid + k * q64
-        phys_k = 4 * pid + k
-        if rk < m64:
-            _ce_2spike_nvfp4_emit_row(
-                logits_ptr,
-                bias_ptr,
-                targets_ptr,
-                losses_ptr,
-                correct_ptr,
-                inv_denom_ptr,
-                inv_denom_scalar,
-                out_q_ptr,
-                out_sf_i32_ptr,
-                c_target_ptr,
-                argmax_idx_ptr,
-                c_argmax_ptr,
-                rk,
-                phys_k,
-                v64,
-                v_half64,
-                vocab_size,
-                k_sf_pad_q,
-                s_glob,
-                inv_s_glob,
-                logit_scale,
-                softcap,
-                inv_softcap,
-                HAS_BIAS,
-                HAS_LOGIT_SCALE,
-                HAS_SOFTCAP,
-                HAS_INV_DENOM_PTR,
-                USE_FAST_PTX,
-                RETURN_ACC,
-                BLOCK_V,
-                False,
-            )
-        else:
-            sf_base_k = ((phys_k // 128) * k_sf_pad_q) * 128 + (phys_k % 32) * 4 + ((phys_k % 128) // 32)
-            for v_start in range(0, vocab_size, BLOCK_V):
-                q_idx = (v_start // 64) + tl.arange(0, N_QUAD)
-                tl.store(
-                    out_sf_i32_ptr + sf_base_k + q_idx.to(tl.int64) * 128,
-                    tl.zeros((N_QUAD,), dtype=tl.int32),
-                    mask=q_idx < k_sf_pad_q,
-                )
 
 
 @triton.jit(do_not_specialize=["inv_denom_scalar"])
@@ -1562,6 +1318,14 @@ def lowp_head_ce_and_bwd_chunk(
     argmax_idx = torch.empty(m, device=device, dtype=torch.int64)
     c_argmax = torch.empty(m, device=device, dtype=torch.float32)
     dx_disjoint = dx_out is None or dx_out.untyped_storage().data_ptr() != logits_c.untyped_storage().data_ptr()
+    ce_kw = {
+        "HAS_BIAS": has_bias,
+        "HAS_LOGIT_SCALE": has_scale,
+        "HAS_SOFTCAP": has_cap,
+        "HAS_INV_DENOM_PTR": has_inv_denom_ptr,
+        "USE_FAST_PTX": use_fast_ptx,
+        "RETURN_ACC": return_acc,
+    }
 
     if plan.bwd_backend == "nvfp4" and plan.nvfp4_bwd is not None:
         m_pad16 = _round_up(m, 16)
@@ -1577,79 +1341,6 @@ def lowp_head_ce_and_bwd_chunk(
         else:
             s_glob_t = torch.tensor(max(inv_denom_scalar * s_factor, 1e-12), device=device, dtype=torch.float32)
         q_tail = _tail_alias_slice(logits_c, logits_buf, m_pad16 * (vocab_size // 2)) if dx_disjoint else None
-        can_4way_inplace = (
-            q_tail is None
-            and m >= 2048
-            and logits_c.is_contiguous()
-            and logits_c.dtype == torch.bfloat16
-            and logits_c.shape[1] == vocab_size
-            and vocab_size % 32 == 0
-            and logits_c.data_ptr() % 16 == 0
-            and dx_disjoint
-        )
-        if can_4way_inplace:
-            q_cnt = m_pad16 // 4
-            if m_pad != m_pad16:
-                sf_nv4[(m_pad16 // 128) * 128 :].zero_()
-            raw_u8 = logits_c.view(torch.uint8).view(-1)
-            q_nv4 = raw_u8[: m_pad16 * (vocab_size // 2)].view(m_pad16, vocab_size // 2)
-            _ce_2spike_nvfp4_4way_inplace_kernel[(q_cnt,)](
-                logits_c,
-                bias_arg,
-                y_c,
-                losses_c,
-                correct_c,
-                inv_denom_arg,
-                inv_denom_scalar,
-                s_glob_t,
-                q_nv4,
-                sf_nv4.view(torch.int32),
-                c_target,
-                argmax_idx,
-                c_argmax,
-                m,
-                q_cnt,
-                vocab_size,
-                k_sf_pad // 4,
-                l_scale,
-                s_cap,
-                inv_cap,
-                HAS_BIAS=has_bias,
-                HAS_LOGIT_SCALE=has_scale,
-                HAS_SOFTCAP=has_cap,
-                HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-                USE_FAST_PTX=use_fast_ptx,
-                RETURN_ACC=return_acc,
-                BLOCK_V=block_v,
-                num_warps=4,
-            )
-            dx_off = _round_up(m_pad16 * (vocab_size // 2), 256)
-            dx_perm_bytes = m_pad16 * hidden_dim * 2
-            if logits_c.data_ptr() % 256 == 0 and dx_off + dx_perm_bytes <= 2 * m * vocab_size:
-                dx_perm = raw_u8[dx_off : dx_off + dx_perm_bytes].view(torch.bfloat16).view(m_pad16, hidden_dim)
-                dx_res = _nvfp4_scaled_mm(q_nv4, sf_nv4, s_glob_t, plan.nvfp4_bwd, dtype=torch.bfloat16, out=dx_perm)
-            else:
-                dx_res = _nvfp4_scaled_mm(q_nv4, sf_nv4, s_glob_t, plan.nvfp4_bwd, dtype=torch.bfloat16, out=None)
-            dx_c = dx_out if dx_out is not None else torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
-            _add_2spike_rows_unperm_kernel[(m, triton.cdiv(hidden_dim, 1024))](
-                dx_res,
-                dx_c,
-                w_eff,
-                y_c,
-                c_target,
-                argmax_idx,
-                c_argmax,
-                dx_res.stride(0),
-                dx_c.stride(0),
-                w_eff.stride(0),
-                m,
-                q_cnt,
-                hidden_dim,
-                BLOCK_H=1024,
-                PERM_WAY=4,
-                num_warps=4,
-            )
-            return losses_c, correct_c, dx_c
         if m_pad != m:
             sf_nv4[(m // 128) * 128 :].zero_()
         if q_tail is not None:
@@ -1678,14 +1369,9 @@ def lowp_head_ce_and_bwd_chunk(
             l_scale,
             s_cap,
             inv_cap,
-            HAS_BIAS=has_bias,
-            HAS_LOGIT_SCALE=has_scale,
-            HAS_SOFTCAP=has_cap,
-            HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-            USE_FAST_PTX=use_fast_ptx,
-            RETURN_ACC=return_acc,
             BLOCK_V=block_v,
             num_warps=8,
+            **ce_kw,
         )
         if m_pad16 == m and dx_out is not None and dx_out.is_contiguous() and dx_out.dtype == torch.bfloat16:
             dx_c = _nvfp4_scaled_mm(q_nv4, sf_nv4, s_glob_t, plan.nvfp4_bwd, dtype=torch.bfloat16, out=dx_out)
@@ -1756,15 +1442,10 @@ def lowp_head_ce_and_bwd_chunk(
                 l_scale,
                 s_cap,
                 inv_cap,
-                HAS_BIAS=has_bias,
-                HAS_LOGIT_SCALE=has_scale,
-                HAS_SOFTCAP=has_cap,
-                HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-                USE_FAST_PTX=use_fast_ptx,
-                RETURN_ACC=return_acc,
                 BLOCK_V=block_v,
                 PREDICATED_BARRIER=False,
                 num_warps=4,
+                **ce_kw,
             )
             if logits_c.data_ptr() % 256 == 0 and _can_alias_dx_perm(m, vocab_size, hidden_dim):
                 dx_off = _aligned_dx_perm_byte_offset(m, vocab_size)
@@ -1773,7 +1454,7 @@ def lowp_head_ce_and_bwd_chunk(
                 dx_perm = torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
             _mxfp8_mm_nt(q_mx, sf_mx.view(torch.float8_e8m0fnu), plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn, out=dx_perm)
             dx_c = dx_out if dx_out is not None else torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
-            _add_2spike_rows_unperm_kernel[(m, triton.cdiv(hidden_dim, 1024))](
+            _add_2spike_rows_kernel[(m, triton.cdiv(hidden_dim, 1024))](
                 dx_perm,
                 dx_c,
                 w_eff,
@@ -1785,10 +1466,9 @@ def lowp_head_ce_and_bwd_chunk(
                 dx_c.stride(0),
                 w_eff.stride(0),
                 m,
-                0,
                 hidden_dim,
                 BLOCK_H=1024,
-                PERM_WAY=2,
+                UNPERM=True,
                 num_warps=4,
             )
             return losses_c, correct_c, dx_c
@@ -1815,14 +1495,9 @@ def lowp_head_ce_and_bwd_chunk(
             l_scale,
             s_cap,
             inv_cap,
-            HAS_BIAS=has_bias,
-            HAS_LOGIT_SCALE=has_scale,
-            HAS_SOFTCAP=has_cap,
-            HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-            USE_FAST_PTX=use_fast_ptx,
-            RETURN_ACC=return_acc,
             BLOCK_V=block_v,
             num_warps=(4 if m >= 1536 else 8),
+            **ce_kw,
         )
         dx_c = _mxfp8_mm_nt(
             q_mx, sf_mx.view(torch.float8_e8m0fnu), plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn, out=dx_out
@@ -1859,14 +1534,9 @@ def lowp_head_ce_and_bwd_chunk(
             l_scale,
             s_cap,
             inv_cap,
-            HAS_BIAS=has_bias,
-            HAS_LOGIT_SCALE=has_scale,
-            HAS_SOFTCAP=has_cap,
-            HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-            USE_FAST_PTX=use_fast_ptx,
-            RETURN_ACC=return_acc,
             BLOCK_V=block_v,
             num_warps=8,
+            **ce_kw,
         )
         if m_pad == m:
             direct_dx = dx_out is not None and dx_out.is_contiguous() and dx_out.dtype == torch.bfloat16
@@ -1913,14 +1583,9 @@ def lowp_head_ce_and_bwd_chunk(
             l_scale,
             s_cap,
             inv_cap,
-            HAS_BIAS=has_bias,
-            HAS_LOGIT_SCALE=has_scale,
-            HAS_SOFTCAP=has_cap,
-            HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-            USE_FAST_PTX=use_fast_ptx,
-            RETURN_ACC=return_acc,
             BLOCK_V=(2048 if m >= 1536 else block_v),
             num_warps=(4 if m >= 1536 else 8),
+            **ce_kw,
         )
         fast_acc = hopper_fp8_fast_accum(vocab_size)
         direct_dx = (
@@ -1983,15 +1648,19 @@ def lowp_head_ce_and_bwd_chunk(
 
     _add_2spike_rows_kernel[(m, triton.cdiv(hidden_dim, 1024))](
         dx_c,
+        dx_c,
         w_eff,
         y_c,
         c_target,
         argmax_idx,
         c_argmax,
         dx_c.stride(0),
+        dx_c.stride(0),
         w_eff.stride(0),
+        m,
         hidden_dim,
         BLOCK_H=1024,
+        UNPERM=False,
         num_warps=4,
     )
     return losses_c, correct_c, dx_c
