@@ -19,73 +19,6 @@ from halo.models.attention.selection import (
 )
 
 _flash_adapter_cache: dict[str, object] = {}
-_device_sm_major_cache: dict[int, int] = {}
-_cudnn_zero_i64_cache: dict[int, torch.Tensor] = {}
-
-
-def _device_sm_major(device: torch.device) -> int:
-    idx = 0 if device.index is None else int(device.index)
-    major = _device_sm_major_cache.get(idx)
-    if major is None:
-        major = int(torch.cuda.get_device_capability(device)[0])
-        _device_sm_major_cache[idx] = major
-    return major
-
-
-def _cudnn_zero_i64(device: torch.device) -> torch.Tensor:
-    idx = 0 if device.index is None else int(device.index)
-    buf = _cudnn_zero_i64_cache.get(idx)
-    if buf is None:
-        buf = torch.zeros((), dtype=torch.int64, device=device)
-        _cudnn_zero_i64_cache[idx] = buf
-    return buf
-
-
-def _want_blackwell_cudnn_sdpa(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    window_size: tuple[int, int],
-    deterministic: bool,
-    *,
-    sm_major: int | None = None,
-) -> bool:
-    """Route full-causal Blackwell attention to zero-copy cuDNN SDPA where cuDNN beats FA4.
-
-    Measured on SM100 (180 GiB B200, ``H_q=32, H_kv=2, D=128``): zero-copy ``transpose(1, 2)`` cuDNN SDPA
-    beats FA4 by ``1.44x`` at ``1024x1``, ``1.07x`` at ``4096x1`` / ``4096x8`` / ``2048x16``, and ``1.025x``
-    at ``8192x4``, while FA4 leads at ``seq_len >= 16384`` and high-batch short sequences (``1024x32``).
-    """
-    if deterministic or window_size != (-1, -1):
-        return False
-    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
-        return False
-    if q.dtype not in (torch.bfloat16, torch.float16) or k.dtype != q.dtype or v.dtype != q.dtype:
-        return False
-    if not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous()):
-        return False
-    batch, seq_len, n_qh, head_dim = (int(x) for x in q.shape)
-    if (
-        k.shape[0] != batch
-        or v.shape[0] != batch
-        or k.shape[1] != seq_len
-        or v.shape[1] != seq_len
-        or k.shape[2] <= 0
-        or v.shape[2] != k.shape[2]
-        or n_qh % int(k.shape[2]) != 0
-        or k.shape[3] != head_dim
-        or v.shape[3] != head_dim
-    ):
-        return False
-    if head_dim <= 0 or head_dim > 128 or head_dim % 8 != 0:
-        return False
-    if seq_len > 8192 or (seq_len <= 1024 and batch >= 16):
-        return False
-    if sm_major is None:
-        if q.device.type != "cuda":
-            return False
-        sm_major = _device_sm_major(q.device)
-    return sm_major >= 10 and hasattr(torch.ops.aten, "_scaled_dot_product_cudnn_attention")
 
 
 class _DirectFlashAttn3:
@@ -228,19 +161,6 @@ class _DirectFlashAttn4:
         scaling: float,
         window_size: tuple[int, int],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if _want_blackwell_cudnn_sdpa(q, k, v, window_size, flash_attention_deterministic()):
-            out_bhsd, lse, *_ = torch.ops.aten._scaled_dot_product_cudnn_attention(
-                q.transpose(1, 2),
-                k.transpose(1, 2),
-                v.transpose(1, 2),
-                None,
-                True,
-                0.0,
-                True,
-                False,
-                scale=scaling,
-            )
-            return out_bhsd.transpose(1, 2), lse
         kwargs: dict[str, object] = {"softmax_scale": scaling, "causal": True}
         if "return_lse" in self._fwd_params:
             kwargs["return_lse"] = True
@@ -263,29 +183,6 @@ class _DirectFlashAttn4:
         scaling: float,
         window_size: tuple[int, int],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        dout_c = dout.contiguous()
-        if lse.ndim == 4:
-            seq_len = int(q.shape[1])
-            zero = _cudnn_zero_i64(q.device)
-            dq_bhsd, dk_bhsd, dv_bhsd = torch.ops.aten._scaled_dot_product_cudnn_attention_backward(
-                dout_c.transpose(1, 2),
-                q.transpose(1, 2),
-                k.transpose(1, 2),
-                v.transpose(1, 2),
-                out.transpose(1, 2),
-                lse,
-                zero,
-                zero,
-                None,
-                None,
-                None,
-                seq_len,
-                seq_len,
-                0.0,
-                True,
-                scale=scaling,
-            )
-            return dq_bhsd.transpose(1, 2), dk_bhsd.transpose(1, 2), dv_bhsd.transpose(1, 2)
         kwargs: dict[str, object] = {"softmax_scale": scaling, "causal": True}
         if "window_size" in self._bwd_params:
             kwargs["window_size"] = window_size
@@ -295,6 +192,7 @@ class _DirectFlashAttn4:
         deterministic = flash_attention_deterministic()
         if "deterministic" in self._bwd_params:
             kwargs["deterministic"] = deterministic
+        dout_c = dout.contiguous()
         use_pack_gqa = _want_fa4_bwd_pack_gqa(q, k, window_size, deterministic)
         if use_pack_gqa:
             os.environ["FLASH_ATTENTION_BWD_PACK_GQA"] = "1"

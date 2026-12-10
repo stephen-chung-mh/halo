@@ -19,7 +19,6 @@ from halo.kernels.lowp.nvfp4_adjoint import (
     pack_nvfp4_weight_mse,
 )
 from halo.kernels.muse_glimmer import fused_attn_sigmoid_gate_bwd, fused_attn_sigmoid_gate_fwd
-from halo.models.direct_flash import _want_blackwell_cudnn_sdpa
 from halo.models.remat_planner import (
     TIER_ATTN_KEPT_DOWN_EXEMPT,
     TIER_FULL_SAVE,
@@ -175,26 +174,6 @@ def test_pack_nvfp4_weight_mse_fused_sq_and_frob_gain_cpu() -> None:
     assert torch.equal(q_ref, q_new)
     assert torch.equal(sf_ref, sf_new)
     assert torch.allclose(sg_ref_frob, sg_new, rtol=1e-5, atol=1e-7)
-
-
-def test_blackwell_cudnn_sdpa_regime_predicate_cpu() -> None:
-    def _mk(b: int, s: int, hq: int = 32, hkv: int = 2, d: int = 128, dtype: torch.dtype = torch.bfloat16):
-        return (
-            torch.empty((b, s, hq, d), dtype=dtype),
-            torch.empty((b, s, hkv, d), dtype=dtype),
-            torch.empty((b, s, hkv, d), dtype=dtype),
-        )
-
-    assert _want_blackwell_cudnn_sdpa(*_mk(1, 1024), (-1, -1), False, sm_major=10)
-    assert _want_blackwell_cudnn_sdpa(*_mk(1, 4096), (-1, -1), False, sm_major=10)
-    assert _want_blackwell_cudnn_sdpa(*_mk(8, 4096), (-1, -1), False, sm_major=10)
-    assert _want_blackwell_cudnn_sdpa(*_mk(4, 8192), (-1, -1), False, sm_major=10)
-    assert not _want_blackwell_cudnn_sdpa(*_mk(1, 4096), (-1, -1), False, sm_major=9)
-    assert not _want_blackwell_cudnn_sdpa(*_mk(1, 4096), (2047, 2047), False, sm_major=10)
-    assert not _want_blackwell_cudnn_sdpa(*_mk(1, 4096), (-1, -1), True, sm_major=10)
-    assert not _want_blackwell_cudnn_sdpa(*_mk(1, 16384), (-1, -1), False, sm_major=10)
-    assert not _want_blackwell_cudnn_sdpa(*_mk(32, 1024), (-1, -1), False, sm_major=10)
-    assert not _want_blackwell_cudnn_sdpa(*_mk(1, 1024, d=256), (-1, -1), False, sm_major=10)
 
 
 def test_pack_nvfp4_fwd_weight_smooth_corr_rms_gauge_cpu(monkeypatch) -> None:
