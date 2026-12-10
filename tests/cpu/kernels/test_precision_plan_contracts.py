@@ -523,6 +523,34 @@ def test_auto_mode_isolates_small_tokens_multi_gpu_non_muse_and_standalone_calle
     assert p1k.fp8_mode == "all" and p1k.nvfp4_mode == "all"
     assert p1k.nvfp4_fwd_mode == "mlp_prefix" and p1k.ce_mode == "fp8"
 
+    full_tile = resolve_precision_plan(dev, tokens=8192)
+    assert full_tile.nvfp4_fwd_mode == "mlp_half_gu"
+    assert resolve_precision_plan(dev, tokens=8176).nvfp4_fwd_mode == "mlp_prefix"
+    assert resolve_precision_plan(dev, tokens=4096, tile_rows=4096).nvfp4_fwd_mode == "mlp_half_gu"
+    assert resolve_precision_plan(dev, tokens=8192, tile_rows=0).nvfp4_fwd_mode == "mlp_prefix"
+    for start, next_rows, gate_count in ((full_tile, 1024, 26), (p4k, 16384, 16)):
+        reused = resolve_precision_plan(
+            dev, tokens=next_rows, auto_min_m=1024, existing_nvfp4_fwd_mode=start.nvfp4_fwd_mode
+        )
+        assert reused.nvfp4_fwd_mode == start.nvfp4_fwd_mode
+        for role, count in (("gu", gate_count), ("down", 16), ("qkvg", 0), ("o", 0)):
+            selected = [
+                i
+                for i in range(52)
+                if nvfp4_adjoint.nvfp4_fwd_uses(role, i, 52, dev, mode_override=reused.nvfp4_fwd_mode)
+            ]
+            assert selected == list(range(count))
+    with monkeypatch.context() as override:
+        override.setenv("HALO_NVFP4_FWD_PREFIX_LAYERS", "10")
+        assert nvfp4_adjoint.nvfp4_fwd_role_layers("gu", 52, mode=full_tile.nvfp4_fwd_mode) == 10
+        override.setenv("HALO_NVFP4_FWD_GU_LAYERS", "19")
+        assert nvfp4_adjoint.nvfp4_fwd_role_layers("gu", 52, mode=full_tile.nvfp4_fwd_mode) == 19
+        override.setenv("HALO_NVFP4_FROZEN_FWD", "mlp_prefix")
+        assert (
+            resolve_precision_plan(dev, tokens=16384, existing_nvfp4_fwd_mode=full_tile.nvfp4_fwd_mode).nvfp4_fwd_mode
+            == "mlp_prefix"
+        )
+
     for tiny in (64, 82, 512):
         pt = resolve_precision_plan(dev, tokens=tiny, auto_min_m=1024, model_qualified=True, single_gpu=True)
         assert pt.fp8_mode == "off" and pt.fp8_backend is None
