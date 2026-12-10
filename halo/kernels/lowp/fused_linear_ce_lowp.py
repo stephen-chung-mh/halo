@@ -10,7 +10,6 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
@@ -30,6 +29,7 @@ from halo.kernels.lowp.frozen_fp8 import (
 )
 from halo.kernels.lowp.nvfp4_adjoint import (
     PackedNvfp4Weight,
+    _nvfp4_scaled_mm,
     nvfp4_bwd_enabled,
     nvfp4_bwd_mode,
     pack_nvfp4_adjoint_weight,
@@ -149,6 +149,8 @@ def _estimate_head_cache_bytes(
         if need_fp8_bwd:
             if bwd_fp8_backend == "deepgemm":
                 total += _round_up(vocab_size, 128) * hidden_dim
+            elif bwd_fp8_backend == "mxfp8":
+                total += vocab_size * hidden_dim + _round_up(hidden_dim, 128) * _round_up(vocab_size // 32, 4)
             elif bwd_fp8_backend == "scaled_mm":
                 total += vocab_size * hidden_dim
     if need_nv4:
@@ -196,39 +198,29 @@ def _get_or_pack_head_weights(
     if free_bytes + cached_free < need_bytes + _FREE_MEM_SAFETY_BYTES:
         return None
 
+    def _pack_fp8(backend: str, *, need_fwd: bool, need_bwd: bool) -> FrozenFP8Weight | None:
+        if backend == "deepgemm" and vocab_pad128 != vocab_size:
+            w_pad = torch.zeros((vocab_pad128, hidden_dim), device=w_eff.device, dtype=w_eff.dtype)
+            w_pad[:vocab_size].copy_(w_eff)
+            pack = pack_frozen_weight_fp8(w_pad, need_fwd=need_fwd, need_bwd=need_bwd, backend="deepgemm")
+            del w_pad
+            return pack
+        return pack_frozen_weight_fp8(w_eff, need_fwd=need_fwd, need_bwd=need_bwd, backend=backend)
+
     fp8_fwd: FrozenFP8Weight | None = None
     fp8_bwd: FrozenFP8Weight | None = None
     if need_fp8_fwd and need_fp8_bwd and fwd_fp8_backend == bwd_fp8_backend and fwd_fp8_backend is not None:
-        if fwd_fp8_backend == "deepgemm" and vocab_pad128 != vocab_size:
-            w_pad = torch.zeros((vocab_pad128, hidden_dim), device=w_eff.device, dtype=w_eff.dtype)
-            w_pad[:vocab_size].copy_(w_eff)
-            fp8_pack = pack_frozen_weight_fp8(w_pad, need_fwd=True, need_bwd=True, backend="deepgemm")
-            del w_pad
-        else:
-            fp8_pack = pack_frozen_weight_fp8(w_eff, need_fwd=True, need_bwd=True, backend=fwd_fp8_backend)
+        fp8_pack = _pack_fp8(fwd_fp8_backend, need_fwd=True, need_bwd=True)
         if fp8_pack is None:
             return None
-        fp8_fwd = fp8_pack
-        fp8_bwd = fp8_pack
+        fp8_fwd = fp8_bwd = fp8_pack
     else:
         if need_fp8_fwd and fwd_fp8_backend is not None:
-            if fwd_fp8_backend == "deepgemm" and vocab_pad128 != vocab_size:
-                w_pad = torch.zeros((vocab_pad128, hidden_dim), device=w_eff.device, dtype=w_eff.dtype)
-                w_pad[:vocab_size].copy_(w_eff)
-                fp8_fwd = pack_frozen_weight_fp8(w_pad, need_fwd=True, need_bwd=False, backend="deepgemm")
-                del w_pad
-            else:
-                fp8_fwd = pack_frozen_weight_fp8(w_eff, need_fwd=True, need_bwd=False, backend=fwd_fp8_backend)
+            fp8_fwd = _pack_fp8(fwd_fp8_backend, need_fwd=True, need_bwd=False)
             if fp8_fwd is None:
                 return None
         if need_fp8_bwd and bwd_fp8_backend is not None:
-            if bwd_fp8_backend == "deepgemm" and vocab_pad128 != vocab_size:
-                w_pad = torch.zeros((vocab_pad128, hidden_dim), device=w_eff.device, dtype=w_eff.dtype)
-                w_pad[:vocab_size].copy_(w_eff)
-                fp8_bwd = pack_frozen_weight_fp8(w_pad, need_fwd=False, need_bwd=True, backend="deepgemm")
-                del w_pad
-            else:
-                fp8_bwd = pack_frozen_weight_fp8(w_eff, need_fwd=False, need_bwd=True, backend=bwd_fp8_backend)
+            fp8_bwd = _pack_fp8(bwd_fp8_backend, need_fwd=False, need_bwd=True)
             if fp8_bwd is None:
                 return None
 
@@ -401,77 +393,35 @@ def warm_lowp_head_weights(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["m_rows"])
 def _add_2spike_rows_kernel(
-    dx_ptr,
-    w_ptr,
-    target_ptr,
-    c_target_ptr,
-    argmax_ptr,
-    c_argmax_ptr,
-    stride_dx,
-    stride_w,
-    hidden,
-    BLOCK_H: tl.constexpr,
-):
-    """Exact FP32-accumulated ``dx[r] += c_t[r] * W[t[r]] + c_a[r] * W[a[r]]`` skipping second gather when ``c_a == 0``."""
-    row = tl.program_id(0).to(tl.int64)
-    col_start = tl.program_id(1) * BLOCK_H
-    cols = col_start + tl.arange(0, BLOCK_H)
-    mask = cols < hidden
-    dx_off = row * stride_dx + cols
-    acc = tl.load(dx_ptr + dx_off, mask=mask, other=0.0).to(tl.float32)
-
-    c_t = tl.load(c_target_ptr + row)
-    if c_t != 0.0:
-        t_idx = tl.load(target_ptr + row).to(tl.int64)
-        w_t = tl.load(w_ptr + t_idx * stride_w + cols, mask=mask, other=0.0).to(tl.float32)
-        acc = acc + c_t * w_t
-
-    c_a = tl.load(c_argmax_ptr + row)
-    if c_a != 0.0:
-        a_idx = tl.load(argmax_ptr + row).to(tl.int64)
-        w_a = tl.load(w_ptr + a_idx * stride_w + cols, mask=mask, other=0.0).to(tl.float32)
-        acc = acc + c_a * w_a
-
-    tl.store(dx_ptr + dx_off, acc.to(dx_ptr.dtype.element_ty), mask=mask)
-
-
-def _aligned_dx_perm_byte_offset(m: int, vocab_size: int) -> int:
-    """256-byte-aligned offset in the upper half of BF16 ``logits_c``, disjoint from ``q_mx`` ``[0..m*V)``."""
-    return ((m * vocab_size + 255) // 256) * 256
-
-
-def _can_alias_dx_perm(m: int, vocab_size: int, hidden_dim: int) -> bool:
-    """True iff 256B-aligned BF16 ``dx_perm [m, H]`` fits strictly inside ``logits_c`` upper half ``[m*V..2*m*V)``."""
-    return _aligned_dx_perm_byte_offset(m, vocab_size) + m * hidden_dim * 2 <= 2 * m * vocab_size
-
-
-@triton.jit
-def _add_2spike_rows_unperm_kernel(
-    dx_perm_ptr,
+    dx_in_ptr,
     dx_out_ptr,
     w_ptr,
     target_ptr,
     c_target_ptr,
     argmax_ptr,
     c_argmax_ptr,
-    stride_dx_perm,
+    stride_dx_in,
     stride_dx_out,
     stride_w,
     m_rows,
     hidden,
     BLOCK_H: tl.constexpr,
+    UNPERM: tl.constexpr = False,
 ):
-    """Un-permute paired-row ``dx_perm[phys(row)]`` + exact FP32 2-spike gather directly into ``dx_out[row]``."""
+    """Exact FP32-accumulated 2-spike gather into ``dx_out[row]``, optionally un-permuting 2-way ``dx_in``."""
     row = tl.program_id(0).to(tl.int64)
-    m64 = row * 0 + m_rows
     col_start = tl.program_id(1) * BLOCK_H
     cols = col_start + tl.arange(0, BLOCK_H)
     mask = cols < hidden
-    half = (m64 + 1) // 2
-    phys = tl.where(row < half, 2 * row, 2 * (m64 - 1 - row) + 1)
-    acc = tl.load(dx_perm_ptr + phys * stride_dx_perm + cols, mask=mask, other=0.0).to(tl.float32)
+    if UNPERM:
+        m64 = row * 0 + m_rows
+        half = (m64 + 1) // 2
+        src_row = tl.where(row < half, 2 * row, 2 * (m64 - 1 - row) + 1)
+    else:
+        src_row = row
+    acc = tl.load(dx_in_ptr + src_row * stride_dx_in + cols, mask=mask, other=0.0).to(tl.float32)
 
     c_t = tl.load(c_target_ptr + row)
     if c_t != 0.0:
@@ -486,6 +436,35 @@ def _add_2spike_rows_unperm_kernel(
         acc = acc + c_a * w_a
 
     tl.store(dx_out_ptr + row * stride_dx_out + cols, acc.to(dx_out_ptr.dtype.element_ty), mask=mask)
+
+
+def _aligned_dx_perm_byte_offset(m: int, vocab_size: int) -> int:
+    """256-byte-aligned offset in the upper half of BF16 ``logits_c``, disjoint from ``q_mx`` ``[0..m*V)``."""
+    return ((m * vocab_size + 255) // 256) * 256
+
+
+def _can_alias_dx_perm(m: int, vocab_size: int, hidden_dim: int) -> bool:
+    """True iff 256B-aligned BF16 ``dx_perm [m, H]`` fits strictly inside ``logits_c`` upper half ``[m*V..2*m*V)``."""
+    return _aligned_dx_perm_byte_offset(m, vocab_size) + m * hidden_dim * 2 <= 2 * m * vocab_size
+
+
+def _tail_alias_slice(logits_c: torch.Tensor, logits_buf: torch.Tensor | None, nbytes: int) -> torch.Tensor | None:
+    """Return a 256B-aligned uint8 slice inside unused ``logits_buf[m:]`` strictly disjoint from ``logits_c``."""
+    if (
+        logits_buf is None
+        or nbytes <= 0
+        or not logits_c.is_contiguous()
+        or not logits_buf.is_contiguous()
+        or logits_c.storage_offset() != 0
+        or logits_buf.storage_offset() != 0
+        or logits_c.untyped_storage().data_ptr() != logits_buf.untyped_storage().data_ptr()
+    ):
+        return None
+    tail_off = _round_up(logits_c.numel() * logits_c.element_size(), 256)
+    buf_bytes = logits_buf.numel() * logits_buf.element_size()
+    if tail_off + nbytes > buf_bytes:
+        return None
+    return logits_buf.view(torch.uint8).view(-1)[tail_off : tail_off + nbytes]
 
 
 @triton.jit
@@ -697,13 +676,13 @@ def _ce_2spike_nvfp4_kernel(
     inv_denom_scalar,
     s_glob_ptr,
     out_q_ptr,
-    out_sf_ptr,
+    out_sf_i32_ptr,
     c_target_ptr,
     argmax_idx_ptr,
     c_argmax_ptr,
     stride_row,
     vocab_size,
-    k_sf_pad,
+    k_sf_pad_q,
     logit_scale,
     softcap,
     inv_softcap,
@@ -717,8 +696,14 @@ def _ce_2spike_nvfp4_kernel(
 ):
     """Online softmax + 2-spike excision + fused Pass-2 Blackwell NVFP4 PTX emission with analytical ``s_glob``."""
     row = tl.program_id(0).to(tl.int64)
+    N_GRP: tl.constexpr = BLOCK_V // 16
+    N_QUAD: tl.constexpr = BLOCK_V // 64
+    v_half64 = (row * 0 + vocab_size) // 2
+    n_blk_total = vocab_size // 16
     row_offset = row * stride_row
-    lse, eff_scale, target_idx, best_idx, _ = _ce_2spike_pass1_and_excise(
+    s_glob = tl.maximum(tl.load(s_glob_ptr).to(tl.float32), 1e-12)
+    inv_s_glob = 1.0 / s_glob
+    lse, eff, t_idx, b_idx, _ = _ce_2spike_pass1_and_excise(
         logits_ptr,
         bias_ptr,
         targets_ptr,
@@ -744,16 +729,7 @@ def _ce_2spike_nvfp4_kernel(
         BLOCK_V,
         False,
     )
-    s_glob = tl.maximum(tl.load(s_glob_ptr).to(tl.float32), 1e-12)
-    inv_s_glob = 1.0 / s_glob
-
-    r_tile = row // 128
-    r_sub = (row % 128) // 32
-    r_local = row % 32
-    sf_row_base = r_tile * (k_sf_pad // 4) * 512 + r_local * 16 + r_sub * 4
-
-    N_GRP: tl.constexpr = BLOCK_V // 16
-    N_QUAD: tl.constexpr = BLOCK_V // 64
+    sf_base = ((row // 128) * k_sf_pad_q) * 128 + (row % 32) * 4 + ((row % 128) // 32)
     for v_start in range(0, vocab_size, BLOCK_V):
         cols = v_start + tl.arange(0, BLOCK_V)
         dz = _ce_2spike_block_dz(
@@ -762,10 +738,10 @@ def _ce_2spike_nvfp4_kernel(
             row_offset,
             cols,
             cols < vocab_size,
-            target_idx,
-            best_idx,
+            t_idx,
+            b_idx,
             lse,
-            eff_scale,
+            eff,
             logit_scale,
             softcap,
             inv_softcap,
@@ -775,8 +751,7 @@ def _ce_2spike_nvfp4_kernel(
             USE_FAST_PTX,
         )
         x_e, x_o = tl.split(tl.reshape(dz, (N_GRP, 8, 2)))
-        g_max = tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1))
-        g_max = tl.maximum(g_max, 1e-12)
+        g_max = tl.maximum(tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1)), 1e-12)
         s_f8 = tl.minimum((g_max * (1.0 / 6.0)) * inv_s_glob, 448.0).to(tl.float8e4nv)
         inv_eff_s = (1.0 / tl.maximum(s_f8.to(tl.float32) * s_glob, 1e-12))[:, None]
         packed_u32 = tl.inline_asm_elementwise(
@@ -789,14 +764,16 @@ def _ce_2spike_nvfp4_kernel(
         )
         packed_u8 = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_V // 2,))
         qk_offs = (v_start // 2) + tl.arange(0, BLOCK_V // 2)
-        tl.store(out_q_ptr + row * (vocab_size // 2) + qk_offs, packed_u8, mask=qk_offs < (vocab_size // 2))
-
+        tl.store(out_q_ptr + row * v_half64 + qk_offs, packed_u8, mask=qk_offs < v_half64)
         q_idx = (v_start // 64) + tl.arange(0, N_QUAD)
-        g_idx = tl.arange(0, 4)
-        sf_2d = tl.reshape(s_f8, (N_QUAD, 4))
-        sf_offs = sf_row_base + q_idx[:, None].to(tl.int64) * 512 + g_idx[None, :]
-        sf_mask = (q_idx[:, None] * 4 + g_idx[None, :]) < (vocab_size // 16)
-        tl.store(out_sf_ptr + sf_offs, sf_2d, mask=sf_mask)
+        blk_idx = q_idx[:, None] * 4 + tl.arange(0, 4)[None, :]
+        sf_u8 = tl.where(blk_idx < n_blk_total, tl.reshape(s_f8.to(tl.uint8, bitcast=True), (N_QUAD, 4)), 0).to(
+            tl.uint32
+        )
+        even, odd = tl.split(tl.reshape(sf_u8, (N_QUAD, 2, 2)))
+        lo16, hi16 = tl.split(even | (odd << 8))
+        sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
+        tl.store(out_sf_i32_ptr + sf_base + q_idx.to(tl.int64) * 128, sf_word, mask=q_idx < k_sf_pad_q)
 
 
 @triton.jit(do_not_specialize=["inv_denom_scalar"])
@@ -999,7 +976,7 @@ def _ce_2spike_mxfp8_1x32_kernel(
         tl.store(out_sf_i32_ptr + sf_row_base + g_tiles.to(tl.int64) * 128, sf_word, mask=g_tiles < k_sf_pad_q)
 
 
-@triton.jit(do_not_specialize=["inv_denom_scalar"])
+@triton.jit(do_not_specialize=["inv_denom_scalar", "m_rows"])
 def _ce_2spike_mxfp8_1x32_paired_inplace_kernel(
     logits_ptr,
     bias_ptr,
@@ -1324,6 +1301,7 @@ def lowp_head_ce_and_bwd_chunk(
     block_v: int,
     dx_out: torch.Tensor | None = None,
     sf_mx_pool: torch.Tensor | None = None,
+    logits_buf: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run fused 2-spike CE + Pass-2 quantization + low-precision adjoint GEMM + exact FP32-accumulated 2-spike gather."""
     m = int(logits_c.shape[0])
@@ -1339,20 +1317,38 @@ def lowp_head_ce_and_bwd_chunk(
     c_target = torch.empty(m, device=device, dtype=torch.float32)
     argmax_idx = torch.empty(m, device=device, dtype=torch.int64)
     c_argmax = torch.empty(m, device=device, dtype=torch.float32)
+    dx_disjoint = dx_out is None or dx_out.untyped_storage().data_ptr() != logits_c.untyped_storage().data_ptr()
+    ce_kw = {
+        "HAS_BIAS": has_bias,
+        "HAS_LOGIT_SCALE": has_scale,
+        "HAS_SOFTCAP": has_cap,
+        "HAS_INV_DENOM_PTR": has_inv_denom_ptr,
+        "USE_FAST_PTX": use_fast_ptx,
+        "RETURN_ACC": return_acc,
+    }
 
     if plan.bwd_backend == "nvfp4" and plan.nvfp4_bwd is not None:
         m_pad16 = _round_up(m, 16)
         m_pad = _round_up(m_pad16, 128)
         k_sf_pad = _round_up(vocab_size // 16, 4)
-        q_nv4 = torch.empty((m_pad16, vocab_size // 2), device=device, dtype=torch.uint8)
-        if m_pad16 != m:
-            q_nv4[m:].zero_()
-        sf_nv4 = torch.zeros((m_pad, k_sf_pad), device=device, dtype=torch.float8_e4m3fn)
+        if sf_mx_pool is not None and sf_mx_pool.shape[0] >= m_pad and sf_mx_pool.shape[1] == k_sf_pad:
+            sf_nv4 = sf_mx_pool[:m_pad].view(torch.float8_e4m3fn)
+        else:
+            sf_nv4 = torch.empty((m_pad, k_sf_pad), device=device, dtype=torch.float8_e4m3fn)
         s_factor = (0.5 * (l_scale if has_scale else 1.0)) / (6.0 * 448.0)
         if has_inv_denom_ptr:
             s_glob_t = (inv_denom_arg.float() * s_factor).clamp(min=1e-12).reshape(())
         else:
             s_glob_t = torch.tensor(max(inv_denom_scalar * s_factor, 1e-12), device=device, dtype=torch.float32)
+        q_tail = _tail_alias_slice(logits_c, logits_buf, m_pad16 * (vocab_size // 2)) if dx_disjoint else None
+        if m_pad != m:
+            sf_nv4[(m // 128) * 128 :].zero_()
+        if q_tail is not None:
+            q_nv4 = q_tail.view(m_pad16, vocab_size // 2)
+        else:
+            q_nv4 = torch.empty((m_pad16, vocab_size // 2), device=device, dtype=torch.uint8)
+        if m_pad16 != m:
+            q_nv4[m:].zero_()
         _ce_2spike_nvfp4_kernel[(m,)](
             logits_c,
             bias_arg,
@@ -1363,42 +1359,45 @@ def lowp_head_ce_and_bwd_chunk(
             inv_denom_scalar,
             s_glob_t,
             q_nv4,
-            sf_nv4,
+            sf_nv4.view(torch.int32),
             c_target,
             argmax_idx,
             c_argmax,
             logits_c.stride(0),
             vocab_size,
-            k_sf_pad,
+            k_sf_pad // 4,
             l_scale,
             s_cap,
             inv_cap,
-            HAS_BIAS=has_bias,
-            HAS_LOGIT_SCALE=has_scale,
-            HAS_SOFTCAP=has_cap,
-            HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-            USE_FAST_PTX=use_fast_ptx,
-            RETURN_ACC=return_acc,
             BLOCK_V=block_v,
             num_warps=8,
+            **ce_kw,
         )
-        dx_res = F.scaled_mm(
-            q_nv4.view(torch.float4_e2m1fn_x2),
-            plan.nvfp4_bwd.q_data_t,
-            scale_a=[sf_nv4, s_glob_t],
-            scale_recipe_a=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
-            scale_b=[plan.nvfp4_bwd.scales, plan.nvfp4_bwd.global_scale],
-            scale_recipe_b=[F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise],
-            swizzle_a=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
-            swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
-            output_dtype=torch.bfloat16,
-        )[:m]
-        del q_nv4, sf_nv4
-        if dx_out is not None:
-            dx_out.copy_(dx_res)
+        if m_pad16 == m and dx_out is not None and dx_out.is_contiguous() and dx_out.dtype == torch.bfloat16:
+            dx_c = _nvfp4_scaled_mm(q_nv4, sf_nv4, s_glob_t, plan.nvfp4_bwd, dtype=torch.bfloat16, out=dx_out)
+        elif (
+            q_tail is not None
+            and dx_out is not None
+            and logits_c.data_ptr() % 256 == 0
+            and m_pad16 * hidden_dim * 2 <= logits_c.numel() * logits_c.element_size()
+        ):
+            dx_pad = (
+                logits_c.view(torch.uint8)
+                .view(-1)[: m_pad16 * hidden_dim * 2]
+                .view(torch.bfloat16)
+                .view(m_pad16, hidden_dim)
+            )
+            _nvfp4_scaled_mm(q_nv4, sf_nv4, s_glob_t, plan.nvfp4_bwd, dtype=torch.bfloat16, out=dx_pad)
+            dx_out.copy_(dx_pad[:m])
             dx_c = dx_out
         else:
-            dx_c = dx_res
+            dx_res = _nvfp4_scaled_mm(q_nv4, sf_nv4, s_glob_t, plan.nvfp4_bwd, dtype=torch.bfloat16, out=None)[:m]
+            if dx_out is not None:
+                dx_out.copy_(dx_res)
+                dx_c = dx_out
+            else:
+                dx_c = dx_res
+        del q_nv4, sf_nv4
     elif plan.bwd_backend == "mxfp8" and plan.fp8_bwd is not None:
         assert plan.fp8_bwd.data_nn is not None and plan.fp8_bwd.sf_nn is not None
         m_pad = _round_up(m, 128)
@@ -1409,9 +1408,10 @@ def lowp_head_ce_and_bwd_chunk(
             sf_mx = torch.empty((m_pad, k_sf_pad), device=device, dtype=torch.uint8)
         if m_pad != m:
             sf_mx[(m // 128) * 128 :].zero_()
-        dx_disjoint = dx_out is None or dx_out.untyped_storage().data_ptr() != logits_c.untyped_storage().data_ptr()
+        q_tail = _tail_alias_slice(logits_c, logits_buf, m * vocab_size) if dx_disjoint else None
         can_paired_inplace = (
-            m >= 2048
+            q_tail is None
+            and m >= 2048
             and logits_c.is_contiguous()
             and logits_c.dtype == torch.bfloat16
             and logits_c.shape[1] == vocab_size
@@ -1442,15 +1442,10 @@ def lowp_head_ce_and_bwd_chunk(
                 l_scale,
                 s_cap,
                 inv_cap,
-                HAS_BIAS=has_bias,
-                HAS_LOGIT_SCALE=has_scale,
-                HAS_SOFTCAP=has_cap,
-                HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-                USE_FAST_PTX=use_fast_ptx,
-                RETURN_ACC=return_acc,
                 BLOCK_V=block_v,
                 PREDICATED_BARRIER=False,
                 num_warps=4,
+                **ce_kw,
             )
             if logits_c.data_ptr() % 256 == 0 and _can_alias_dx_perm(m, vocab_size, hidden_dim):
                 dx_off = _aligned_dx_perm_byte_offset(m, vocab_size)
@@ -1459,7 +1454,7 @@ def lowp_head_ce_and_bwd_chunk(
                 dx_perm = torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
             _mxfp8_mm_nt(q_mx, sf_mx.view(torch.float8_e8m0fnu), plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn, out=dx_perm)
             dx_c = dx_out if dx_out is not None else torch.empty((m, hidden_dim), device=device, dtype=torch.bfloat16)
-            _add_2spike_rows_unperm_kernel[(m, triton.cdiv(hidden_dim, 1024))](
+            _add_2spike_rows_kernel[(m, triton.cdiv(hidden_dim, 1024))](
                 dx_perm,
                 dx_c,
                 w_eff,
@@ -1473,10 +1468,14 @@ def lowp_head_ce_and_bwd_chunk(
                 m,
                 hidden_dim,
                 BLOCK_H=1024,
+                UNPERM=True,
                 num_warps=4,
             )
             return losses_c, correct_c, dx_c
-        q_mx = torch.empty((m, vocab_size), device=device, dtype=torch.float8_e4m3fn)
+        if q_tail is not None:
+            q_mx = q_tail.view(torch.float8_e4m3fn).view(m, vocab_size)
+        else:
+            q_mx = torch.empty((m, vocab_size), device=device, dtype=torch.float8_e4m3fn)
         _ce_2spike_mxfp8_1x32_kernel[(m,)](
             logits_c,
             bias_arg,
@@ -1496,14 +1495,9 @@ def lowp_head_ce_and_bwd_chunk(
             l_scale,
             s_cap,
             inv_cap,
-            HAS_BIAS=has_bias,
-            HAS_LOGIT_SCALE=has_scale,
-            HAS_SOFTCAP=has_cap,
-            HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-            USE_FAST_PTX=use_fast_ptx,
-            RETURN_ACC=return_acc,
             BLOCK_V=block_v,
             num_warps=(4 if m >= 1536 else 8),
+            **ce_kw,
         )
         dx_c = _mxfp8_mm_nt(
             q_mx, sf_mx.view(torch.float8_e8m0fnu), plan.fp8_bwd.data_nn, plan.fp8_bwd.sf_nn, out=dx_out
@@ -1540,14 +1534,9 @@ def lowp_head_ce_and_bwd_chunk(
             l_scale,
             s_cap,
             inv_cap,
-            HAS_BIAS=has_bias,
-            HAS_LOGIT_SCALE=has_scale,
-            HAS_SOFTCAP=has_cap,
-            HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-            USE_FAST_PTX=use_fast_ptx,
-            RETURN_ACC=return_acc,
             BLOCK_V=block_v,
             num_warps=8,
+            **ce_kw,
         )
         if m_pad == m:
             direct_dx = dx_out is not None and dx_out.is_contiguous() and dx_out.dtype == torch.bfloat16
@@ -1571,7 +1560,11 @@ def lowp_head_ce_and_bwd_chunk(
     else:
         assert plan.fp8_bwd is not None and plan.fp8_bwd.data_nn is not None and plan.fp8_bwd.sf_nn is not None
         m_pad16 = _round_up(m, 16)
-        q_f8 = torch.empty((m_pad16, vocab_size), device=device, dtype=torch.float8_e4m3fn)
+        q_tail = _tail_alias_slice(logits_c, logits_buf, m_pad16 * vocab_size) if dx_disjoint else None
+        if q_tail is not None:
+            q_f8 = q_tail.view(torch.float8_e4m3fn).view(m_pad16, vocab_size)
+        else:
+            q_f8 = torch.empty((m_pad16, vocab_size), device=device, dtype=torch.float8_e4m3fn)
         s_f8 = torch.empty((m_pad16, 1), device=device, dtype=torch.float32)
         if m_pad16 != m:
             q_f8[m:].zero_()
@@ -1594,14 +1587,9 @@ def lowp_head_ce_and_bwd_chunk(
             l_scale,
             s_cap,
             inv_cap,
-            HAS_BIAS=has_bias,
-            HAS_LOGIT_SCALE=has_scale,
-            HAS_SOFTCAP=has_cap,
-            HAS_INV_DENOM_PTR=has_inv_denom_ptr,
-            USE_FAST_PTX=use_fast_ptx,
-            RETURN_ACC=return_acc,
             BLOCK_V=(2048 if m >= 1536 else block_v),
             num_warps=(4 if m >= 1536 else 8),
+            **ce_kw,
         )
         fast_acc = hopper_fp8_fast_accum(vocab_size)
         direct_dx = (
@@ -1664,15 +1652,19 @@ def lowp_head_ce_and_bwd_chunk(
 
     _add_2spike_rows_kernel[(m, triton.cdiv(hidden_dim, 1024))](
         dx_c,
+        dx_c,
         w_eff,
         y_c,
         c_target,
         argmax_idx,
         c_argmax,
         dx_c.stride(0),
+        dx_c.stride(0),
         w_eff.stride(0),
+        m,
         hidden_dim,
         BLOCK_H=1024,
+        UNPERM=False,
         num_warps=4,
     )
     return losses_c, correct_c, dx_c

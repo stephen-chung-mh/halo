@@ -261,15 +261,17 @@ class StaticCompiledDecoderGraph:
         self.static_cos = cos_sample.detach().clone() if cos_sample is not None else None
         self.static_sin = sin_sample.detach().clone() if sin_sample is not None else None
         self.static_dy = torch.zeros_like(self.static_x)
-        self.static_seeds_dev = torch.zeros((num_layers, seeds_per_layer), device=device, dtype=torch.int32)
+        # Pad each int32 seed slot to 16 B (stride 4) so every per-slot view preserves Triton tt.divisibility=16.
+        self._static_seeds_backing = torch.zeros((num_layers, seeds_per_layer, 4), device=device, dtype=torch.int32)
+        self.static_seeds_dev = self._static_seeds_backing[..., 0]
         # Ring of pinned host slots avoids CPU overwrite races across deeply queued async microbatches.
         self._seed_host_ring = torch.zeros(
-            (_SEED_HOST_RING_SLOTS, num_layers, seeds_per_layer), device="cpu", dtype=torch.int32
+            (_SEED_HOST_RING_SLOTS, num_layers, seeds_per_layer, 4), device="cpu", dtype=torch.int32
         )
         if device.type == "cuda":
             self._seed_host_ring = self._seed_host_ring.pin_memory()
         self._seed_host_idx = 0
-        self.static_seeds_host = self._seed_host_ring[0]
+        self.static_seeds_host = self._seed_host_ring[0, ..., 0]
         self._seed_i64_scratch = torch.empty((num_layers, seeds_per_layer), device="cpu", dtype=torch.int64)
 
         self._pool = torch.cuda.graph_pool_handle() if device.type == "cuda" else None
@@ -418,7 +420,8 @@ class StaticCompiledDecoderGraph:
                 self._last_sin_ref = weakref.ref(sin) if sver is not None else None
                 self._last_sin_ver = sver
         if self.seeds_per_layer > 0:
-            host_slot = self._seed_host_ring[self._seed_host_idx]
+            host_backing = self._seed_host_ring[self._seed_host_idx]
+            host_slot = host_backing[..., 0]
             self._seed_host_idx = (self._seed_host_idx + 1) % _SEED_HOST_RING_SLOTS
             self.static_seeds_host = host_slot
             if sample_dropout_seeds:
@@ -430,7 +433,7 @@ class StaticCompiledDecoderGraph:
                 host_slot.copy_(torch.tensor(seeds_2d, dtype=torch.int32))
             else:
                 host_slot.zero_()
-            self.static_seeds_dev.copy_(host_slot, non_blocking=self.device.type == "cuda")
+            self._static_seeds_backing.copy_(host_backing, non_blocking=self.device.type == "cuda")
 
     def _replay_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._flight_id += 1

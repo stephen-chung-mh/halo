@@ -1891,7 +1891,7 @@ def _b32_int4_row_views(
     return q_view, s_view
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _glu_fwd_and_quant_b32_int4_kernel(
     gate_up_ptr,
     sw_out_ptr,
@@ -2561,6 +2561,9 @@ def fused_b32_int4_swiglu_packed_bwd_with_out(
         and d_swiglu.stride(1) == 1
         and d_swiglu.stride(0) % 2 == 0
         and d_swiglu.storage_offset() % 2 == 0
+        and d_swiglu.data_ptr() % 4 == 0
+        and d_gate_up.data_ptr() % 4 == 0
+        and d_gate_up.stride(0) % 2 == 0
     ):
         dy_u32 = d_swiglu.view(torch.int32)
         dgu_u32 = d_gate_up.view(torch.int32)
@@ -2680,6 +2683,7 @@ def _pack_w_aug_2d_kernel(
     R_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
     IS_BF16: tl.constexpr,
+    VEC16: tl.constexpr = False,
 ):
     """Fused multi-slice ``dst[m, :R] = src[m, :R] * scale`` for strided ``W_aug`` border columns."""
     slot = tl.program_id(0)
@@ -2691,9 +2695,14 @@ def _pack_w_aug_2d_kernel(
     src_base = tl.load(src_ptrs + slot).to(tl.pointer_type(elem_ty))
     dst_base = tl.load(dst_ptrs + slot).to(tl.pointer_type(elem_ty))
     sc = tl.load(scales_ptr + slot)
-    x = tl.load(src_base + off_m[:, None].to(tl.int64) * R_DIM + off_r[None, :], mask=mask, other=0.0)
+    ps = src_base + off_m[:, None].to(tl.int64) * R_DIM + off_r[None, :]
+    pd = dst_base + off_m[:, None].to(tl.int64) * dst_stride_m + off_r[None, :]
+    if VEC16:
+        ps = tl.max_contiguous(tl.multiple_of(ps, (1, 8)), (1, 8))
+        pd = tl.max_contiguous(tl.multiple_of(pd, (1, 8)), (1, 8))
+    x = tl.load(ps, mask=mask, other=0.0)
     y = (x.to(tl.float32) * sc).to(elem_ty)
-    tl.store(dst_base + off_m[:, None].to(tl.int64) * dst_stride_m + off_r[None, :], y, mask=mask)
+    tl.store(pd, y, mask=mask)
 
 
 @triton.jit
@@ -2724,6 +2733,7 @@ def _pack_transpose_2d_kernel(
     cols: tl.constexpr,
     BLOCK_M: tl.constexpr,
     IS_BF16: tl.constexpr,
+    VEC16: tl.constexpr = False,
 ):
     """Multi-slot transpose ``dst[c, r] = src[r, c]`` for cached forward ``b_kv_t_pair [2, R, KV]``."""
     slot = tl.program_id(0)
@@ -2734,8 +2744,16 @@ def _pack_transpose_2d_kernel(
     elem_ty = tl.bfloat16 if IS_BF16 else tl.float16
     src_base = tl.load(src_ptrs + slot).to(tl.pointer_type(elem_ty))
     dst_base = tl.load(dst_ptrs + slot).to(tl.pointer_type(elem_ty))
-    x = tl.load(src_base + off_m[:, None].to(tl.int64) * cols + off_c[None, :], mask=mask, other=0.0)
-    tl.store(dst_base + off_c[:, None].to(tl.int64) * rows + off_m[None, :], tl.trans(x), mask=tl.trans(mask))
+    ps = src_base + off_m[:, None].to(tl.int64) * cols + off_c[None, :]
+    pd = dst_base + off_c[:, None].to(tl.int64) * rows + off_m[None, :]
+    if VEC16:
+        ps = tl.max_contiguous(tl.multiple_of(ps, (1, 8)), (1, 8))
+        pd = tl.max_contiguous(tl.multiple_of(pd, (1, 8)), (1, 8))
+        mask_t = ((off_m >> 3) < (rows >> 3))[None, :]
+    else:
+        mask_t = tl.trans(mask)
+    x = tl.load(ps, mask=mask, other=0.0)
+    tl.store(pd, tl.trans(x), mask=mask_t)
 
 
 def launch_pack_w_aug_2d(
@@ -2746,10 +2764,13 @@ def launch_pack_w_aug_2d(
     r_dim: int,
     dst_stride: int,
     dtype: torch.dtype,
+    *,
+    vec16: bool = False,
 ) -> None:
     """Copy and scale uniform-shape contiguous ``[rows, r_dim]`` LoRA-B slabs into strided ``W_aug`` borders."""
     if src_ptrs.numel() == 0:
         return
+    use_vec16 = bool(vec16 and r_dim % 8 == 0 and dst_stride % 8 == 0)
     _pack_w_aug_2d_kernel[(int(src_ptrs.numel()), triton.cdiv(rows, 64))](
         src_ptrs,
         dst_ptrs,
@@ -2759,6 +2780,7 @@ def launch_pack_w_aug_2d(
         R_DIM=r_dim,
         BLOCK_M=64,
         IS_BF16=dtype == torch.bfloat16,
+        VEC16=use_vec16,
         num_warps=4,
     )
 
@@ -2788,10 +2810,13 @@ def launch_pack_transpose_2d(
     rows: int,
     cols: int,
     dtype: torch.dtype,
+    *,
+    vec16: bool = False,
 ) -> None:
     """Copy-transpose uniform-shape ``[rows, cols] -> [cols, rows]`` slots in one Triton launch."""
     if src_ptrs.numel() == 0:
         return
+    use_vec16 = bool(vec16 and rows % 8 == 0 and cols % 8 == 0)
     _pack_transpose_2d_kernel[(int(src_ptrs.numel()), triton.cdiv(rows, 64))](
         src_ptrs,
         dst_ptrs,
@@ -2799,5 +2824,6 @@ def launch_pack_transpose_2d(
         cols=cols,
         BLOCK_M=64,
         IS_BF16=dtype == torch.bfloat16,
+        VEC16=use_vec16,
         num_warps=4,
     )

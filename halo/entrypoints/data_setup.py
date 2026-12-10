@@ -13,7 +13,6 @@ import pyarrow.compute as pc
 from datasets import Dataset
 from transformers import PreTrainedTokenizer
 
-from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback, find_saved_token_mix
 from halo.checkpoint.format import TRAINER_STATE_FILE
 from halo.config_validation import differs_from_default, reject_non_default_args, reject_unsupported_args
@@ -720,7 +719,12 @@ def prepare_script_preference_data(
     log_script_dataset_examples(
         {"train": train_dataset, "test": eval_dataset, "generate": generate_dataset}, tokenizer, args, training_config
     )
-    generate_callback = GenerateExamplesCallback.from_config(args, training_config, generate_dataset, tokenizer)
+    if args.generate_eval_examples:
+        from halo.callbacks.generate_examples import GenerateExamplesCallback  # noqa: PLC0415
+
+        generate_callback = GenerateExamplesCallback.from_config(args, training_config, generate_dataset, tokenizer)
+    else:
+        generate_callback = None
     return train_dataset, eval_dataset, generate_callback
 
 

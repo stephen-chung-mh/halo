@@ -530,6 +530,9 @@ def _try_fused_pack_lora_caches(caches: list[_LoraComputeCache]) -> bool:
                 kv_src_p.extend((c.b_k.data_ptr(), c.b_v.data_ptr()))
                 kv_dst_p.extend((c.b_kv_pair[0].data_ptr(), c.b_kv_pair[1].data_ptr()))
                 kv_t_dst_p.extend((c.b_kv_t_pair[0].data_ptr(), c.b_kv_t_pair[1].data_ptr()))
+        gu_v16 = all(p % 16 == 0 for p in gu_src_p) and all(p % 16 == 0 for p in gu_dst_p)
+        o_v16 = all(p % 16 == 0 for p in o_src_p) and all(p % 16 == 0 for p in o_dst_p)
+        kv_t_v16 = all(p % 16 == 0 for p in kv_src_p) and all(p % 16 == 0 for p in kv_t_dst_p)
         plan = (
             torch.tensor(a_src_p, device=dev, dtype=torch.int64),
             torch.tensor(a_dst_p, device=dev, dtype=torch.int64),
@@ -538,15 +541,18 @@ def _try_fused_pack_lora_caches(caches: list[_LoraComputeCache]) -> bool:
             torch.tensor(gu_sc, device=dev, dtype=torch.float32) if gu_sc else None,
             gu_rows,
             gu_stride,
+            gu_v16,
             torch.tensor(o_src_p, device=dev, dtype=torch.int64) if o_src_p else None,
             torch.tensor(o_dst_p, device=dev, dtype=torch.int64) if o_dst_p else None,
             torch.tensor(o_sc, device=dev, dtype=torch.float32) if o_sc else None,
             o_rows,
             o_stride,
+            o_v16,
             torch.tensor(kv_src_p, device=dev, dtype=torch.int64) if kv_src_p else None,
             torch.tensor(kv_dst_p, device=dev, dtype=torch.int64) if kv_dst_p else None,
             torch.tensor(kv_t_dst_p, device=dev, dtype=torch.int64) if kv_t_dst_p else None,
             kv_rows,
+            kv_t_v16,
         )
         graph_box = [None, 0]
         if len(_lora_pack_plan_cache) >= 8:
@@ -578,26 +584,29 @@ def _try_fused_pack_lora_caches(caches: list[_LoraComputeCache]) -> bool:
         gu_sct,
         gu_r,
         gu_st,
+        gu_v16,
         o_sp,
         o_dp,
         o_sct,
         o_r,
         o_st,
+        o_v16,
         kv_sp,
         kv_dp,
         kv_tdp,
         kv_r,
+        kv_t_v16,
     ) = plan
 
     def _run_eager() -> None:
         launch_pack_flat_slots(a_sp, a_dp, a_numel, dt)
         if gu_sp is not None:
-            launch_pack_w_aug_2d(gu_sp, gu_dp, gu_sct, gu_r, r_dim, gu_st, dt)
+            launch_pack_w_aug_2d(gu_sp, gu_dp, gu_sct, gu_r, r_dim, gu_st, dt, vec16=gu_v16)
         if o_sp is not None:
-            launch_pack_w_aug_2d(o_sp, o_dp, o_sct, o_r, r_dim, o_st, dt)
+            launch_pack_w_aug_2d(o_sp, o_dp, o_sct, o_r, r_dim, o_st, dt, vec16=o_v16)
         if kv_sp is not None:
             launch_pack_flat_slots(kv_sp, kv_dp, kv_r * r_dim, dt)
-            launch_pack_transpose_2d(kv_sp, kv_tdp, kv_r, r_dim, dt)
+            launch_pack_transpose_2d(kv_sp, kv_tdp, kv_r, r_dim, dt, vec16=kv_t_v16)
 
     assert graph_box is not None
     cap_g = graph_box[0]

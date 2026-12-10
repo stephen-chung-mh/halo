@@ -16,7 +16,6 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.model_loading.dtype import configure_float32_matmul_precision
-from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.model_loading.model_preparation import (
     apply_family_patches,
     apply_run_model_policies,
@@ -24,7 +23,6 @@ from halo.model_loading.model_preparation import (
     resolve_build_config,
     resolve_text_only_config,
 )
-from halo.model_loading.parallel.cp import load_cp_model, load_ep_cp_model
 from halo.model_loading.parallel.ep import load_ep_model
 from halo.model_loading.parallel.load_rules import (
     reject_ep_without_family,
@@ -37,7 +35,6 @@ from halo.model_loading.parallel.load_rules import (
 )
 from halo.model_loading.parallel.lowp_compute import apply_lowp_compute
 from halo.model_loading.parallel.model_source import ModelSource, resolve_model_source
-from halo.model_loading.parallel.mtp_head import attach_mtp_head
 from halo.model_loading.parallel.pp import load_pp_stage_model
 from halo.model_loading.parallel.tp import (
     load_ep_tp_model,
@@ -61,6 +58,27 @@ from halo.models.mtp.spec import MtpHeadRequest
 from halo.runtime.ranks import get_local_rank, is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+
+def apply_liger_kernel(*args, **kwargs):
+    """Lazy wrapper avoiding eager ``liger_kernel`` import when ``use_liger_kernel=False``."""
+    from halo.model_loading.liger.dispatch import apply_liger_kernel as _apply_liger_kernel  # noqa: PLC0415
+
+    return _apply_liger_kernel(*args, **kwargs)
+
+
+def attach_mtp_head(*args, **kwargs):
+    """Lazy wrapper avoiding eager ``mtp_head`` (``liger``) import when ``mtp_head is None``."""
+    from halo.model_loading.parallel.mtp_head import attach_mtp_head as _attach_mtp_head  # noqa: PLC0415
+
+    return _attach_mtp_head(*args, **kwargs)
+
+
+def load_cp_model(*args, **kwargs):
+    """Lazy wrapper keeping ``halo.model_loading.parallel.cp`` (``fla``) out of non-CP startup."""
+    from halo.model_loading.parallel.cp import load_cp_model as _load_cp_model  # noqa: PLC0415
+
+    return _load_cp_model(*args, **kwargs)
 
 
 def _backend_sinks_policy(sinks_policy: SinksPolicy, sinks_drawn: bool) -> SinksPolicy:
@@ -239,6 +257,8 @@ def _dispatch_model_loading(
     if pc.is_tp_mode:
         return load_tp_model(*rung, preserve_checkpoint_precision=preserve_checkpoint_precision)
     if pc.has_ep_group and pc.is_cp_mode:
+        from halo.model_loading.parallel.cp import load_ep_cp_model  # noqa: PLC0415
+
         model = load_ep_cp_model(*rung, preserve_checkpoint_precision=preserve_checkpoint_precision)
         if is_global_main_process():
             logger.info(f"Model loaded with EP+CP (ep={pc.ep_size}, cp={pc.cp_size})")

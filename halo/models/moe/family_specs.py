@@ -7,7 +7,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.introspection.config_access import config_model_types, text_config
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.expert_layout import (
@@ -18,6 +17,8 @@ from halo.models.moe.expert_layout import (
     ExpertLayout,
     ExpertLayoutKind,
 )
+
+INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 
 UNVALIDATED_FP8_ROLLOUT = "no GPU row has validated block-FP8 rollouts for the family"
 

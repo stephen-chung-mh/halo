@@ -177,9 +177,11 @@ def _tier_cost_components(
     lora_rank: int,
     swa_fa_recompute: bool,
     save_tier1_lora_h: bool = True,
+    gate_pre_u8: bool = False,
 ) -> tuple[int, int, int, int, int, int]:
     bytes_h = tokens * hidden_size * element_size
     bytes_q = tokens * q_dim * element_size
+    bytes_gate = tokens * q_dim if gate_pre_u8 else bytes_q
     bytes_kv = tokens * kv_dim * element_size
     bytes_i = tokens * inter_dim * element_size
     bytes_r = tokens * lora_rank * element_size
@@ -187,7 +189,7 @@ def _tier_cost_components(
     b2 = 2 * bytes_h
     n_kv_heads = kv_dim * n_q_heads // q_dim
     stats_bytes = 4 * tokens * (2 * n_q_heads + n_kv_heads + 4)
-    base_attn = 3 * bytes_h + 3 * bytes_q + 2 * bytes_kv + stats_bytes
+    base_attn = 3 * bytes_h + 2 * bytes_q + bytes_gate + 2 * bytes_kv + stats_bytes
     b1 = base_attn + (7 if save_tier1_lora_h else 4) * bytes_r
     b0 = base_attn + 7 * bytes_r + 2 * bytes_i
     swa_attn_out_savings = (bytes_q + 4 * tokens * n_q_heads) if swa_fa_recompute else 0
@@ -209,6 +211,7 @@ def used_tier_bytes(
     invertible_post_mlp: frozenset[int] = frozenset(),
     swa_fa_recompute: bool = False,
     save_tier1_lora_h: bool = True,
+    gate_pre_u8: bool = False,
 ) -> int:
     """Return exact activation bytes charged by ``resolve_layer_tiers`` for ``tiers``."""
     bytes_h, b3, b2, b1, b0, swa_attn_out_savings = _tier_cost_components(
@@ -222,6 +225,7 @@ def used_tier_bytes(
         lora_rank=lora_rank,
         swa_fa_recompute=swa_fa_recompute,
         save_tier1_lora_h=save_tier1_lora_h,
+        gate_pre_u8=gate_pre_u8,
     )
     num_layers = len(tiers)
     base_costs = (b0, b1, b2, b3)
@@ -255,6 +259,7 @@ def resolve_layer_tiers(
     prefer_local_tier0: bool = False,
     max_tier0: int | None = None,
     save_tier1_lora_h: bool = True,
+    gate_pre_u8: bool = False,
 ) -> list[int]:
     """Select per-layer rematerialization tier (0..3) maximizing FLOPs saved per activation byte within
     ``available_bytes``, prioritizing full-attention (NoPE) layers for attention retention."""
@@ -271,6 +276,7 @@ def resolve_layer_tiers(
         lora_rank=lora_rank,
         swa_fa_recompute=swa_fa_recompute,
         save_tier1_lora_h=save_tier1_lora_h,
+        gate_pre_u8=gate_pre_u8,
     )
 
     tiers = [TIER_FULL_CKPT] * num_layers
@@ -386,6 +392,7 @@ def resolve_mixed_int8_tier0_cap(
     invertible_post_mlp: frozenset[int] = frozenset(),
     save_tier1_lora_h: bool = True,
     allow_single_tile: bool = False,
+    gate_pre_u8: bool = False,
 ) -> tuple[int | None, int | None]:
     """Solve the HBM-first mixed-precision ``(tier0_cap, max_offload_layers)`` allocation on BF16 Tier-0 overflow.
 
@@ -422,6 +429,7 @@ def resolve_mixed_int8_tier0_cap(
         invertible_post_mlp=invertible_post_mlp,
         swa_fa_recompute=False,
         save_tier1_lora_h=save_tier1_lora_h,
+        gate_pre_u8=gate_pre_u8,
     )
     spare_from_t1 = available_bytes - used_t1_all - raw_tile_bytes
     if spare_from_t1 >= n_layers * layer_int8_bytes:
@@ -473,6 +481,7 @@ def resolve_x_mid_retention(
     layer_types: tuple[str, ...] | list[str] | None = None,
     invertible_post_mlp: frozenset[int] = frozenset(),
     swa_fa_recompute: bool = False,
+    gate_pre_u8: bool = False,
 ) -> list[bool]:
     """Pareto Step 4: retain ``x_mid`` on Tier-0 layers strictly from spare headroom left after all higher-value
     attention/MLP tier upgrades (never downgrading any layer's ``gate_up`` or attention tier)."""
@@ -493,6 +502,7 @@ def resolve_x_mid_retention(
         lora_rank=lora_rank,
         invertible_post_mlp=invertible_post_mlp,
         swa_fa_recompute=swa_fa_recompute,
+        gate_pre_u8=gate_pre_u8,
     )
     for i, t in enumerate(tiers):
         if t == TIER_FULL_SAVE and used + bytes_h <= available_bytes:
@@ -538,6 +548,8 @@ def _available_activation_bytes(
     compact_margin: bool = False,
     tile_rows: int = _MLP_TILE_TOKENS,
     prefer_mxfp8_chunk: bool = False,
+    fwd_arena_bytes: int = 0,
+    arena_allocated: bool = False,
 ) -> int:
     if device.type != "cuda":
         return 1 << 60
@@ -559,7 +571,14 @@ def _available_activation_bytes(
         base_margin = max(_COMPACT_MIN_HEADROOM_BYTES, int(total * _COMPACT_HEADROOM_FRACTION))
     else:
         base_margin = max(_MIN_HEADROOM_BYTES, int(total * _HEADROOM_FRACTION))
-    headroom = base_margin + peak_scratch
+    # Forward transient arena is freed before CE and backward; credit half to leave slack for caching-allocator
+    # size-class fragmentation while keeping pre/post-allocation budgets strictly identical.
+    if fwd_arena_bytes > 0:
+        credit = min(fwd_arena_bytes // 2, peak_scratch)
+        effective_scratch = peak_scratch - credit if arena_allocated else fwd_arena_bytes + peak_scratch - credit
+    else:
+        effective_scratch = peak_scratch
+    headroom = base_margin + effective_scratch
     return max(0, total - allocated - headroom)
 
 
@@ -580,6 +599,7 @@ def resolve_adaptive_mlp_tile_tokens(
     lora_rank: int = 64,
     invertible_post_mlp: frozenset[int] = frozenset(),
     use_int4_gu: bool = False,
+    gate_pre_u8: bool = False,
 ) -> int:
     """Promote ``mlp_tile`` to ``requested_tile`` (e.g. ``16384``) only when all layers fit resident in HBM with zero
     PCIe offload and zero uneven tail tiles; otherwise fall back cleanly to ``_MLP_TILE_TOKENS`` (``8192``)."""
@@ -606,6 +626,7 @@ def resolve_adaptive_mlp_tile_tokens(
         invertible_post_mlp=invertible_post_mlp,
         swa_fa_recompute=False,
         save_tier1_lora_h=True,
+        gate_pre_u8=gate_pre_u8,
     )
     raw_tile_bytes = requested_tile * 2 * inter_dim * element_size
     n_tiles = tokens // requested_tile

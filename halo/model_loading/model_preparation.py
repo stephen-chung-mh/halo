@@ -3,6 +3,7 @@ policies every loaded model takes."""
 
 import logging
 import os
+import sys
 
 from transformers import (
     AutoConfig,
@@ -17,7 +18,6 @@ from transformers.models.auto.modeling_auto import (
     MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES,
 )
 
-import halo.models.upstream.seq_cls_heads  # noqa: F401  registers the heads before any Auto* class resolves
 from halo.checkpoint.model_card import HUB_TAGS
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified, reject_adapter_directory
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
@@ -29,9 +29,7 @@ from halo.models.attention.backend_setup import (
     patch_transformers_flash_varlen_int_seqlen,
     patch_transformers_packed_sequence_probe,
 )
-from halo.models.attention.dsa_indexer import patch_glm5_next_indexer
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
-from halo.models.attention.masked_matmul import dsa_matmul_enabled, install_glm5_next_masked_matmul
 from halo.models.attention.prefix_lm import apply_prefix_lm_causal_decoder
 from halo.models.attention.sdpa_flex_sliding import resolve_flex_sliding_attn_implementation
 from halo.models.attention.selection import (
@@ -40,19 +38,19 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
-from halo.models.families.inkling2 import apply_inkling2_patches
-from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
-from halo.models.families.muse_spark import apply_muse_spark_patches
-from halo.models.families.nemotron_h import apply_nemotron_h_patches
-from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
-from halo.models.families.zaya import apply_zaya_patches
-from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
 from halo.models.moe.family_specs import find_moe_family_spec
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+
+def apply_zaya_patches() -> None:
+    """Lazy wrapper avoiding eager family-module import when loading other model families."""
+    from halo.models.families.zaya import apply_zaya_patches as _apply_zaya_patches  # noqa: PLC0415
+
+    _apply_zaya_patches()
 
 
 def _auto_map_class_name(auto_map: dict, key: str) -> str | None:
@@ -194,31 +192,52 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
         apply_zaya_patches()
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
+        from halo.models.families.inkling2 import apply_inkling2_patches  # noqa: PLC0415
+
         apply_inkling2_patches()
     # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
     if model_type_matches(model_config, "muse_spark"):
+        from halo.models.families.muse_spark import apply_muse_spark_patches  # noqa: PLC0415
+
         apply_muse_spark_patches()
     # Else every LoRA decoder layer runs eager sandwich norms, transposes, and per-projection checkpoint hooks.
     if model_type_matches(model_config, "muse_glimmer"):
+        from halo.models.families.muse_glimmer import apply_muse_glimmer_patches  # noqa: PLC0415
+
         apply_muse_glimmer_patches()
     # Else packed documents cross the Mamba scan, autocast runs its fp32 body in bf16, the trainer clamps a time step
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):
+        from halo.models.families.nemotron_h import apply_nemotron_h_patches  # noqa: PLC0415
+
         apply_nemotron_h_patches()
     # Else the 95 GiB n-gram table is a trainable parameter every wrap, cast, optimizer and save would carry, every
     # sparse layer reads a [T, T] mask, and packed documents leak through the per-layer embedding.
     if model_type_matches(model_config, "qwen4_exp"):
+        from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches  # noqa: PLC0415
+
         apply_qwen4_exp_patches(model_config)
     # Else the DSA layers run stock SDPA over their [T, T] mask: mem-efficient on Blackwell, whose backward grows to most
     # of a long step, and cuDNN on Hopper (mem-efficient under the guard above).
-    if attn_implementation == "sdpa" and model_type_matches(model_config, "glm5_next") and dsa_matmul_enabled():
-        install_glm5_next_masked_matmul()
+    if attn_implementation == "sdpa" and model_type_matches(model_config, "glm5_next"):
+        from halo.models.attention.masked_matmul import (  # noqa: PLC0415
+            dsa_matmul_enabled,
+            install_glm5_next_masked_matmul,
+        )
+
+        if dsa_matmul_enabled():
+            install_glm5_next_masked_matmul()
     # Else a padded row's DSA indexer scores every query against every pool in one call, 96 fp32 bytes a squared token.
     if model_type_matches(model_config, "glm5_next"):
+        from halo.models.attention.dsa_indexer import patch_glm5_next_indexer  # noqa: PLC0415
+
         patch_glm5_next_indexer()
     # Else each hyper-connection and its mix launch some 450 kernels a forward and backward, most of them on a Sinkhorn
     # matrix of 64 bytes a token, and copy the residual streams into fp32 several times over.
-    apply_hyper_connection_patches(model_config)
+    if model_type_matches(model_config, "glm5_next", "glm5_next_text", "deepseek_v4"):
+        from halo.models.hyper_connections import apply_hyper_connection_patches  # noqa: PLC0415
+
+        apply_hyper_connection_patches(model_config)
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does
     # not compile, and a softcapped batch that unpads reaches its varlen kernels.
     if attn_implementation == "flash_attention_4":
@@ -258,7 +277,78 @@ def apply_run_model_policies(
     model.add_model_tags(list(HUB_TAGS))
     sanitize_generation_config(model)
     apply_prefix_lm_causal_decoder(model, model_config)
-    verify_qwen4_exp_patched(model)
+    if "transformers.models.qwen4_exp.modeling_qwen4_exp" in sys.modules:
+        from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched  # noqa: PLC0415
+
+        verify_qwen4_exp_patched(model)
     if sinks_pretrained or sinks_policy is not SinksPolicy.NEUTRALIZED:
         apply_sinks_policy(model, model_config, policy=sinks_policy, attn_implementation=attn_implementation)
     verify_live_sinks_carried(model)
+
+
+_DEFERRED_SEQ_CLS_HEAD = object()
+
+
+class _DeferredSeqClsHeadMap(dict):
+    """Populate ``seq_cls_heads`` (which imports modeling modules and FLA) only when a seq-cls class is fetched."""
+
+    def _materialize(self) -> None:
+        if any(value is _DEFERRED_SEQ_CLS_HEAD for value in super().values()):
+            import halo.models.upstream.seq_cls_heads  # noqa: F401, PLC0415
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        if value is _DEFERRED_SEQ_CLS_HEAD:
+            self._materialize()
+            value = super().__getitem__(key)
+        return value
+
+    def get(self, key, default=None):
+        value = super().get(key, default)
+        if value is _DEFERRED_SEQ_CLS_HEAD:
+            self._materialize()
+            value = super().get(key, default)
+        return value
+
+    def items(self):
+        self._materialize()
+        return super().items()
+
+    def values(self):
+        self._materialize()
+        return super().values()
+
+
+def _register_deferred_seq_cls_heads() -> None:
+    """Register toolkit seq-cls config keys lazily on ``AutoModelForSequenceClassification._model_mapping``."""
+    import sys  # noqa: PLC0415
+
+    if "halo.models.upstream.seq_cls_heads" in sys.modules:
+        return
+    from transformers.models.auto.modeling_auto import (  # noqa: PLC0415
+        MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING,
+        MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES,
+    )
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4Config, Gemma4TextConfig  # noqa: PLC0415
+    from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerConfig  # noqa: PLC0415
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (  # noqa: PLC0415
+        Qwen3_5MoeConfig,
+        Qwen3_5MoeTextConfig,
+    )
+
+    extra = MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING._extra_content
+    if not isinstance(extra, _DeferredSeqClsHeadMap):
+        extra = _DeferredSeqClsHeadMap(extra)
+        MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING._extra_content = extra
+    for config_cls in (
+        Gemma4Config,
+        Gemma4TextConfig,
+        MuseGlimmerConfig,
+        Qwen3_5MoeConfig,
+        Qwen3_5MoeTextConfig,
+    ):
+        if config_cls.model_type not in MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES and config_cls not in extra:
+            extra[config_cls] = _DEFERRED_SEQ_CLS_HEAD
+
+
+_register_deferred_seq_cls_heads()

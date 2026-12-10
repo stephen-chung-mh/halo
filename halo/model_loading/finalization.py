@@ -5,10 +5,8 @@ from collections.abc import Callable
 
 import torch.nn as nn
 import triton
-from fla import backends as fla_backends
 
-from halo.kernels.fla_launch import apply_fla_launch_options, warm_fla_l2norm
-from halo.kernels.gated_delta_backward import uses_torch_gated_backward
+from halo.env import env_flag
 from halo.log import warn_once
 from halo.model_loading.buffer_repair import apply_buffer_repairs
 from halo.model_loading.external_tables import attach_external_tables
@@ -25,6 +23,31 @@ logger = logging.getLogger(__name__)
 
 _warned_idle_tails: set[str] = set()
 _warned_torch_gated_backward: set[str] = set()
+
+
+def apply_fla_launch_options() -> None:
+    """Lazy wrapper avoiding eager ``fla`` import on models without gated-delta-net layers."""
+    from halo.kernels.fla_launch import apply_fla_launch_options as _apply_fla_launch_options  # noqa: PLC0415
+
+    _apply_fla_launch_options()
+
+
+def warm_fla_l2norm(model: nn.Module) -> None:
+    """Lazy wrapper avoiding eager ``fla`` import when ``HALO_FLA_L2NORM_FIXED_NB`` is unset."""
+    if not env_flag("HALO_FLA_L2NORM_FIXED_NB", False):
+        return
+    from halo.kernels.fla_launch import warm_fla_l2norm as _warm_fla_l2norm  # noqa: PLC0415
+
+    _warm_fla_l2norm(model)
+
+
+def uses_torch_gated_backward() -> bool:
+    """Lazy wrapper avoiding eager ``fla`` import on models without gated-delta-net layers."""
+    from halo.kernels.gated_delta_backward import (  # noqa: PLC0415
+        uses_torch_gated_backward as _uses_torch_gated_backward,
+    )
+
+    return _uses_torch_gated_backward()
 
 
 def _retie_shared_weights(model: nn.Module) -> None:
@@ -73,6 +96,8 @@ def _warn_on_torch_gated_backward(model: nn.Module) -> None:
     if not has_gated_delta_net_layers(getattr(model, "config", None)) or not uses_torch_gated_backward():
         return
     if is_global_main_process():
+        from fla import backends as fla_backends  # noqa: PLC0415
+
         outcome = (
             "FLA_DISABLE_BACKEND_DISPATCH=1 bypasses the torch kernel Halo registers in its place, so the first "
             "backward of a linear-attention layer raises: unset it to train."
@@ -124,7 +149,8 @@ def finalize_loaded_model(
     drop_dequantized_quantization_config(model)
     _retie_shared_weights(model)
     _warn_on_idle_mtp_tail(model)
-    apply_fla_launch_options()
+    if has_gated_delta_net_layers(getattr(model, "config", None)) or env_flag("HALO_FLA_L2NORM_FIXED_NB", False):
+        apply_fla_launch_options()
     _warn_on_torch_gated_backward(model)
     attach_external_tables(model, weights_dir, checkpoint_name)
     register_checkpoint_origins(model, weights_dir)

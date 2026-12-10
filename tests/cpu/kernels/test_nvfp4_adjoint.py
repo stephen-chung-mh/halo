@@ -256,14 +256,18 @@ def test_quantize_nvfp4_prefix_and_gate_bwd_guards():
     with pytest.raises(ValueError, match="nvfp4_plan gate backward"):
         fused_attn_sigmoid_gate_bwd(d_gated.clone(), attn_out, gate_pre, None, nvfp4_plan=plan, nvfp4_col_offset=128)
 
-    from halo.kernels.lowp.nvfp4_adjoint import Nvfp4GraphPhaseTable  # noqa: PLC0415
+    from halo.kernels.lowp.nvfp4_adjoint import Nvfp4GraphPhaseTable, _const_step_ptr  # noqa: PLC0415
 
-    # Regression guard: phase table must pre-allocate outside CUDA Graph capture so no memset node overwrites phases.
+    # Regression guard: phase table must pre-allocate outside CUDA Graph capture with 16 B-aligned step_ptr rows.
     tbl = Nvfp4GraphPhaseTable(torch.device("cpu"))
     assert len(tbl._slabs) == 1 and tbl._slabs[0].numel() >= 512
     slot = get_or_pack_nvfp4_weight(torch.randn(64, 32, dtype=torch.bfloat16)).slot
     p0 = tbl.record_occurrence(slot)
+    p1 = tbl.record_occurrence(slot)
     assert p0.data_ptr() == tbl._slabs[0].data_ptr()
+    assert p0.data_ptr() % 16 == 0 and p1.data_ptr() % 16 == 0
+    for mod3 in (0, 1, 2):
+        assert _const_step_ptr(torch.device("cpu"), mod3).data_ptr() % 16 == 0
 
 
 def test_nvfp4_fwd_mode_prefix_and_guards():

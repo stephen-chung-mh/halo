@@ -1583,7 +1583,7 @@ def fused_sandwich_bwd(
 # ---------------------------------------------------------------------------
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len"])
 def _qkv_qk_norm_scale_rope_fwd_kernel(
     qkvg_ptr,
     cos_ptr,
@@ -1678,7 +1678,7 @@ def _qkv_qk_norm_scale_rope_fwd_kernel(
         tl.store(v_out_ptr + out_base + HALF_D + idx, v2, mask=h_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len"])
 def _qkv_qk_norm_scale_rope_bwd_kernel(
     dq_rot_ptr,
     dk_rot_ptr,
@@ -1787,7 +1787,7 @@ def _qkv_qk_norm_scale_rope_bwd_kernel(
         tl.store(dqkvg_ptr + out_base + HALF_D + idx, v2, mask=h_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len"])
 def _qkv_qk_norm_scale_rope_fwd_1tok_kernel(
     qkvg_ptr,
     cos_ptr,
@@ -1873,7 +1873,7 @@ def _qkv_qk_norm_scale_rope_fwd_1tok_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len"])
 def _qkv_qk_norm_scale_rope_bwd_1tok_kernel(
     dq_rot_ptr,
     dk_rot_ptr,
@@ -2408,9 +2408,13 @@ def _attn_sigmoid_gate_fwd_kernel(
     mask = cols < width
     a = tl.load(attn_ptr + row * stride_attn + cols, mask=mask, other=0.0).to(tl.float32)
     g_raw = tl.load(gate_in_ptr + row * stride_gate_in + cols, mask=mask, other=0.0)
-    if SAVE_GATE:
-        tl.store(gate_save_ptr + row * stride_gate_save + cols, g_raw, mask=mask)
     sig = tl.sigmoid(g_raw.to(tl.float32))
+    if SAVE_GATE:
+        if gate_save_ptr.dtype.element_ty == tl.uint8:
+            sig_u8 = tl.minimum(sig * 255.0 + 0.5, 255.0).to(tl.uint8)
+            tl.store(gate_save_ptr + row * stride_gate_save + cols, sig_u8, mask=mask)
+        else:
+            tl.store(gate_save_ptr + row * stride_gate_save + cols, g_raw, mask=mask)
     gated = (a * sig).to(gated_out_ptr.dtype.element_ty)
     if not (EMIT_ROW_FP8 and WRITE_DROP):
         tl.store(gated_out_ptr + row * stride_gated_out + cols, gated, mask=mask)
@@ -2462,8 +2466,11 @@ def _attn_sigmoid_gate_bwd_kernel(
     mask = cols < width
     dy = tl.load(dgated_ptr + row * stride_dgated + cols, mask=mask, other=0.0).to(tl.float32)
     a = tl.load(attn_ptr + row * stride_attn + cols, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
-    sig = tl.sigmoid(g)
+    g_raw = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0)
+    if gate_ptr.dtype.element_ty == tl.uint8:
+        sig = g_raw.to(tl.float32) * (1.0 / 255.0)
+    else:
+        sig = tl.sigmoid(g_raw.to(tl.float32))
     da = dy * sig
     tl.store(dattn_out_ptr + row * stride_dattn + cols, da.to(dattn_out_ptr.dtype.element_ty), mask=mask)
     if WRITE_DGATE:
@@ -2552,8 +2559,11 @@ def _attn_gate_bwd_nvfp4_only_kernel(
         if row < rows:
             dy = tl.load(dgated_ptr + row * stride_dgated + cols, mask=cmask, other=0.0).to(tl.float32)
             a = tl.load(attn_ptr + row * stride_attn + cols, mask=cmask, other=0.0).to(tl.float32)
-            g = tl.load(gate_ptr + row * stride_gate + cols, mask=cmask, other=0.0).to(tl.float32)
-            sig = tl.sigmoid(g)
+            g_raw = tl.load(gate_ptr + row * stride_gate + cols, mask=cmask, other=0.0)
+            if gate_ptr.dtype.element_ty == tl.uint8:
+                sig = g_raw.to(tl.float32) * (1.0 / 255.0)
+            else:
+                sig = tl.sigmoid(g_raw.to(tl.float32))
             da = dy * sig
             dg = tl.where(cmask, (dy * a * sig * (1.0 - sig)).to(dgated_ptr.dtype.element_ty).to(tl.float32), 0.0)
             tl.store(dattn_out_ptr + row * stride_dattn + cols, da.to(dattn_out_ptr.dtype.element_ty), mask=cmask)
@@ -2589,6 +2599,7 @@ def fused_attn_sigmoid_gate_fwd(
     gate_view: torch.Tensor,
     *,
     save_gate: bool = True,
+    gate_u8: bool = False,
     gated_out: torch.Tensor | None = None,
     drop_out: torch.Tensor | None = None,
     drop_p: float = 0.0,
@@ -2613,7 +2624,8 @@ def fused_attn_sigmoid_gate_fwd(
             else torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype)
         )
     )
-    gate_save = torch.empty((rows, width), device=attn_out.device, dtype=attn_out.dtype) if save_gate else None
+    gate_dtype = torch.uint8 if gate_u8 else attn_out.dtype
+    gate_save = torch.empty((rows, width), device=attn_out.device, dtype=gate_dtype) if save_gate else None
     if attn_out.is_cuda:
         blk = _single_pass_block(width) if emit_row_fp8 else (4096 if (write_drop and width >= 4096) else _ELEM_BLOCK)
         grid = (rows, 1 if emit_row_fp8 else triton.cdiv(width, blk))
@@ -2651,9 +2663,13 @@ def fused_attn_sigmoid_gate_fwd(
             num_warps=warps,
         )
         return gated, gate_save
+    sig_f32 = torch.sigmoid(gate_view.float())
     if save_gate:
-        gate_save.copy_(gate_view)
-    gated.copy_((attn_out.float() * torch.sigmoid(gate_view.float())).to(attn_out.dtype))
+        if gate_u8:
+            gate_save.copy_((sig_f32 * 255.0 + 0.5).clamp(0.0, 255.0).to(torch.uint8))
+        else:
+            gate_save.copy_(gate_view)
+    gated.copy_((attn_out.float() * sig_f32).to(attn_out.dtype))
     if write_drop:
         drop_out.copy_(stateless_dropout(gated, drop_p, drop_seed, base_row=base_row))
     return gated, gate_save
@@ -2762,7 +2778,7 @@ def fused_attn_sigmoid_gate_bwd(
             num_warps=8,
         )
         return d_attn
-    sig = torch.sigmoid(gate_pre.float())
+    sig = gate_pre.float() * (1.0 / 255.0) if gate_pre.dtype == torch.uint8 else torch.sigmoid(gate_pre.float())
     dy = d_gated.float()
     a = attn_out.float()
     d_attn.copy_((dy * sig).to(attn_out.dtype))
@@ -2846,9 +2862,7 @@ def _fused_o_dx_sigmoid_gate_dao_kernel(
         at = tl.load(attn_ptr + m_offs64[:, None] * stride_at + n_offs[None, :], mask=mn_mask, other=0.0).to(
             tl.float32
         )
-        gt = tl.load(gate_ptr + m_offs64[:, None] * stride_gt + n_offs[None, :], mask=mn_mask, other=0.0).to(
-            tl.float32
-        )
+        gt_raw = tl.load(gate_ptr + m_offs64[:, None] * stride_gt + n_offs[None, :], mask=mn_mask, other=0.0)
         if HAS_DROP:
             rm = m_offs.to(tl.uint32)
             keep = fmix32_pair_keep_2d(rm, off_n, q_dim, seed_u32, thr_u32, BN, True)
@@ -2857,7 +2871,10 @@ def _fused_o_dx_sigmoid_gate_dao_kernel(
             dy = dg_v + dx_lora
         # Match standalone gate backward BF16 rounding boundaries on dy and gated inputs.
         dy = dy.to(dgated_ptr.dtype.element_ty).to(tl.float32)
-        sig = tl.sigmoid(gt)
+        if gate_ptr.dtype.element_ty == tl.uint8:
+            sig = gt_raw.to(tl.float32) * (1.0 / 255.0)
+        else:
+            sig = tl.sigmoid(gt_raw.to(tl.float32))
         d_at = dy * sig
         d_gt = (dy * at * sig * (1.0 - sig)).to(dgated_ptr.dtype.element_ty)
         tl.store(
@@ -2924,7 +2941,7 @@ def fused_o_dx_sigmoid_gate_dao(
         and d_h_o.dtype == d_gated.dtype
         and a_o.dtype == d_gated.dtype
         and attn_out.dtype == d_gated.dtype
-        and gate_pre.dtype == d_gated.dtype
+        and gate_pre.dtype in (d_gated.dtype, torch.uint8)
         and d_gate_dest.dtype == d_gated.dtype
         and d_gated.stride(1) == 1
         and d_h_o.stride(1) == 1
@@ -2937,7 +2954,8 @@ def fused_o_dx_sigmoid_gate_dao(
         and 1 <= r_dim <= 128
     ):
         r_pad = max(16, triton.next_power_of_2(r_dim))
-        bm, bn = 64, 32
+        bm = 64
+        bn = 16 if (rows <= 2048 and _is_blackwell(d_gated.device)) else 32
         split_m = 4 if (rows > 2048 and rows >= 4 * bm) else 1
         seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, d_gated.device)
         part_buf = (
@@ -2975,7 +2993,7 @@ def fused_o_dx_sigmoid_gate_dao(
             BM=bm,
             BN=bn,
             SPLIT_M=split_m,
-            num_warps=_num_warps if _num_warps is not None else (8 if rows <= 2048 else 4),
+            num_warps=_num_warps if _num_warps is not None else (4 if bn == 16 else (8 if rows <= 2048 else 4)),
         )
         if part_buf is not None:
             reduced = part_buf.sum(dim=0)
@@ -3432,8 +3450,10 @@ def warm_muse_glimmer_kernels(
         )
     attn_2d = torch.zeros((16, q_cols), device=device, dtype=dtype)
     gate_in = qkvg[:16, q_cols + 2 * k_cols :]
-    gated, gate_save = fused_attn_sigmoid_gate_fwd(attn_2d, gate_in, save_gate=True)
-    fused_attn_sigmoid_gate_bwd(gated, attn_2d, gate_save, gate_in, recompute_gated_inplace=True)
+    for gate_u8 in (False, True):
+        gated, gate_save = fused_attn_sigmoid_gate_fwd(attn_2d, gate_in, save_gate=True, gate_u8=gate_u8)
+        assert gate_save is not None
+        fused_attn_sigmoid_gate_bwd(gated, attn_2d, gate_save, gate_in, recompute_gated_inplace=True)
     gu = torch.zeros((16, 2 * inter), device=device, dtype=dtype)
     dy = torch.zeros((16, inter), device=device, dtype=dtype)
     fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True)

@@ -12,11 +12,11 @@ import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
 from halo.models.attention.inkling2_relative_flex import (
-    INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
     register_inkling2_relative_flex,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.moe.family_specs import INKLING2_RELATIVE_FLEX
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import excite_messages
 from tests.common.rank_log import log

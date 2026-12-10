@@ -18,14 +18,13 @@ from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention import selection
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.inkling2_relative_flex import (
-    INKLING2_RELATIVE_FLEX,
     register_inkling2_relative_flex,
     warm_inkling2_relative_flex_kernels,
 )
 from halo.models.attention.selection import _TOOLKIT_ATTENTION_REGISTRARS, resolve_attn_implementation
 from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, apply_inkling2_patches
 from halo.models.introspection.loops import layer_passes
-from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec
+from halo.models.moe.family_specs import INKLING2_RELATIVE_FLEX, MOE_FAMILY_SPECS, find_moe_family_spec
 from tests.common.composite_rows import composite_model_and_rows
 from tests.common.flex_sliding import no_device_check
 from tests.common.inkling2 import excite_messages

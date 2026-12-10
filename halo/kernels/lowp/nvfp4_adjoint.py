@@ -337,26 +337,104 @@ def _eval_mse_e4m3_u8(w_e, w_o, base_u8, delta: tl.constexpr, s_glob):
     return err, sf_c, packed_u32
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
+def _col_rms_and_amax_partial_kernel(
+    w_ptr,
+    out_sq_ptr,
+    out_amax_ptr,
+    n_rows,
+    k_cols,
+    stride_wn,
+    stride_wk,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    NUM_SPLIT_N: tl.constexpr,
+):
+    """Atomic-free coalesced BF16 reduction computing partial sum(w^2) and amax(|w|) per column."""
+    pid_s = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_mask = k_offs < k_cols
+    rows_per_split = tl.cdiv(n_rows, NUM_SPLIT_N)
+    r_start = pid_s * rows_per_split
+    r_end = tl.minimum(r_start + rows_per_split, n_rows)
+
+    acc_sq = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    acc_max = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    for r0 in range(r_start, r_end, BLOCK_N):
+        r_offs = r0 + tl.arange(0, BLOCK_N)
+        r_mask = r_offs < r_end
+        vals = tl.load(
+            w_ptr + r_offs[:, None].to(tl.int64) * stride_wn + k_offs[None, :].to(tl.int64) * stride_wk,
+            mask=r_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc_sq += tl.sum(vals * vals, axis=0)
+        acc_max = tl.maximum(acc_max, tl.max(tl.abs(vals), axis=0))
+
+    out_off = pid_s.to(tl.int64) * k_cols + k_offs
+    tl.store(out_sq_ptr + out_off, acc_sq, mask=k_mask)
+    tl.store(out_amax_ptr + out_off, acc_max, mask=k_mask)
+
+
+@torch.no_grad()
+def _weight_col_rms_and_amax(weight_nk: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-temp per-column ``(w_col_rms, w_col_amax)`` for ``[N, K]`` weight without FP32 full-matrix copies."""
+    n_dim, k_dim = int(weight_nk.shape[0]), int(weight_nk.shape[1])
+    if weight_nk.is_cuda:
+        num_split = 32
+        part_sq = torch.empty((num_split, k_dim), device=weight_nk.device, dtype=torch.float32)
+        part_am = torch.empty((num_split, k_dim), device=weight_nk.device, dtype=torch.float32)
+        _col_rms_and_amax_partial_kernel[(num_split, triton.cdiv(k_dim, 128))](
+            weight_nk,
+            part_sq,
+            part_am,
+            n_dim,
+            k_dim,
+            weight_nk.stride(0),
+            weight_nk.stride(1),
+            BLOCK_N=64,
+            BLOCK_K=128,
+            NUM_SPLIT_N=num_split,
+            num_warps=4,
+        )
+        w_rms = (part_sq.double().sum(dim=0) / max(n_dim, 1)).sqrt().float().clamp(min=1e-6)
+        w_amax = part_am.amax(dim=0).clamp(min=1e-6)
+        return w_rms, w_amax
+    w_f32 = weight_nk.float()
+    w_rms = w_f32.square().mean(dim=0).sqrt().clamp(min=1e-6)
+    w_amax = torch.maximum(w_f32.amax(dim=0).abs(), w_f32.amin(dim=0).abs()).clamp(min=1e-6)
+    return w_rms, w_amax
+
+
+@triton.jit(do_not_specialize=["N"])
 def _pack_nvfp4_weight_mse_kernel(
     w_ptr,
+    sq_ptr,
     out_q_ptr,
     out_sf_ptr,
     s_glob_ptr,
+    partials_orig_ptr,
+    partials_hat_ptr,
     K,
     N,
     stride_wk,
     stride_wn,
-    K_AUG: tl.constexpr,
-    K_SF_PAD: tl.constexpr,
+    K_AUG,
+    K_SF_PAD,
     TRANSPOSE: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K_GRP: tl.constexpr,
     USE_BI8: tl.constexpr = False,
+    HAS_SQ: tl.constexpr = False,
+    COMPUTE_STATS: tl.constexpr = False,
 ):
-    """Single-pass Blackwell PTX MSE weight packer (5-alpha or bimodal 8-point E4M3FN lattice)."""
+    """Single-pass Blackwell PTX MSE weight packer with optional register ``sq[k]`` and deterministic Frobenius stats."""
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
+    K = tl.multiple_of(K, 16)
+    K_AUG = tl.multiple_of(K_AUG, 16)
+    K_SF_PAD = tl.multiple_of(K_SF_PAD, 4)
 
     s_glob = tl.load(s_glob_ptr).to(tl.float32)
     inv_s_glob = 1.0 / tl.maximum(s_glob, 1e-12)
@@ -366,23 +444,27 @@ def _pack_nvfp4_weight_mse_kernel(
     n_mask = n_offs < N
     g_local = tl.arange(0, BLOCK_K_GRP)
     g_offs = pid_k * BLOCK_K_GRP + g_local
-    g_mask = g_offs < (K // 16)
+    g_mask = g_offs < (K >> 4)
     k_offs = pid_k * (BLOCK_K_GRP * 16) + tl.arange(0, BLOCK_K_GRP * 16)
     k_mask = k_offs < K
 
     if TRANSPOSE:
         w_kn = tl.load(
-            w_ptr + k_offs[:, None] * stride_wk + n_offs[None, :] * stride_wn,
+            w_ptr + k_offs[:, None].to(tl.int64) * stride_wk + n_offs[None, :].to(tl.int64) * stride_wn,
             mask=k_mask[:, None] & n_mask[None, :],
             other=0.0,
         ).to(tl.float32)
         w_2d = tl.trans(w_kn)
     else:
         w_2d = tl.load(
-            w_ptr + k_offs[None, :] * stride_wk + n_offs[:, None] * stride_wn,
+            w_ptr + k_offs[None, :].to(tl.int64) * stride_wk + n_offs[:, None].to(tl.int64) * stride_wn,
             mask=n_mask[:, None] & k_mask[None, :],
             other=0.0,
         ).to(tl.float32)
+
+    if HAS_SQ:
+        sq_k = tl.load(sq_ptr + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        w_2d = (w_2d * sq_k[None, :]).to(tl.bfloat16).to(tl.float32)
 
     w_e, w_o = tl.split(tl.reshape(w_2d, (BLOCK_N, BLOCK_K_GRP, 8, 2)))
     gmax = tl.maximum(tl.maximum(tl.max(tl.abs(w_e), axis=2), tl.max(tl.abs(w_o), axis=2)), 1e-12)
@@ -465,14 +547,28 @@ def _pack_nvfp4_weight_mse_kernel(
     packed_2d = tl.reshape(best_pk.to(tl.uint8), (BLOCK_N, BLOCK_K_GRP * 8))
     qk_offs = pid_k * (BLOCK_K_GRP * 8) + tl.arange(0, BLOCK_K_GRP * 8)
     tl.store(
-        out_q_ptr + n_offs[:, None].to(tl.int64) * (K_AUG // 2) + qk_offs[None, :],
+        out_q_ptr + n_offs[:, None].to(tl.int64) * (K_AUG >> 1) + qk_offs[None, :],
         packed_2d,
-        mask=n_mask[:, None] & (qk_offs[None, :] < (K // 2)),
+        mask=n_mask[:, None] & (qk_offs[None, :] < (K >> 1)),
     )
 
-    tile_base = ((pid_n // 4) * (K_SF_PAD // 4) + pid_k) * 512 + (pid_n % 4) * 4
+    tile_base = ((pid_n // 4) * (K_SF_PAD >> 2) + pid_k) * 512 + (pid_n % 4) * 4
     sf_idx = tile_base + n_local[:, None] * 16 + g_local[None, :]
     tl.store(out_sf_ptr + sf_idx, best_sf, mask=n_mask[:, None] & g_mask[None, :])
+
+    if COMPUTE_STATS:
+        cta_orig = tl.sum(w_2d * w_2d)
+        m0 = best_pk & 7
+        m1 = (best_pk >> 4) & 7
+        v0 = tl.where(m0 <= 4, m0.to(tl.float32) * 0.5, tl.where(m0 == 5, 3.0, tl.where(m0 == 6, 4.0, 6.0)))
+        v1 = tl.where(m1 <= 4, m1.to(tl.float32) * 0.5, tl.where(m1 == 5, 3.0, tl.where(m1 == 6, 4.0, 6.0)))
+        blk_sq = v0 * v0 + v1 * v1
+        eff_s = best_sf.to(tl.float32) * s_glob
+        valid_ng = n_mask[:, None] & g_mask[None, :]
+        cta_hat = tl.sum(tl.where(valid_ng, tl.sum(blk_sq, axis=2) * (eff_s * eff_s), 0.0))
+        pid_flat = pid_n.to(tl.int64) * tl.num_programs(1) + pid_k.to(tl.int64)
+        tl.store(partials_orig_ptr + pid_flat, cta_orig)
+        tl.store(partials_hat_ptr + pid_flat, cta_hat)
 
 
 @torch.no_grad()
@@ -484,6 +580,8 @@ def pack_nvfp4_weight_mse(
     global_scale: torch.Tensor | None = None,
     k_aug_tail: int = 0,
     n_aug_tail: int = 0,
+    sq: torch.Tensor | None = None,
+    compute_frob_gain: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack a frozen ``[K, N]`` weight into MSE-optimal NVFP4 nibbles ``[N+n_aug_tail, (K+k_aug_tail)/2]``,
     swizzled E4M3 scales, and 0D FP32 global scale (blocks along reduction axis ``K``)."""
@@ -506,77 +604,110 @@ def pack_nvfp4_weight_mse(
     k_sf_pad = _round_up(k_aug // 16, 4)
 
     if global_scale is None:
-        w_absmax = weight_kn.abs().amax().float().clamp(min=1e-12)
+        w_absmax = torch.maximum(weight_kn.amax().abs(), weight_kn.amin().abs()).float().clamp(min=1e-12)
         s_glob = (w_absmax * (1.0 / (6.0 * 448.0))).reshape(())
     else:
         s_glob = global_scale
 
     if alphas == _MSE_ALPHAS and supports_nvfp4_adjoint(device):
-        q_u8 = (
-            torch.zeros((n_aug, k_aug // 2), dtype=torch.uint8, device=device)
-            if (k_aug_tail > 0 or n_aug_tail > 0)
-            else torch.empty((n_aug, k_aug // 2), dtype=torch.uint8, device=device)
-        )
+        q_u8 = torch.empty((n_aug, k_aug // 2), dtype=torch.uint8, device=device)
+        if k_aug_tail > 0:
+            q_u8[:n_dim, k_dim // 2 :].zero_()
+        if n_aug_tail > 0:
+            q_u8[n_dim:].zero_()
         out_sf = torch.empty((n_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=device)
         if k_aug_tail > 0 or n_aug_tail > 0 or n_pad != n_dim or k_sf_pad != k_sf:
             out_sf.zero_()
-        grid = (triton.cdiv(n_dim, 32), triton.cdiv(k_sf, 4))
+        gn, gk = triton.cdiv(n_dim, 32), triton.cdiv(k_sf, 4)
         transpose_load = int(weight_kn.stride(1)) == 1
-        _pack_nvfp4_weight_mse_kernel[grid](
+        has_sq = sq is not None
+        sq_arg = sq if has_sq else s_glob
+        if compute_frob_gain:
+            p_orig = torch.empty((gn * gk,), dtype=torch.float32, device=device)
+            p_hat = torch.empty((gn * gk,), dtype=torch.float32, device=device)
+        else:
+            p_orig = s_glob
+            p_hat = s_glob
+        _pack_nvfp4_weight_mse_kernel[(gn, gk)](
             weight_kn,
+            sq_arg,
             q_u8,
             out_sf,
             s_glob,
+            p_orig,
+            p_hat,
             k_dim,
             n_dim,
             weight_kn.stride(0),
             weight_kn.stride(1),
-            K_AUG=k_aug,
-            K_SF_PAD=k_sf_pad,
+            k_aug,
+            k_sf_pad,
             TRANSPOSE=transpose_load,
             BLOCK_N=32,
             BLOCK_K_GRP=4,
             USE_BI8=(nvfp4_weight_pack_mode() == "bi8"),
+            HAS_SQ=has_sq,
+            COMPUTE_STATS=compute_frob_gain,
             num_warps=4,
         )
+        if compute_frob_gain:
+            orig_sq = p_orig.double().sum()
+            hat_sq = p_hat.double().sum().clamp(min=1e-24)
+            g_f = (orig_sq / hat_sq).sqrt().float().clamp(0.95, 1.10)
+            s_glob = (s_glob * g_f).reshape(())
         return q_u8, out_sf, s_glob
 
     w_nk = weight_kn.t()
     inv_s_glob = 1.0 / s_glob
     q_u8 = torch.zeros((n_aug, k_aug // 2), dtype=torch.uint8, device=device)
     sf_lin = torch.zeros((n_pad, k_sf_pad), dtype=torch.float8_e4m3fn, device=device)
+    orig_sq_acc = torch.zeros((), dtype=torch.float64, device=device) if compute_frob_gain else None
+    hat_sq_acc = torch.zeros((), dtype=torch.float64, device=device) if compute_frob_gain else None
 
     for r0 in range(0, n_dim, chunk_rows):
         r1 = min(r0 + chunk_rows, n_dim)
         rows = r1 - r0
-        wc = w_nk[r0:r1].contiguous().float().reshape(rows, k_sf, 16)
+        wc_2d = w_nk[r0:r1].contiguous().float()
+        if sq is not None:
+            wc_2d = (wc_2d * sq.float()).to(weight_kn.dtype).float()
+        wc = wc_2d.reshape(rows, k_sf, 16)
         gmax = wc.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
         best_err: torch.Tensor | None = None
         best_codes: torch.Tensor | None = None
         best_sf: torch.Tensor | None = None
+        best_dq: torch.Tensor | None = None
         for alpha in alphas:
             sf_cand = ((gmax * (alpha / 6.0)) * inv_s_glob).clamp(max=448.0).to(torch.float8_e4m3fn)
             eff_s = (sf_cand.float() * s_glob).clamp(min=1e-12)
             codes, q_vals = _encode_e2m1_ties_to_even(wc / eff_s)
-            err = (q_vals * eff_s - wc).square().sum(dim=-1)
+            dq_vals = q_vals * eff_s
+            err = (dq_vals - wc).square().sum(dim=-1)
             if best_err is None:
                 best_err = err
                 best_codes = codes
                 best_sf = sf_cand.squeeze(-1)
+                best_dq = dq_vals
             else:
                 better = err < best_err
                 best_err = torch.where(better, err, best_err)
                 best_codes = torch.where(better.unsqueeze(-1), codes, best_codes)
                 best_sf = torch.where(better, sf_cand.squeeze(-1), best_sf)
-        assert best_codes is not None and best_sf is not None
+                best_dq = torch.where(better.unsqueeze(-1), dq_vals, best_dq)
+        assert best_codes is not None and best_sf is not None and best_dq is not None
+        if orig_sq_acc is not None and hat_sq_acc is not None:
+            orig_sq_acc = orig_sq_acc + wc.double().square().sum()
+            hat_sq_acc = hat_sq_acc + best_dq.double().square().sum()
         pairs = best_codes.reshape(rows, k_dim // 2, 2)
         q_u8[r0:r1, : k_dim // 2] = pairs[..., 0] | (pairs[..., 1] << 4)
         sf_lin[r0:r1, :k_sf] = best_sf
 
+    if orig_sq_acc is not None and hat_sq_acc is not None:
+        g_f = (orig_sq_acc / hat_sq_acc.clamp(min=1e-24)).sqrt().float().clamp(0.95, 1.10)
+        s_glob = (s_glob * g_f).reshape(())
     return q_u8, swizzle_nvfp4_scales(sf_lin), s_glob
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _quant_nvfp4_ptx_dyn_kernel(
     x_ptr,
     out_q_ptr,
@@ -585,13 +716,15 @@ def _quant_nvfp4_ptx_dyn_kernel(
     M,
     K,
     stride_xm,
-    K_SF_PAD: tl.constexpr,
+    K_SF_PAD,
     BLOCK_M: tl.constexpr,
     BLOCK_K_GRP: tl.constexpr,
 ):
     """Single-pass Blackwell PTX ``cvt.rn.satfinite.e2m1x2.f32`` quantizer with direct ``SWIZZLE_32_4_4`` write."""
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
+    K = tl.multiple_of(K, 16)
+    K_SF_PAD = tl.multiple_of(K_SF_PAD, 4)
 
     s_glob = tl.load(s_glob_ptr).to(tl.float32)
     inv_s_glob = 1.0 / tl.maximum(s_glob, 1e-12)
@@ -599,14 +732,15 @@ def _quant_nvfp4_ptx_dyn_kernel(
     m_local = tl.arange(0, BLOCK_M)
     m_offs = pid_m * BLOCK_M + m_local
     m_mask = m_offs < M
+    m64 = m_offs.to(tl.int64)
     g_local = tl.arange(0, BLOCK_K_GRP)
     g_offs = pid_k * BLOCK_K_GRP + g_local
-    g_mask = g_offs < (K // 16)
+    g_mask = g_offs < (K >> 4)
 
     k_offs = pid_k * (BLOCK_K_GRP * 16) + tl.arange(0, BLOCK_K_GRP * 16)
     k_mask = k_offs < K
     x_2d = tl.load(
-        x_ptr + m_offs[:, None] * stride_xm + k_offs[None, :],
+        x_ptr + m64[:, None] * stride_xm + k_offs[None, :],
         mask=m_mask[:, None] & k_mask[None, :],
         other=0.0,
     ).to(tl.float32)
@@ -629,15 +763,15 @@ def _quant_nvfp4_ptx_dyn_kernel(
     packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_M, BLOCK_K_GRP * 8))
     qk_offs = pid_k * (BLOCK_K_GRP * 8) + tl.arange(0, BLOCK_K_GRP * 8)
     tl.store(
-        out_q_ptr + m_offs[:, None] * (K // 2) + qk_offs[None, :],
+        out_q_ptr + m64[:, None] * (K >> 1) + qk_offs[None, :],
         packed_2d,
-        mask=m_mask[:, None] & (qk_offs[None, :] < (K // 2)),
+        mask=m_mask[:, None] & (qk_offs[None, :] < (K >> 1)),
     )
 
-    g_tile = g_offs // 4
-    g_in = g_offs % 4
+    g_tile = g_offs >> 2
+    g_in = g_offs & 3
     sf_idx = (
-        ((pid_m // 4) * (K_SF_PAD // 4) + g_tile[None, :]) * 512
+        ((pid_m // 4) * (K_SF_PAD >> 2) + g_tile[None, :]) * 512
         + (pid_m % 4) * 4
         + m_local[:, None] * 16
         + g_in[None, :]
@@ -645,7 +779,7 @@ def _quant_nvfp4_ptx_dyn_kernel(
     tl.store(out_sf_ptr + sf_idx, s_f8, mask=m_mask[:, None] & g_mask[None, :])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M", "HEADROOM"])
 def _quant_nvfp4_ptx_delayed_kernel(
     x_ptr,
     out_q_ptr,
@@ -657,8 +791,8 @@ def _quant_nvfp4_ptx_delayed_kernel(
     K_PREFIX,
     TOTAL_K,
     stride_xm,
-    HEADROOM: tl.constexpr,
-    K_SF_PAD: tl.constexpr,
+    HEADROOM,
+    K_SF_PAD,
     BLOCK_M: tl.constexpr,
     BLOCK_K_GRP: tl.constexpr,
     CLEAR_RING: tl.constexpr = True,
@@ -670,6 +804,9 @@ def _quant_nvfp4_ptx_delayed_kernel(
     quantization into a shared ``[M, TOTAL_K//2]`` / ``SWIZZLE_32_4_4`` destination (``CLEAR_RING=False``)."""
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
+    K_PREFIX = tl.multiple_of(K_PREFIX, 16)
+    TOTAL_K = tl.multiple_of(TOTAL_K, 16)
+    K_SF_PAD = tl.multiple_of(K_SF_PAD, 4)
 
     step = tl.load(step_ptr) & 0x7FFFFFFF
     read_idx = step % 3
@@ -697,7 +834,7 @@ def _quant_nvfp4_ptx_delayed_kernel(
     m_mask = m_offs < M
     g_local = tl.arange(0, BLOCK_K_GRP)
     g_offs = pid_k * BLOCK_K_GRP + g_local
-    g_mask = g_offs < (K_PREFIX // 16)
+    g_mask = g_offs < (K_PREFIX >> 4)
 
     k_offs = pid_k * (BLOCK_K_GRP * 16) + tl.arange(0, BLOCK_K_GRP * 16)
     k_mask = k_offs < K_PREFIX
@@ -731,32 +868,32 @@ def _quant_nvfp4_ptx_delayed_kernel(
     packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_M, BLOCK_K_GRP * 8))
     qk_offs = pid_k * (BLOCK_K_GRP * 8) + tl.arange(0, BLOCK_K_GRP * 8)
     tl.store(
-        out_q_ptr + m64[:, None] * (TOTAL_K // 2) + qk_offs[None, :],
+        out_q_ptr + m64[:, None] * (TOTAL_K >> 1) + qk_offs[None, :],
         packed_2d,
-        mask=m_mask[:, None] & (qk_offs[None, :] < (K_PREFIX // 2)),
+        mask=m_mask[:, None] & (qk_offs[None, :] < (K_PREFIX >> 1)),
     )
 
-    m_tile = m64 // 128
-    m_quad = (m64 % 128) // 32
-    m_in32 = m64 % 32
+    m_tile = m64 >> 7
+    m_quad = (m64 & 127) >> 5
+    m_in32 = m64 & 31
     if USE_VEC4:
         N_QUAD: tl.constexpr = BLOCK_K_GRP // 4
         s_3d = tl.reshape(s_f8, (BLOCK_M, N_QUAD, 4))
         q_idx = (pid_k * N_QUAD) + tl.arange(0, N_QUAD)
         g4 = tl.arange(0, 4)
         sf_idx = (
-            (m_tile[:, None, None] * (K_SF_PAD // 4) + q_idx[None, :, None].to(tl.int64)) * 512
+            (m_tile[:, None, None] * (K_SF_PAD >> 2) + q_idx[None, :, None].to(tl.int64)) * 512
             + m_in32[:, None, None] * 16
             + m_quad[:, None, None] * 4
             + g4[None, None, :]
         )
-        sf_m = m_mask[:, None, None] & ((q_idx[None, :, None] * 4 + g4[None, None, :]) < (K_PREFIX // 16))
+        sf_m = m_mask[:, None, None] & ((q_idx[None, :, None] * 4 + g4[None, None, :]) < (K_PREFIX >> 4))
         tl.store(out_sf_ptr + sf_idx, s_3d, mask=sf_m)
     else:
-        g_tile = g_offs // 4
-        g_in = g_offs % 4
+        g_tile = g_offs >> 2
+        g_in = g_offs & 3
         sf_idx = (
-            (m_tile[:, None] * (K_SF_PAD // 4) + g_tile[None, :].to(tl.int64)) * 512
+            (m_tile[:, None] * (K_SF_PAD >> 2) + g_tile[None, :].to(tl.int64)) * 512
             + m_in32[:, None] * 16
             + m_quad[:, None] * 4
             + g_in[None, :]
@@ -923,7 +1060,13 @@ def _version_or_none(tensor: torch.Tensor) -> int | None:
     return None if tensor.is_inference() else int(tensor._version)
 
 
-def _get_or_init_slot(key: _SlotKey, weight_kn: torch.Tensor, owner: torch.Tensor) -> _WeightSlotState:
+def _get_or_init_slot(
+    key: _SlotKey,
+    weight_kn: torch.Tensor,
+    owner: torch.Tensor,
+    *,
+    w_absmax_override: torch.Tensor | None = None,
+) -> _WeightSlotState:
     owner_ver = _version_or_none(owner)
     src_ver = _version_or_none(weight_kn)
     owner_sref = StorageWeakRef(owner.untyped_storage())
@@ -931,6 +1074,7 @@ def _get_or_init_slot(key: _SlotKey, weight_kn: torch.Tensor, owner: torch.Tenso
     slot = _slot_state_cache.get(key)
     if (
         slot is not None
+        and w_absmax_override is None
         and owner_ver is not None
         and src_ver is not None
         and slot.owner_ref() is owner
@@ -940,7 +1084,10 @@ def _get_or_init_slot(key: _SlotKey, weight_kn: torch.Tensor, owner: torch.Tenso
         and slot.src_version == src_ver
     ):
         return slot
-    w_absmax = weight_kn.abs().amax().float().clamp(min=1e-12)
+    if w_absmax_override is not None:
+        w_absmax = w_absmax_override.float().clamp(min=1e-12)
+    else:
+        w_absmax = torch.maximum(weight_kn.amax().abs(), weight_kn.amin().abs()).float().clamp(min=1e-12)
     s_glob_w = (w_absmax * (1.0 / (6.0 * 448.0))).reshape(())
     slot = _WeightSlotState(
         owner_ref=weakref.ref(owner),
@@ -1126,22 +1273,29 @@ def pack_nvfp4_fwd_weight(
     if k_aug_tail < 0 or k_aug_tail % 64 != 0 or (k_aug_tail > 0 and k_dim % 64 != 0):
         k_aug_tail = 0
     inv_sq: torch.Tensor | None = None
+    sq: torch.Tensor | None = None
+    w_absmax_override: torch.Tensor | None = None
     if norm_weight is not None and norm_weight.numel() == k_dim:
-        w_amax = weight_nk.abs().amax(dim=0).float().clamp(min=1e-6)
+        _, w_amax = _weight_col_rms_and_amax(weight_nk)
         n_raw = norm_weight.detach().float()
         n_scale = (1.0 + n_raw if norm_add_one else n_raw).abs().clamp(min=1e-4)
-        sq = (n_scale / w_amax).sqrt().clamp(0.25, 4.0)
-        w_kn = (weight_nk.float() * sq).to(weight_nk.dtype).t()
+        sq = (n_scale / w_amax).sqrt().clamp(0.25, 4.0).contiguous()
+        # Exact BF16 monotonicity: max_i |rn_bf16(w_i * sq)| == rn_bf16((max_i |w_i|) * sq) for sq >= 0.
+        w_absmax_override = (w_amax * sq).to(weight_nk.dtype).float().amax().clamp(min=1e-12)
         inv_sq = (1.0 / sq).to(weight_nk.dtype).contiguous()
-    else:
-        w_kn = weight_nk.t()
+    w_kn = weight_nk.t()
     owner = _storage_owner(weight_nk)
     owner_ver = _version_or_none(owner)
     src_ver = _version_or_none(weight_nk)
     skey: _SlotKey = ("fwd", *_cache_key(weight_nk))
-    slot = _get_or_init_slot(skey, w_kn, owner)
-    q_u8, scales, s_glob = pack_nvfp4_weight_mse(w_kn, global_scale=slot.weight_global_scale, k_aug_tail=k_aug_tail)
-    s_glob = (s_glob * _nvfp4_frobenius_energy_ratio(w_kn, q_u8, scales, s_glob)).reshape(())
+    slot = _get_or_init_slot(skey, weight_nk, owner, w_absmax_override=w_absmax_override)
+    q_u8, scales, s_glob = pack_nvfp4_weight_mse(
+        w_kn,
+        global_scale=slot.weight_global_scale,
+        k_aug_tail=k_aug_tail,
+        sq=sq,
+        compute_frob_gain=True,
+    )
     q_data = q_u8.view(torch.float4_e2m1fn_x2) if hasattr(torch, "float4_e2m1fn_x2") else q_u8
     q_ver = _version_or_none(q_data)
     sc_ver = _version_or_none(scales)
@@ -1190,9 +1344,9 @@ def _const_step_ptr(device: torch.device, mod3: int) -> torch.Tensor:
     idx = device.index or 0
     tbl = _const_ring_steps.get(idx)
     if tbl is None:
-        tbl = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+        tbl = torch.tensor([[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0]], dtype=torch.int32, device=device)
         _const_ring_steps[idx] = tbl
-    return tbl[mod3 : mod3 + 1]
+    return tbl[mod3, :1]
 
 
 def _graph_step_ptr(device: torch.device) -> torch.Tensor:
@@ -1213,8 +1367,8 @@ class Nvfp4GraphPhaseTable:
     def __init__(self, device: torch.device) -> None:
         self.device = device
         self.slots: list[_WeightSlotState] = []
-        # Pre-allocate outside stream capture so no cudaMemsetAsync node is captured inside g_bwd.
-        self._slabs: list[torch.Tensor] = [torch.zeros((self._SLAB_LEN,), dtype=torch.int32, device=device)]
+        # Pre-allocate 16 B-aligned (stride 4) rows outside capture so every step_ptr keeps tt.divisibility=16.
+        self._slabs: list[torch.Tensor] = [torch.zeros((self._SLAB_LEN, 4), dtype=torch.int32, device=device)]
         self._const_slabs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         self._phase_cache: dict[tuple[int, ...], list[torch.Tensor]] = {}
         self._finalized = False
@@ -1223,9 +1377,9 @@ class Nvfp4GraphPhaseTable:
         idx = len(self.slots)
         slab_idx, offset = divmod(idx, self._SLAB_LEN)
         while len(self._slabs) <= slab_idx:
-            self._slabs.append(torch.empty((self._SLAB_LEN,), dtype=torch.int32, device=self.device))
+            self._slabs.append(torch.zeros((self._SLAB_LEN, 4), dtype=torch.int32, device=self.device))
         self.slots.append(slot)
-        return self._slabs[slab_idx][offset : offset + 1]
+        return self._slabs[slab_idx][offset, :1]
 
     def finalize(self) -> None:
         if self._finalized:
@@ -1238,9 +1392,9 @@ class Nvfp4GraphPhaseTable:
             used = min(self._SLAB_LEN, n - slab_idx * self._SLAB_LEN)
             self._const_slabs.append(
                 (
-                    torch.full((used,), 0, dtype=torch.int32, device=self.device),
-                    torch.full((used,), 1, dtype=torch.int32, device=self.device),
-                    torch.full((used,), 2, dtype=torch.int32, device=self.device),
+                    torch.full((used, 4), 0, dtype=torch.int32, device=self.device),
+                    torch.full((used, 4), 1, dtype=torch.int32, device=self.device),
+                    torch.full((used, 4), 2, dtype=torch.int32, device=self.device),
                 )
             )
 
@@ -1267,14 +1421,15 @@ class Nvfp4GraphPhaseTable:
         cached = self._phase_cache.get(phase_key)
         if cached is not None:
             for slab, src_dev in zip(self._slabs, cached, strict=True):
-                slab[: src_dev.numel()].copy_(src_dev)
+                slab[: src_dev.shape[0]].copy_(src_dev)
             return
         # Build GPU-resident slices once per periodic pattern (zero pinned-host overwrite race).
         dev_slices: list[torch.Tensor] = []
         for slab_idx, slab in enumerate(self._slabs):
             start = slab_idx * self._SLAB_LEN
             used = min(self._SLAB_LEN, n - start)
-            src_dev = torch.tensor(phases[start : start + used], dtype=torch.int32, device=self.device)
+            src_dev = torch.zeros((used, 4), dtype=torch.int32, device=self.device)
+            src_dev[:, 0] = torch.tensor(phases[start : start + used], dtype=torch.int32, device=self.device)
             slab[:used].copy_(src_dev)
             dev_slices.append(src_dev)
         if len(self._phase_cache) < self._MAX_PHASE_CACHE:
@@ -1765,7 +1920,7 @@ def quantize_nvfp4_prefix(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _pack_nvfp4_tail_slice_kernel(
     src_ptr,
     q_aug_ptr,
@@ -1774,15 +1929,17 @@ def _pack_nvfp4_tail_slice_kernel(
     rows,
     stride_src_m,
     stride_q_m,
-    K_BASE: tl.constexpr,
-    R_LIVE: tl.constexpr,
-    K_SF_PAD_AUG: tl.constexpr,
+    K_BASE,
+    R_LIVE,
+    K_SF_PAD_AUG,
     GAUGE_INV: tl.constexpr,
     BLOCK_M: tl.constexpr,
 ):
     """Quantize bi-scaled activation tail ``GAUGE_INV * src [rows, R_LIVE]`` into disjoint 64-aligned NVFP4 border."""
     pid_m = tl.program_id(0)
     pid_g = tl.program_id(1)
+    K_BASE = tl.multiple_of(K_BASE, 64)
+    K_SF_PAD_AUG = tl.multiple_of(K_SF_PAD_AUG, 4)
     m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     m_mask = m_offs < rows
     m64 = m_offs.to(tl.int64)
@@ -1814,16 +1971,16 @@ def _pack_nvfp4_tail_slice_kernel(
         pack=1,
     )
     packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_M, 32))
-    qk_offs = (K_BASE // 2) + pid_g * 32 + tl.arange(0, 32)
+    qk_offs = (K_BASE >> 1) + pid_g * 32 + tl.arange(0, 32)
     tl.store(q_aug_ptr + m64[:, None] * stride_q_m + qk_offs[None, :], packed_2d, mask=m_mask[:, None])
 
-    m_tile = m64 // 128
-    m_quad = (m64 % 128) // 32
-    m_in32 = m64 % 32
-    g_tile = (K_BASE // 64) + pid_g
+    m_tile = m64 >> 7
+    m_quad = (m64 & 127) >> 5
+    m_in32 = m64 & 31
+    g_tile = (K_BASE >> 6) + pid_g
     g4 = tl.arange(0, 4)
     sf_idx = (
-        (m_tile[:, None] * (K_SF_PAD_AUG // 4) + g_tile) * 512
+        (m_tile[:, None] * (K_SF_PAD_AUG >> 2) + g_tile) * 512
         + m_in32[:, None] * 16
         + m_quad[:, None] * 4
         + g4[None, :]
@@ -1914,6 +2071,7 @@ def _batched_pack_nvfp4_lora_b_kernel(
     K_SF_PAD_AUG: tl.constexpr,
     BLOCK_M: tl.constexpr,
     PRUNE_ACTIVE: tl.constexpr = False,
+    VEC16: tl.constexpr = False,
 ):
     """Batched 1-launch NVFP4 quantizer updating disjoint bi-scaled LoRA-B border columns across layers."""
     item = tl.program_id(0)
@@ -1939,13 +2097,16 @@ def _batched_pack_nvfp4_lora_b_kernel(
     m_abs64 = row_off + m_rel64
     c_rel = g_rel * 64 + tl.arange(0, 64)
     c_src = c_rel - col_off
-    src_mask = m_mask[:, None] & (c_src >= 0)[None, :] & (c_src < r_live)[None, :]
-    x_2d = (
-        tl.load(src_base + m_rel64[:, None] * r_live.to(tl.int64) + c_src[None, :], mask=src_mask, other=0.0).to(
-            tl.float32
+    ps = src_base + m_rel64[:, None] * r_live.to(tl.int64) + c_src[None, :]
+    if VEC16:
+        c_blk8 = (g_rel * 8) + (tl.arange(0, 64) >> 3)
+        src_mask = (
+            m_mask[:, None] & (c_blk8 >= (col_off >> 3))[None, :] & (c_blk8 < ((col_off + r_live) >> 3))[None, :]
         )
-        * scale
-    )
+        ps = tl.max_contiguous(tl.multiple_of(ps, (1, 8)), (1, 8))
+    else:
+        src_mask = m_mask[:, None] & (c_src >= 0)[None, :] & (c_src < r_live)[None, :]
+    x_2d = tl.load(ps, mask=src_mask, other=0.0).to(tl.float32) * scale
     x_e, x_o = tl.split(tl.reshape(x_2d, (BLOCK_M, 4, 8, 2)))
     g_max_raw = tl.maximum(tl.max(tl.abs(x_e), axis=2), tl.max(tl.abs(x_o), axis=2))
     has_nz = g_max_raw > 0.0
@@ -1962,7 +2123,10 @@ def _batched_pack_nvfp4_lora_b_kernel(
     )
     packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_M, 32))
     qk_offs = (K_BASE // 2) + g_rel * 32 + tl.arange(0, 32)
-    tl.store(q_base + m_abs64[:, None] * (K_AUG // 2) + qk_offs[None, :], packed_2d, mask=m_mask[:, None])
+    pq = q_base + m_abs64[:, None] * (K_AUG // 2) + qk_offs[None, :]
+    if VEC16:
+        pq = tl.max_contiguous(tl.multiple_of(pq, (1, 16)), (1, 16))
+    tl.store(pq, packed_2d, mask=m_mask[:, None], eviction_policy="evict_first")
 
     m_tile = m_abs64 // 128
     m_quad = (m_abs64 % 128) // 32
@@ -1992,6 +2156,7 @@ def batched_pack_nvfp4_lora_b(
     k_base: int,
     r_pad: int,
     max_active_tiles: int | None = None,
+    vec16: bool = False,
 ) -> None:
     """Launch a single batched Triton kernel packing uniform-row LoRA-B slices into NVFP4 ``W_aug`` borders.
 
@@ -2006,6 +2171,7 @@ def batched_pack_nvfp4_lora_b(
     total_tiles = r_pad // 64
     prune = max_active_tiles is not None and 0 < max_active_tiles < total_tiles
     n_tiles = max_active_tiles if prune else total_tiles
+    use_vec16 = bool(vec16 and k_base % 32 == 0 and r_pad % 32 == 0)
     _batched_pack_nvfp4_lora_b_kernel[(n_items, triton.cdiv(sub_rows, 32), n_tiles)](
         src_ptrs,
         q_ptrs,
@@ -2021,6 +2187,7 @@ def batched_pack_nvfp4_lora_b(
         K_SF_PAD_AUG=k_sf_pad_aug,
         BLOCK_M=32,
         PRUNE_ACTIVE=prune,
+        VEC16=use_vec16,
         num_warps=4,
     )
 
@@ -2102,6 +2269,7 @@ def _batched_pack_nvfp4_bwd_lora_b_kernel(
     K_TOTAL: tl.constexpr,
     K_SF_PAD: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    VEC16: tl.constexpr = False,
 ):
     """Batched 1-launch NVFP4 quantizer updating disjoint trailing N-rows ``scaling * B^T`` for backward adjoints."""
     item = tl.program_id(0)
@@ -2124,11 +2292,13 @@ def _batched_pack_nvfp4_bwd_lora_b_kernel(
     k_rel = pid_k * 64 + tl.arange(0, 64)
     k_mask = k_rel < K_SUB
 
-    b_kr = tl.load(
-        src_base + k_rel[:, None].to(tl.int64) * r_live.to(tl.int64) + r_local[None, :],
-        mask=k_mask[:, None] & r_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
+    ps = src_base + k_rel[:, None].to(tl.int64) * r_live.to(tl.int64) + r_local[None, :]
+    if VEC16:
+        r_mask_load = (r_local >> 3) < (r_live >> 3)
+        ps = tl.max_contiguous(tl.multiple_of(ps, (1, 8)), (1, 8))
+    else:
+        r_mask_load = r_mask
+    b_kr = tl.load(ps, mask=k_mask[:, None] & r_mask_load[None, :], other=0.0).to(tl.float32)
     w_rk = tl.trans(b_kr) * scale
 
     w_e, w_o = tl.split(tl.reshape(w_rk, (BLOCK_R, 4, 8, 2)))
@@ -2147,7 +2317,10 @@ def _batched_pack_nvfp4_bwd_lora_b_kernel(
     )
     packed_2d = tl.reshape(packed_u32.to(tl.uint8), (BLOCK_R, 32))
     qk_offs = (col_off // 2) + pid_k * 32 + tl.arange(0, 32)
-    tl.store(q_base + n_abs64[:, None] * (K_TOTAL // 2) + qk_offs[None, :], packed_2d, mask=r_mask[:, None])
+    pq = q_base + n_abs64[:, None] * (K_TOTAL // 2) + qk_offs[None, :]
+    if VEC16:
+        pq = tl.max_contiguous(tl.multiple_of(pq, (1, 16)), (1, 16))
+    tl.store(pq, packed_2d, mask=r_mask[:, None], eviction_policy="evict_first")
 
     m_tile = n_abs64 // 128
     m_quad = (n_abs64 % 128) // 32
@@ -2173,6 +2346,7 @@ def batched_pack_nvfp4_bwd_lora_b(
     k_sub: int,
     k_total: int,
     max_r: int,
+    vec16: bool = False,
 ) -> None:
     """Launch a single batched Triton kernel packing ``scaling * B^T`` into trailing N-rows of NVFP4 ``W_bwd_aug``."""
     n_items = int(src_ptrs.numel())
@@ -2181,6 +2355,7 @@ def batched_pack_nvfp4_bwd_lora_b(
     if k_sub % 64 != 0 or k_total % 64 != 0:
         raise ValueError(f"batched_pack_nvfp4_bwd_lora_b requires 64-aligned k_sub={k_sub}, k_total={k_total}")
     k_sf_pad = _round_up(k_total // 16, 4)
+    use_vec16 = bool(vec16 and k_total % 32 == 0)
     _batched_pack_nvfp4_bwd_lora_b_kernel[(n_items, triton.cdiv(max_r, 32), k_sub // 64)](
         src_ptrs,
         q_ptrs,
@@ -2194,6 +2369,7 @@ def batched_pack_nvfp4_bwd_lora_b(
         K_TOTAL=k_total,
         K_SF_PAD=k_sf_pad,
         BLOCK_R=32,
+        VEC16=use_vec16,
         num_warps=4,
     )
 

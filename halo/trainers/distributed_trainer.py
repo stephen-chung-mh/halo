@@ -2,6 +2,7 @@
 module."""
 
 import logging
+import sys
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -21,11 +22,6 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.model_loading.liger.dispatch import (
-    sanitize_liger_config,
-    trl_reapplication_config,
-    warn_if_flce_unreachable,
-)
 from halo.model_loading.parallel.frozen_models import (
     PREFERENCE_REFERENCE_ALTERNATIVES,
     ReferenceAlternatives,
@@ -37,7 +33,6 @@ from halo.model_loading.parallel.peft_setup import (
     verify_adapters_trainable,
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
-from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -344,6 +339,11 @@ class DistributedTrainerMixin(
         training_args.fsdp = ""
         # HF re-applies Liger at train() on the wrapped model, bypassing the load-time filtering.
         if getattr(training_args, "use_liger_kernel", False):
+            from halo.model_loading.liger.dispatch import (  # noqa: PLC0415
+                sanitize_liger_config,
+                trl_reapplication_config,
+            )
+
             safe_config = dict(getattr(training_args, "liger_kernel_config", None) or {})
             safe_config.setdefault("fused_linear_cross_entropy", False)
             training_args.liger_kernel_config = trl_reapplication_config(
@@ -374,6 +374,8 @@ class DistributedTrainerMixin(
         self._restore_trl_overrides()
         model_config = getattr(self.model, "config", None)
         if self.POLICY_GRADIENT_LOSS and model_config is not None:
+            from halo.model_loading.liger.dispatch import warn_if_flce_unreachable  # noqa: PLC0415
+
             warn_if_flce_unreachable(model_config, type(self).__name__)
         if is_global_main_process():
             optim = optim_name(self.args.optim)
@@ -403,7 +405,10 @@ class DistributedTrainerMixin(
             rows_per_forward=self.args.per_device_train_batch_size,
             eval_rows_per_forward=self.args.per_device_eval_batch_size if uses_evaluation(self.args) else 1,
         )
-        verify_qwen4_exp_patched(self._top_level_model())
+        if "transformers.models.qwen4_exp.modeling_qwen4_exp" in sys.modules:
+            from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched  # noqa: PLC0415
+
+            verify_qwen4_exp_patched(self._top_level_model())
         # A model handed in, or built from an id, never passed the loader's lowp step.
         verify_lowp_conversion(self._top_level_model(), config.lowp)
         reject_unreloadable_best_model(self.args, config, self.model)

@@ -237,5 +237,26 @@ def test_inverted_gradient_produces_rounded_midpoint(dtype):
     assert torch.equal(dx_recomputed.view(torch.int16), expected_dx.view(torch.int16))
 
 
+def test_tail_alias_slice_contract():
+    """Tail-aliasing returns disjoint 256B-aligned slices inside logits_buf and rejects unsafe layouts."""
+    buf = torch.empty((3584, 256), dtype=torch.bfloat16)
+    c_fit = buf[:2048]
+    tail_mx = lowp_ce._tail_alias_slice(c_fit, buf, 2048 * 256)
+    assert tail_mx is not None and tail_mx.numel() == 2048 * 256
+    assert tail_mx.storage_offset() % 256 == 0
+    assert tail_mx.storage_offset() >= c_fit.numel() * c_fit.element_size()
+
+    tail_fp8 = lowp_ce._tail_alias_slice(c_fit, buf, 1536 * 256)
+    assert tail_fp8 is not None and tail_fp8.numel() == 1536 * 256
+    assert tail_fp8.storage_offset() % 256 == 0
+    assert tail_fp8.storage_offset() >= c_fit.numel() * c_fit.element_size()
+
+    # Full chunk has zero tail bytes -> must return None
+    assert lowp_ce._tail_alias_slice(buf, buf, 16) is None
+    # Separate storage or non-zero offset -> must return None
+    assert lowp_ce._tail_alias_slice(c_fit.clone(), buf, 256) is None
+    assert lowp_ce._tail_alias_slice(buf[1:513], buf, 256) is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

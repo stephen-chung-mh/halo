@@ -418,11 +418,14 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
         logits_buf = w_eff.new_empty((logits_rows, logits_width)) if use_logits_buf else None
         sf_mx_pool = (
             torch.empty(
-                (((min(n_active, chunk) + 127) // 128) * 128, ((vocab_size // 32 + 3) // 4) * 4),
+                (
+                    (((min(n_active, chunk) + 15) // 16) * 16 + 127) // 128 * 128,
+                    ((vocab_size // (16 if lowp_plan.bwd_backend == "nvfp4" else 32) + 3) // 4) * 4,
+                ),
                 device=device,
                 dtype=torch.uint8,
             )
-            if (lowp_plan is not None and lowp_plan.bwd_backend == "mxfp8")
+            if (lowp_plan is not None and lowp_plan.bwd_backend in ("mxfp8", "nvfp4"))
             else None
         )
         for start in range(0, n_active, chunk):
@@ -465,6 +468,7 @@ class _FusedSoftcappedLinearCE(torch.autograd.Function):
                     block_v=_BLOCK_V,
                     dx_out=(chunk_grad if flat_grad_workspace is not None else None),
                     sf_mx_pool=sf_mx_pool,
+                    logits_buf=logits_buf,
                 )
                 loss_sum += losses_c.sum()
                 if return_acc:
