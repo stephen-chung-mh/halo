@@ -397,7 +397,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         return fr
 
     def _warm_fused_sft_head(self) -> None:
-        if self.model is None or get_global_world_size() <= 1:
+        if self.model is None:
             return
         projected = self._resolve_fused_sft_projected(self.model)
         if projected is None:

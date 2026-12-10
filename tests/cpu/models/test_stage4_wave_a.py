@@ -6,10 +6,13 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 import halo.kernels.lowp.nvfp4_adjoint as na
+import halo.trainers.sft as sft_mod
 from halo.kernels.lowp.nvfp4_adjoint import (
     _nvfp4_frobenius_energy_ratio,
     pack_nvfp4_fwd_weight,
@@ -227,6 +230,24 @@ def test_pack_nvfp4_fwd_weight_smooth_corr_rms_gauge_cpu(monkeypatch) -> None:
     assert 0.90 <= float(sq_down.median()) <= 1.10
     assert float((sq_down >= 3.99).float().mean()) < 0.05
     na.clear_nvfp4_bwd_cache()
+
+
+def test_warm_fused_sft_head_runs_on_single_gpu_cpu(monkeypatch) -> None:
+    calls: list[tuple] = []
+    fake_weight = SimpleNamespace(is_cuda=True, device=torch.device("cpu"), dtype=torch.bfloat16, shape=(202048, 64))
+    fake_projected = SimpleNamespace(
+        head=SimpleNamespace(
+            linear=SimpleNamespace(weight=fake_weight, bias=None),
+            transform=SimpleNamespace(vocab_size=202048, logit_scale=0.196, softcap=20.0),
+        )
+    )
+    trainer = SimpleNamespace(model=object(), _resolve_fused_sft_projected=lambda _m: fake_projected)
+    monkeypatch.setattr(sft_mod, "get_global_world_size", lambda: 1)
+    monkeypatch.setattr(sft_mod, "warm_fused_linear_ce_kernel", lambda *a, **kw: calls.append((a, kw)))
+    sft_mod.DistributedSFTTrainer._warm_fused_sft_head(trainer)
+    assert len(calls) == 1
+    assert calls[0][0] == (torch.device("cpu"), torch.bfloat16, 202048)
+    assert calls[0][1] == {"has_bias": False, "logit_scale": 0.196, "softcap": 20.0, "return_acc": True}
 
 
 if __name__ == "__main__":
