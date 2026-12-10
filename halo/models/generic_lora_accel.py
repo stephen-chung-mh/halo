@@ -136,14 +136,49 @@ def _resolve_text_stack(backbone: nn.Module) -> tuple[nn.Module, Any]:
 
 
 def _is_lowp_qualified(backbone: nn.Module, root: nn.Module | None = None) -> bool:
-    candidates: list[Any] = [backbone, getattr(backbone, "language_model", None)]
+    candidates: list[Any] = [backbone]
     if root is not None and root is not backbone:
-        candidates.extend([root, getattr(root, "language_model", None)])
-    return any(
-        bool(getattr(mod, "_halo_lowp_qualified", False) or getattr(mod, "_halo_muse_glimmer_fused", False))
-        for mod in candidates
-        if mod is not None
-    )
+        candidates.append(root)
+    try:
+        from halo.models.introspection.module_tree import find_language_model, peel_wrappers  # noqa: PLC0415
+
+        if root is not None:
+            peeled = peel_wrappers(root)
+            if peeled is not None:
+                candidates.append(peeled)
+            lm = find_language_model(root)
+            if lm is not None:
+                candidates.append(lm)
+    except Exception:
+        pass
+    expanded: list[Any] = []
+    seen: set[int] = set()
+    for mod in candidates:
+        for item in (
+            mod,
+            getattr(mod, "model", None),
+            getattr(mod, "language_model", None),
+            getattr(getattr(mod, "model", None), "language_model", None),
+        ):
+            if item is not None and id(item) not in seen:
+                seen.add(id(item))
+                expanded.append(item)
+    for mod in expanded:
+        if getattr(mod, "_halo_lowp_qualified", False) or getattr(mod, "_halo_muse_glimmer_fused", False):
+            return True
+        fwd = getattr(mod, "forward", None)
+        if fwd is not None and (
+            getattr(fwd, "_halo_muse_glimmer_fused", False)
+            or getattr(fwd, "_halo_muse_glimmer_composite_fused", False)
+        ):
+            return True
+        cfg = getattr(mod, "config", None)
+        if getattr(cfg, "model_type", None) in {"muse_glimmer", "muse_glimmer_text"}:
+            return True
+        text_cfg = getattr(cfg, "text_config", None)
+        if getattr(text_cfg, "model_type", None) in {"muse_glimmer", "muse_glimmer_text"}:
+            return True
+    return False
 
 
 def _is_looped_config(cfg: Any) -> bool:
