@@ -250,5 +250,41 @@ def test_warm_fused_sft_head_runs_on_single_gpu_cpu(monkeypatch) -> None:
     assert calls[0][1] == {"has_bias": False, "logit_scale": 0.196, "softcap": 20.0, "return_acc": True}
 
 
+def test_deferred_seq_cls_registration_skips_fla_on_sft_imports() -> None:
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    from tests.common.repo import REPO_ROOT  # noqa: PLC0415
+
+    probe = (
+        "import sys\n"
+        "import halo.model_loading.dtype\n"
+        "assert 'pandas' not in sys.modules\n"
+        "import halo.entrypoints.model_setup\n"
+        "import halo.model_loading.parallel.loader\n"
+        "import scripts.training.sft\n"
+        "mods = set(sys.modules)\n"
+        "for name in (\n"
+        "    'fla',\n"
+        "    'causal_conv1d',\n"
+        "    'clearml',\n"
+        "    'liger_kernel',\n"
+        "    'halo.models.upstream.seq_cls_heads',\n"
+        "    'transformers.models.qwen3_5_moe.modeling_qwen3_5_moe',\n"
+        "    'transformers.models.glm5_next.modeling_glm5_next',\n"
+        "    'transformers.models.inkling2.modeling_inkling2',\n"
+        "):\n"
+        "    assert name not in mods, f'{name} unexpectedly imported at SFT startup'\n"
+        "from transformers import AutoModelForSequenceClassification as A\n"
+        "expected = {'gemma4', 'gemma4_text', 'muse_glimmer', 'qwen3_5_moe', 'qwen3_5_moe_text'}\n"
+        "assert expected <= {c.model_type for c in A._model_mapping._extra_content}\n"
+        "from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerConfig\n"
+        "cls = A._model_mapping[MuseGlimmerConfig]\n"
+        "assert cls.__name__ == 'MuseGlimmerForSequenceClassification'\n"
+        "assert 'halo.models.upstream.seq_cls_heads' in sys.modules\n"
+    )
+    subprocess.run([sys.executable, "-c", probe], cwd=REPO_ROOT, check=True)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

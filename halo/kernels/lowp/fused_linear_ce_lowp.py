@@ -1560,7 +1560,11 @@ def lowp_head_ce_and_bwd_chunk(
     else:
         assert plan.fp8_bwd is not None and plan.fp8_bwd.data_nn is not None and plan.fp8_bwd.sf_nn is not None
         m_pad16 = _round_up(m, 16)
-        q_f8 = torch.empty((m_pad16, vocab_size), device=device, dtype=torch.float8_e4m3fn)
+        q_tail = _tail_alias_slice(logits_c, logits_buf, m_pad16 * vocab_size) if dx_disjoint else None
+        if q_tail is not None:
+            q_f8 = q_tail.view(torch.float8_e4m3fn).view(m_pad16, vocab_size)
+        else:
+            q_f8 = torch.empty((m_pad16, vocab_size), device=device, dtype=torch.float8_e4m3fn)
         s_f8 = torch.empty((m_pad16, 1), device=device, dtype=torch.float32)
         if m_pad16 != m:
             q_f8[m:].zero_()

@@ -3450,8 +3450,10 @@ def warm_muse_glimmer_kernels(
         )
     attn_2d = torch.zeros((16, q_cols), device=device, dtype=dtype)
     gate_in = qkvg[:16, q_cols + 2 * k_cols :]
-    gated, gate_save = fused_attn_sigmoid_gate_fwd(attn_2d, gate_in, save_gate=True)
-    fused_attn_sigmoid_gate_bwd(gated, attn_2d, gate_save, gate_in, recompute_gated_inplace=True)
+    for gate_u8 in (False, True):
+        gated, gate_save = fused_attn_sigmoid_gate_fwd(attn_2d, gate_in, save_gate=True, gate_u8=gate_u8)
+        assert gate_save is not None
+        fused_attn_sigmoid_gate_bwd(gated, attn_2d, gate_save, gate_in, recompute_gated_inplace=True)
     gu = torch.zeros((16, 2 * inter), device=device, dtype=dtype)
     dy = torch.zeros((16, inter), device=device, dtype=dtype)
     fused_swiglu_packed_bwd_with_out(gu, dy, write_swiglu_inplace=True)

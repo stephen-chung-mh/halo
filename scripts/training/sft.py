@@ -68,12 +68,6 @@ from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
 from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
-from halo.models.attention.tree import (
-    install_tree_attention,
-    reject_unsupported_tree_attention,
-    resolve_tree_full_form,
-    resolve_tree_plan_options,
-)
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
@@ -87,6 +81,30 @@ from halo.trainers.sft_rules import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def install_tree_attention(*args, **kwargs):
+    from halo.models.attention.tree import install_tree_attention as _impl  # noqa: PLC0415
+
+    return _impl(*args, **kwargs)
+
+
+def reject_unsupported_tree_attention(*args, **kwargs):
+    from halo.models.attention.tree import reject_unsupported_tree_attention as _impl  # noqa: PLC0415
+
+    return _impl(*args, **kwargs)
+
+
+def resolve_tree_full_form(*args, **kwargs):
+    from halo.models.attention.tree import resolve_tree_full_form as _impl  # noqa: PLC0415
+
+    return _impl(*args, **kwargs)
+
+
+def resolve_tree_plan_options(*args, **kwargs):
+    from halo.models.attention.tree import resolve_tree_plan_options as _impl  # noqa: PLC0415
+
+    return _impl(*args, **kwargs)
 
 
 def _reject_empty_split(dataset, split: str, max_length: int) -> None:

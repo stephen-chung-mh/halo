@@ -24,10 +24,7 @@ from halo.model_loading.parallel.fp32_masters import restore_fp32_master_paramet
 from halo.model_loading.parallel.keyed_init import build_keyed_model
 from halo.model_loading.parallel.model_source import ModelSource, resolve_model_source
 from halo.models.attention.backend_setup import warm_fa4_kernels
-from halo.models.attention.inkling2_relative_flex import warm_inkling2_relative_flex_kernels
-from halo.models.attention.masked_matmul import warm_masked_matmul_kernels
 from halo.models.attention.sdpa_flex_sliding import warm_flex_sliding_kernels
-from halo.models.attention.tree import warm_tree_kernels
 from halo.models.attention.tree_plan import FullAttentionForm
 from halo.models.introspection.config_access import set_config_field_run_scoped
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
@@ -36,6 +33,29 @@ from halo.runtime.ranks import get_global_world_size
 
 # ``from_pretrained`` arguments that also name a config field: the load reads them itself, never off the config.
 _LOAD_ARGUMENTS_NAMING_CONFIG_FIELDS = frozenset({"dtype", "torch_dtype", "quantization_config"})
+
+
+def warm_inkling2_relative_flex_kernels(*args, **kwargs):
+    """Lazy wrapper keeping ``modeling_inkling2`` (``causal_conv1d``) unloaded on non-Inkling2 runs."""
+    from halo.models.attention.inkling2_relative_flex import (  # noqa: PLC0415
+        warm_inkling2_relative_flex_kernels as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def warm_masked_matmul_kernels(*args, **kwargs):
+    """Lazy wrapper keeping ``modeling_glm5_next`` unloaded on non-GLM5-Next runs."""
+    from halo.models.attention.masked_matmul import warm_masked_matmul_kernels as _impl  # noqa: PLC0415
+
+    return _impl(*args, **kwargs)
+
+
+def warm_tree_kernels(*args, **kwargs):
+    """Lazy wrapper keeping tree attention's upstream modeling imports (``fla``) out of non-tree startup."""
+    from halo.models.attention.tree import warm_tree_kernels as _impl  # noqa: PLC0415
+
+    return _impl(*args, **kwargs)
 
 
 def cast_loaded_parameters(model: torch.nn.Module, dtype, *, keep_fp32: bool, ep_wrapped: bool) -> None:

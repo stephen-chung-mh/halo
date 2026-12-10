@@ -15,9 +15,9 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-logger = logging.getLogger(__name__)
+from halo.models.moe.family_specs import INKLING2_RELATIVE_FLEX
 
-INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
+logger = logging.getLogger(__name__)
 
 # Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks and they are freed
 # with the forward.

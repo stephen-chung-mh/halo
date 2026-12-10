@@ -2561,6 +2561,9 @@ def fused_b32_int4_swiglu_packed_bwd_with_out(
         and d_swiglu.stride(1) == 1
         and d_swiglu.stride(0) % 2 == 0
         and d_swiglu.storage_offset() % 2 == 0
+        and d_swiglu.data_ptr() % 4 == 0
+        and d_gate_up.data_ptr() % 4 == 0
+        and d_gate_up.stride(0) % 2 == 0
     ):
         dy_u32 = d_swiglu.view(torch.int32)
         dgu_u32 = d_gate_up.view(torch.int32)

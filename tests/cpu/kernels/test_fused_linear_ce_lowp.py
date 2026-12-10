@@ -246,6 +246,11 @@ def test_tail_alias_slice_contract():
     assert tail_mx.storage_offset() % 256 == 0
     assert tail_mx.storage_offset() >= c_fit.numel() * c_fit.element_size()
 
+    tail_fp8 = lowp_ce._tail_alias_slice(c_fit, buf, 1536 * 256)
+    assert tail_fp8 is not None and tail_fp8.numel() == 1536 * 256
+    assert tail_fp8.storage_offset() % 256 == 0
+    assert tail_fp8.storage_offset() >= c_fit.numel() * c_fit.element_size()
+
     # Full chunk has zero tail bytes -> must return None
     assert lowp_ce._tail_alias_slice(buf, buf, 16) is None
     # Separate storage or non-zero offset -> must return None

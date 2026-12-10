@@ -56,7 +56,6 @@ from halo.models.attention.selection import (
 from halo.models.introspection.context_window import is_bounded_length, resolve_length_to_context
 from halo.models.introspection.modality import is_vlm_model
 from halo.models.mtp.spec import MtpHeadRequest
-from halo.models.upstream.seq_cls_heads import multimodal_sequence_classification_model_types
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.filesystem import hub_metadata_main_first
 from halo.runtime.ranks import is_global_main_process
@@ -292,6 +291,8 @@ def reject_multimodal_model_without_seq_cls_head(model_config: ModelArguments) -
         type(config) in AutoModelForSequenceClassification._model_mapping
     ):
         return
+    from halo.models.upstream.seq_cls_heads import multimodal_sequence_classification_model_types  # noqa: PLC0415
+
     raise ValueError(
         f"'{model_config.model_name_or_path}' is a multimodal checkpoint "
         f"(model_type={getattr(config, 'model_type', None)!r}) with no sequence-classification "

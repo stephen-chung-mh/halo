@@ -23,7 +23,6 @@ from halo.models.attention.gpt_oss_sinks import (
     install_sdpa_for_reset_sinks,
     uses_gpt_oss_sinks,
 )
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, register_inkling2_relative_flex
 from halo.models.attention.layout import (
     declares_attention_heads,
     has_latent_attention,
@@ -34,7 +33,7 @@ from halo.models.attention.layout import (
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
 from halo.models.introspection.config_access import get_config_field, set_config_field_run_scoped, text_config
 from halo.models.introspection.model_classes import is_remote_code_class, mapped_model_class
-from halo.models.moe.family_specs import find_moe_family_spec_for_config
+from halo.models.moe.family_specs import INKLING2_RELATIVE_FLEX, find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -64,8 +63,14 @@ _KERNELS_DROPPING_ATTENTION_DROPOUT = ("flash_attention_3", "flash_attention_4")
 _ATTENTION_CLASS_TABLE_SUFFIX = "_ATTENTION_CLASSES"
 
 
+def _register_inkling2_relative_flex() -> str:
+    from halo.models.attention.inkling2_relative_flex import register_inkling2_relative_flex  # noqa: PLC0415
+
+    return register_inkling2_relative_flex()
+
+
 # The toolkit's own attention implementations a family spec names (``toolkit_attention``), each registered on first use.
-_TOOLKIT_ATTENTION_REGISTRARS = {INKLING2_RELATIVE_FLEX: register_inkling2_relative_flex}
+_TOOLKIT_ATTENTION_REGISTRARS = {INKLING2_RELATIVE_FLEX: _register_inkling2_relative_flex}
 # Beside the varlen flash kernels, the implementations that read a packed row's documents off its position_ids.
 DOCUMENT_ISOLATING_ATTN_IMPLEMENTATIONS = (*VARLEN_ATTN_IMPLEMENTATIONS, INKLING2_RELATIVE_FLEX)
 

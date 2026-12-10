@@ -5,7 +5,6 @@ import warnings
 
 import torch
 import torch.nn as nn
-from trl import get_quantization_config
 
 from halo.env import env_str
 
@@ -113,6 +112,8 @@ def cast_parameters_to_run_dtype(
 def resolve_quantization_config(model_config, training_config):
     """The run's BitsAndBytes config with the 4-bit compute dtype pinned to the run's, since TRL derives it from
     ``ModelConfig.dtype``, which defaults to ``"float32"``. Every loader of a quantized base goes through this."""
+    from trl import get_quantization_config  # noqa: PLC0415
+
     quantization_config = get_quantization_config(model_config)
     if getattr(quantization_config, "load_in_4bit", False):
         quantization_config.bnb_4bit_compute_dtype = resolve_training_dtype(training_config)

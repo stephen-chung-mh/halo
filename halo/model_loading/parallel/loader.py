@@ -74,6 +74,13 @@ def attach_mtp_head(*args, **kwargs):
     return _attach_mtp_head(*args, **kwargs)
 
 
+def load_cp_model(*args, **kwargs):
+    """Lazy wrapper keeping ``halo.model_loading.parallel.cp`` (``fla``) out of non-CP startup."""
+    from halo.model_loading.parallel.cp import load_cp_model as _load_cp_model  # noqa: PLC0415
+
+    return _load_cp_model(*args, **kwargs)
+
+
 def _backend_sinks_policy(sinks_policy: SinksPolicy, sinks_drawn: bool) -> SinksPolicy:
     """The sinks policy the attention backend is chosen under: a from-scratch run has no pretrained sinks to
     neutralize, so its backend must carry them."""
@@ -264,8 +271,6 @@ def _dispatch_model_loading(
             )
         return model
     if pc.is_cp_mode:
-        from halo.model_loading.parallel.cp import load_cp_model  # noqa: PLC0415
-
         model = load_cp_model(
             *rung, preserve_checkpoint_precision=preserve_checkpoint_precision, wraps_experts=wraps_experts
         )
