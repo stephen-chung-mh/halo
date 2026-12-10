@@ -424,22 +424,27 @@ def generic_single_gpu_lora_context(
     Intended to wrap at the ``DistributedSFTTrainer.compute_loss`` boundary (covering both Halo's
     ``_fused_sft_head_forward`` and the ``Trainer.compute_loss`` fallback when a family uses Liger FLCE).
     """
+    if (
+        not enabled
+        or getattr(model_or_backbone, "_halo_generic_lora_skip", False)
+        or not env_flag("HALO_GENERIC_LORA_ACCEL", True)
+    ):
+        yield
+        return
     backbone = model_or_backbone
-    try:
-        from halo.models.introspection.module_tree import hidden_state_backbone  # noqa: PLC0415
+    from halo.models.introspection.module_tree import hidden_state_backbone  # noqa: PLC0415
 
+    try:
         resolved = hidden_state_backbone(model_or_backbone)
         if resolved is not None:
             backbone = resolved
     except Exception:
         pass
-    if (
-        not enabled
-        or not backbone.training
-        or not torch.is_grad_enabled()
-        or _is_lowp_qualified(backbone, root=model_or_backbone)
-        or not env_flag("HALO_GENERIC_LORA_ACCEL", True)
-    ):
+    if not backbone.training or not torch.is_grad_enabled():
+        yield
+        return
+    if _is_lowp_qualified(backbone, root=model_or_backbone):
+        model_or_backbone._halo_generic_lora_skip = True
         yield
         return
 
@@ -454,20 +459,30 @@ def generic_single_gpu_lora_context(
                 p0 = next(backbone.parameters(), None)
                 dev = p0.device if p0 is not None else None
             if dev is not None and dev.type == "cuda":
-                est = estimate_dense_decoder_layer_act_bytes(cfg, tokens)
-                head_ws = estimate_fused_ce_head_workspace_bytes(cfg, tokens)
-                free_driver_b, total_b = torch.cuda.mem_get_info(dev)
-                cached_free_b = max(0, torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
-                avail_b = free_driver_b + cached_free_b
-                opt_headroom_b = 0 if optimizer_stepped else estimate_step1_opt_headroom_bytes(model_or_backbone)
-                n_keep = plan_adaptive_uncheckpointed_layers(
-                    len(layers),
-                    est,
-                    avail_b,
-                    total_b,
-                    head_workspace_bytes=head_ws,
-                    step1_opt_headroom_bytes=opt_headroom_b,
+                plan_cache: dict[tuple[int, bool, int], int] | None = getattr(
+                    backbone, "_halo_generic_gc_plan_cache", None
                 )
+                if plan_cache is None:
+                    plan_cache = {}
+                    backbone._halo_generic_gc_plan_cache = plan_cache
+                plan_key = (int(tokens), bool(optimizer_stepped), len(layers))
+                n_keep = plan_cache.get(plan_key)
+                if n_keep is None:
+                    est = estimate_dense_decoder_layer_act_bytes(cfg, tokens)
+                    head_ws = estimate_fused_ce_head_workspace_bytes(cfg, tokens)
+                    free_driver_b, total_b = torch.cuda.mem_get_info(dev)
+                    cached_free_b = max(0, torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
+                    avail_b = free_driver_b + cached_free_b
+                    opt_headroom_b = 0 if optimizer_stepped else estimate_step1_opt_headroom_bytes(model_or_backbone)
+                    n_keep = plan_adaptive_uncheckpointed_layers(
+                        len(layers),
+                        est,
+                        avail_b,
+                        total_b,
+                        head_workspace_bytes=head_ws,
+                        step1_opt_headroom_bytes=opt_headroom_b,
+                    )
+                    plan_cache[plan_key] = n_keep
                 if n_keep > 0:
                     for layer in layers[:n_keep]:
                         relaxed_layers.append((layer, bool(layer.gradient_checkpointing)))
