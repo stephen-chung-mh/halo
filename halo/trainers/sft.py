@@ -31,6 +31,7 @@ from halo.kernels.lowp.precision_plan import resolve_precision_plan
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.packed_position_ids import no_position_restart_context
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.generic_lora_accel import generic_single_gpu_lora_context
 from halo.models.head_transform import HeadTransform, resolve_head_transform
 from halo.models.host_embedding import stage_cpu_input_ids
 from halo.models.introspection.module_tree import hidden_state_backbone
@@ -606,57 +607,75 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             if attn_now is prep[2] and attn_ver is not None and attn_ver == prep[3]:
                 attended_hint = prep[6]
                 all_ones_mask = bool(prep[7])
-        if cp_shard is not None:
-            # No num_items_in_batch: per-token loss scaling is wrong under CP.
-            loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
-        elif (
-            fused_target := self._can_use_fused_sft_head(
-                model, inputs, labels, return_outputs=return_outputs, prediction_loss_only=prediction_loss_only
-            )
-        ) is not None:
-            unwrapped_model, projected = fused_target
-            tree_plan = inputs.get(TREE_ATTENTION_KEY)
-            backbone_inputs = {k: v for k, v in inputs.items() if k != "labels"}
-            drop_mask = (
-                all_ones_mask
-                and backbone_inputs.get("position_ids") is None
-                and backbone_inputs.get("pixel_values") is None
-                and backbone_inputs.get("pixel_values_videos") is None
-                and backbone_inputs.get("mm_encoder_outputs") is None
-            )
-            if drop_mask:
-                backbone_inputs["attention_mask"] = None
-            effective_num_items = (
-                num_items_in_batch
-                if (self.model_accepts_loss_kwargs or getattr(self, "_auto_microbatch_active", False))
-                else None
-            )
-            if isinstance(effective_num_items, torch.Tensor) and effective_num_items.device.type == "cpu":
-                effective_num_items = float(effective_num_items)
-            fused_fn = functools.partial(
-                self._fused_sft_head_forward,
-                projected=projected,
-                labels=labels,
-                num_items_in_batch=effective_num_items,
-                cached_active_indices=cached_active,
-                no_pos_restart=drop_mask or backbone_inputs.get("position_ids") is None,
-            )
-            with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
-                outputs = self._fused_forward_redirection(
-                    model,
-                    unwrapped_model,
-                    fused_fn,
-                    **backbone_inputs,
+        tok_src = labels if isinstance(labels, torch.Tensor) else inputs.get("input_ids")
+        step_tokens = int(tok_src.numel()) if isinstance(tok_src, torch.Tensor) else 0
+        single_gpu_generic = (
+            cp_shard is None
+            and get_global_world_size() == 1
+            and getattr(getattr(self, "args", None), "n_gpu", 1) <= 1
+            and getattr(self, "_pp_runner", None) is None
+            and not getattr(config, "is_tp_mode", False)
+            and not getattr(config, "is_pp_mode", False)
+            and not getattr(config, "has_ep_group", False)
+        )
+        opt_stepped = getattr(getattr(self, "state", None), "global_step", 0) > 0
+        with generic_single_gpu_lora_context(
+            model,
+            tokens=step_tokens,
+            enabled=single_gpu_generic,
+            optimizer_stepped=opt_stepped,
+        ):
+            if cp_shard is not None:
+                # No num_items_in_batch: per-token loss scaling is wrong under CP.
+                loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
+            elif (
+                fused_target := self._can_use_fused_sft_head(
+                    model, inputs, labels, return_outputs=return_outputs, prediction_loss_only=prediction_loss_only
                 )
-            loss = outputs.loss
-        else:
-            self._add_trl_forward_inputs(inputs, prediction_loss_only)
-            tree_plan = inputs.get(TREE_ATTENTION_KEY)
-            with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
-                loss, outputs = Trainer.compute_loss(
-                    self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+            ) is not None:
+                unwrapped_model, projected = fused_target
+                tree_plan = inputs.get(TREE_ATTENTION_KEY)
+                backbone_inputs = {k: v for k, v in inputs.items() if k != "labels"}
+                drop_mask = (
+                    all_ones_mask
+                    and backbone_inputs.get("position_ids") is None
+                    and backbone_inputs.get("pixel_values") is None
+                    and backbone_inputs.get("pixel_values_videos") is None
+                    and backbone_inputs.get("mm_encoder_outputs") is None
                 )
-            loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
+                if drop_mask:
+                    backbone_inputs["attention_mask"] = None
+                effective_num_items = (
+                    num_items_in_batch
+                    if (self.model_accepts_loss_kwargs or getattr(self, "_auto_microbatch_active", False))
+                    else None
+                )
+                if isinstance(effective_num_items, torch.Tensor) and effective_num_items.device.type == "cpu":
+                    effective_num_items = float(effective_num_items)
+                fused_fn = functools.partial(
+                    self._fused_sft_head_forward,
+                    projected=projected,
+                    labels=labels,
+                    num_items_in_batch=effective_num_items,
+                    cached_active_indices=cached_active,
+                    no_pos_restart=drop_mask or backbone_inputs.get("position_ids") is None,
+                )
+                with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
+                    outputs = self._fused_forward_redirection(
+                        model,
+                        unwrapped_model,
+                        fused_fn,
+                        **backbone_inputs,
+                    )
+                loss = outputs.loss
+            else:
+                self._add_trl_forward_inputs(inputs, prediction_loss_only)
+                tree_plan = inputs.get(TREE_ATTENTION_KEY)
+                with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
+                    loss, outputs = Trainer.compute_loss(
+                        self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+                    )
+                loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
         _record_loss_metrics(
             self._loss_metrics["train" if training else "eval"],
