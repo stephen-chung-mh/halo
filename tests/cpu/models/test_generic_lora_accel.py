@@ -96,13 +96,32 @@ def test_generic_single_gpu_lora_context_guards_and_exception_safety_cpu(monkeyp
             raise RuntimeError("boom")
     assert all(layer.gradient_checkpointing for layer in bb.layers)
 
-    # 2. Composite VLM (Muse-Glimmer) with _halo_lowp_qualified on language_model is strictly excluded.
+    # 2. Composite VLM (Muse-Glimmer) with _halo_lowp_qualified on language_model is strictly excluded
+    #    even when nested inside PEFT-like PeftModel -> LoraModel -> ConditionalGeneration wrappers.
     lm_muse = _DummyBackbone(4, cfg)
     lm_muse._halo_lowp_qualified = True
     comp_muse = _DummyComposite(lm_muse)
     comp_muse.train()
     with gla.generic_single_gpu_lora_context(comp_muse, tokens=4096, device=fake_cuda, enabled=True):
         assert all(layer.gradient_checkpointing for layer in lm_muse.layers)
+    assert getattr(comp_muse, "_halo_generic_lora_skip", False) is True
+
+    class _PeftLikeWrapper(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.base_model = nn.Module()
+            self.base_model.model = inner
+
+        def get_base_model(self) -> nn.Module:
+            return self.base_model.model
+
+    lm_muse2 = _DummyBackbone(4, SimpleNamespace(**vars(cfg), model_type="muse_glimmer_text"))
+    comp_muse2 = _DummyComposite(lm_muse2)
+    peft_muse = _PeftLikeWrapper(comp_muse2)
+    peft_muse.train()
+    with gla.generic_single_gpu_lora_context(peft_muse, tokens=4096, device=fake_cuda, enabled=True):
+        assert all(layer.gradient_checkpointing for layer in lm_muse2.layers)
+    assert getattr(peft_muse, "_halo_generic_lora_skip", False) is True
 
     # 3. Composite VLM (Inkling-2-Mini) without _halo_lowp_qualified relaxes cleanly and restores.
     lm_ink = _DummyBackbone(4, cfg)
