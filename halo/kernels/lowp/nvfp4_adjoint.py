@@ -998,6 +998,56 @@ def nvfp4_emit_1d_block_vec4(
     return blk_max
 
 
+@triton.jit
+def nvfp4_emit_1d_block_i32sf(
+    vals_f32,
+    row,
+    col_start,
+    col_end,
+    total_k,
+    out_q_ptr,
+    out_sf_i32_ptr,
+    s_glob,
+    inv_s_glob,
+    K_SF_PAD: tl.constexpr,
+    N_ELEM: tl.constexpr,
+):
+    """Quantize a 1D ``[N_ELEM]`` float32 block to NVFP4 nibbles + packed int32 ``SWIZZLE_32_4_4`` scale stores."""
+    N_GRP: tl.constexpr = N_ELEM // 16
+    N_QUAD: tl.constexpr = N_ELEM // 64
+    x_e, x_o = tl.split(tl.reshape(vals_f32, (N_GRP, 8, 2)))
+    g_max_raw = tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1))
+    blk_max = tl.max(g_max_raw, axis=0)
+    g_max = tl.maximum(g_max_raw, 1e-12)
+    s_f8 = tl.minimum((g_max * (1.0 / 6.0)) * inv_s_glob, 448.0).to(tl.float8e4nv)
+    inv_eff_s = (1.0 / tl.maximum(s_f8.to(tl.float32) * s_glob, 1e-12))[:, None]
+
+    packed_u32 = tl.inline_asm_elementwise(
+        asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; cvt.u32.u8 $0, tmp; }",
+        constraints="=r,f,f",
+        args=[x_e * inv_eff_s, x_o * inv_eff_s],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    packed_1d = tl.reshape(packed_u32.to(tl.uint8), (N_GRP * 8,))
+    qk_offs = (col_start // 2) + tl.arange(0, N_GRP * 8)
+    tl.store(out_q_ptr + row * (total_k // 2) + qk_offs, packed_1d, mask=qk_offs < (col_end // 2))
+
+    s_u32 = s_f8.to(tl.uint8, bitcast=True).to(tl.uint32)
+    even, odd = tl.split(tl.reshape(s_u32, (N_QUAD, 2, 2)))
+    lo16, hi16 = tl.split(even | (odd << 8))
+    sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
+
+    m_tile = row // 128
+    m_quad = (row % 128) // 32
+    m_in32 = row % 32
+    sf_row_base = m_tile * (K_SF_PAD // 4) * 128 + m_in32 * 4 + m_quad
+    q_idx = (col_start // 64) + tl.arange(0, N_QUAD)
+    tl.store(out_sf_i32_ptr + sf_row_base + q_idx.to(tl.int64) * 128, sf_word, mask=(q_idx * 4) < (col_end // 16))
+    return blk_max
+
+
 @dataclass
 class _WeightSlotState:
     """Tiny (< 32 B) per-weight metadata surviving bounded-LRU payload eviction across steps."""

@@ -1148,7 +1148,7 @@ def fused_add_dropout_mm_(
         and k_dim in (64, 128)
         and n_dim >= 256
         and n_dim % 8 == 0
-        and rows >= 2048
+        and (rows >= 2048 or (is_bw and rows >= 1024 and n_dim >= 8192))
         and dst.data_ptr() % 16 == 0
         and dh.data_ptr() % 16 == 0
         and a_mat.data_ptr() % 16 == 0

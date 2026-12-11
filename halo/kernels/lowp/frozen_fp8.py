@@ -16,7 +16,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from triton.language.extra import libdevice
 
 from halo.env import env_flag, env_int, env_str
-from halo.kernels.lowp.nvfp4_adjoint import Nvfp4DelayedPrequantPlan, nvfp4_emit_1d_block_vec4
+from halo.kernels.lowp.nvfp4_adjoint import Nvfp4DelayedPrequantPlan, nvfp4_emit_1d_block_i32sf
 from halo.kernels.lowp.quantization import E4M3_MAX
 from halo.kernels.masked_lora import (
     drop_threshold_u16,
@@ -1364,7 +1364,7 @@ def fused_swiglu_fwd_fp8_drop(
             sf_u8[(rows // 128) * 128 :].zero_()
         sf_arg = sf_u8.view(torch.int32)
         sf_ret = sf_u8.view(torch.float8_e8m0fnu)
-        rows_blk, groups = 16, 2
+        rows_blk, groups, warps = 8, 1, 2
         grid = (triton.cdiv(rows, rows_blk), triton.cdiv(inter // 128, groups))
         sf_sm, sf_sg = k_sf_pad // 4, 1
     else:
@@ -1375,7 +1375,7 @@ def fused_swiglu_fwd_fp8_drop(
             sf_full[:, rows:].zero_()
         sf_arg = sf_full.t()[:rows, :]
         sf_ret = sf_arg
-        rows_blk, groups = 8, 4
+        rows_blk, groups, warps = 8, 4, 4
         grid = (triton.cdiv(rows, rows_blk), ng)
         sf_sm, sf_sg = sf_arg.stride(0), sf_arg.stride(1)
     if rows == 0:
@@ -1406,7 +1406,7 @@ def fused_swiglu_fwd_fp8_drop(
         GROUPS=groups,
         FLOOR=floor,
         FMAX=E4M3_MAX,
-        num_warps=4,
+        num_warps=warps,
     )
     return sw_drop, q, sf_ret
 
@@ -1764,7 +1764,7 @@ def _post_norm_res_pre_norm_mxfp8_fwd_tiled(
     out_dt = x_mid_ptr.dtype.element_ty
 
     acc_y2 = tl.zeros((512,), dtype=tl.float32)
-    for c0 in tl.static_range(0, HIDDEN, 512):
+    for c0 in tl.range(0, HIDDEN, 512, loop_unroll_factor=1):
         cols = c0 + tl.arange(0, 512)
         y = tl.load(y_ptr + row_off + cols, eviction_policy="evict_last").to(tl.float32)
         acc_y2 += y * y
@@ -1772,7 +1772,7 @@ def _post_norm_res_pre_norm_mxfp8_fwd_tiled(
     tl.store(rstd_post_ptr + row, rstd_post)
 
     acc_x2 = tl.zeros((512,), dtype=tl.float32)
-    for c0 in tl.static_range(0, HIDDEN, 512):
+    for c0 in tl.range(0, HIDDEN, 512, loop_unroll_factor=1):
         cols = c0 + tl.arange(0, 512)
         y = tl.load(y_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
         w_post = tl.load(w_post_ptr + cols, eviction_policy="evict_last").to(tl.float32)
@@ -1794,7 +1794,7 @@ def _post_norm_res_pre_norm_mxfp8_fwd_tiled(
     m_sub = (row % 128) // 32
     m_in32 = row % 32
     sf_base = (m_tile * ng) * 128 + m_in32 * 4 + m_sub
-    for g in tl.static_range(0, HIDDEN // 512):
+    for g in tl.range(0, HIDDEN // 512, loop_unroll_factor=1):
         c0 = g * 512
         cols = c0 + tl.arange(0, 512)
         xm = tl.load(x_mid_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -2197,7 +2197,7 @@ def _post_norm_res_pre_norm_nvfp4_fwd_tiled(
         tl.store(ring_ptr + 3, prev_i32, mask=is_valid)
 
     acc_y2 = tl.zeros((512,), dtype=tl.float32)
-    for c0 in tl.static_range(0, HIDDEN, 512):
+    for c0 in tl.range(0, HIDDEN, 512, loop_unroll_factor=1):
         cols = c0 + tl.arange(0, 512)
         y = tl.load(y_ptr + row_off + cols, eviction_policy="evict_last").to(tl.float32)
         acc_y2 += y * y
@@ -2205,7 +2205,7 @@ def _post_norm_res_pre_norm_nvfp4_fwd_tiled(
     tl.store(rstd_post_ptr + row, rstd_post)
 
     acc_x2 = tl.zeros((512,), dtype=tl.float32)
-    for c0 in tl.static_range(0, HIDDEN, 512):
+    for c0 in tl.range(0, HIDDEN, 512, loop_unroll_factor=1):
         cols = c0 + tl.arange(0, 512)
         y = tl.load(y_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
         w_post = tl.load(w_post_ptr + cols, eviction_policy="evict_last").to(tl.float32)
@@ -2223,7 +2223,7 @@ def _post_norm_res_pre_norm_nvfp4_fwd_tiled(
     )
     hd_off = row * stride_h_drop
     row_max = tl.full((), 0.0, tl.float32)
-    for g in tl.static_range(0, HIDDEN // 512):
+    for g in tl.range(0, HIDDEN // 512, loop_unroll_factor=1):
         c0 = g * 512
         cols = c0 + tl.arange(0, 512)
         xm = tl.load(x_mid_ptr + row_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -2235,7 +2235,7 @@ def _post_norm_res_pre_norm_nvfp4_fwd_tiled(
             q_in = (h_f32 * inv_s).to(out_dt).to(tl.float32)
         else:
             q_in = h_f32
-        bmax = nvfp4_emit_1d_block_vec4(
+        bmax = nvfp4_emit_1d_block_i32sf(
             q_in, row, c0, HIDDEN, TOTAL_K, q_ptr, sf_ptr, s_glob, inv_s_glob, K_SF_PAD, 512
         )
         row_max = tl.maximum(row_max, bmax)
@@ -2295,7 +2295,7 @@ def fused_post_norm_res_pre_norm_nvfp4_fwd(
         inv_sq_arg,
         x_mid,
         plan.out_q,
-        plan.out_sf,
+        plan.out_sf.view(torch.int32),
         plan.ring,
         plan.s_glob_buf,
         plan.step_ptr,
@@ -2447,20 +2447,19 @@ def _swiglu_fwd_nvfp4_drop_kernel(
         packed_2d,
         mask=rmask[:, None] & (qk_offs[None, :] < (inter_dim // 2)),
     )
+    s_u32 = s_f8.to(tl.uint8, bitcast=True).to(tl.uint32)
+    even, odd = tl.split(tl.reshape(s_u32, (ROWS, 2, 2, 2)))
+    lo16, hi16 = tl.split(even | (odd << 8))
+    sf_word = (lo16 | (hi16 << 16)).to(tl.int32, bitcast=True)
     m_tile = r64 // 128
     m_quad = (r64 % 128) // 32
     m_in32 = r64 % 32
-    s_3d = tl.reshape(s_f8, (ROWS, 2, 4))
     q_idx = grp * 2 + tl.arange(0, 2)
-    g4 = tl.arange(0, 4)
     sf_idx = (
-        (m_tile[:, None, None] * (K_SF_PAD // 4) + q_idx[None, :, None].to(tl.int64)) * 512
-        + m_in32[:, None, None] * 16
-        + m_quad[:, None, None] * 4
-        + g4[None, None, :]
+        (m_tile[:, None] * (K_SF_PAD // 4) + q_idx[None, :].to(tl.int64)) * 128 + m_in32[:, None] * 4 + m_quad[:, None]
     )
-    sf_m = rmask[:, None, None] & ((q_idx[None, :, None] * 4 + g4[None, None, :]) < (inter_dim // 16))
-    tl.store(out_sf_ptr + sf_idx, s_3d, mask=sf_m)
+    sf_m = rmask[:, None] & ((q_idx[None, :] * 4) < (inter_dim // 16))
+    tl.store(out_sf_ptr + sf_idx, sf_word, mask=sf_m)
 
     cta_max_safe = tl.where((cta_max == cta_max) & (cta_max < 1e30), cta_max, 0.0)
     cta_max_i32 = cta_max_safe.to(tl.int32, bitcast=True)
@@ -2532,14 +2531,14 @@ def fused_swiglu_fwd_nvfp4_drop(
     else:
         bq_view = gate_up
         bs_view = plan.s_glob_buf
-        n_grp_arg, rows_blk, warps = n_groups, 16, 4
+        n_grp_arg, rows_blk, warps = n_groups, 8, 2
     has_drop = drop_p > 0.0
     seed_i, seed_ptr, has_seed_ptr = split_drop_seed(drop_seed, gate_up.device)
     _swiglu_fwd_nvfp4_drop_kernel[(triton.cdiv(rows, rows_blk), n_groups)](
         gate_up,
         sw_drop,
         plan.out_q,
-        plan.out_sf,
+        plan.out_sf.view(torch.int32),
         plan.ring,
         plan.s_glob_buf,
         plan.step_ptr,
