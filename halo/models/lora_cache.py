@@ -73,9 +73,23 @@ class _LoraSlot:
     dropout_p: float = 0.0
 
 
+def _lora_slot_key(slot: _LoraSlot) -> tuple:
+    params = tuple((id(p), p.data_ptr(), p.device, p.dtype, p.shape, p.stride()) for p in (slot.a, slot.b))
+    return params, slot.scaling, slot.dropout_p
+
+
+@dataclass(frozen=True)
+class _LoraCacheKey:
+    dtype: torch.dtype
+    gu_aug_ptr: int
+    o_aug_ptr: int
+    need_b_gu_scaled_view: bool
+    slot_keys: tuple
+
+
 @dataclass(frozen=True)
 class _LoraComputeCache:
-    key: tuple
+    key: _LoraCacheKey
     a_q: torch.Tensor
     b_q: torch.Tensor
     a_k: torch.Tensor
@@ -223,19 +237,9 @@ def _resolve_lora_cache(
     """Return zero-copy views for same-dtype LoRA params (0 extra VRAM/copies on bf16 AdamWBF16), pre-allocated cast
     buffers only for mismatched-dtype master weights, and step-cached horizontal ``A``, ``K/V``, and ``W_aug`` slabs."""
     lq, lk, lv, lo, lg, lu, ld = slots
-    params = (lq.a, lq.b, lk.a, lk.b, lv.a, lv.b, lo.a, lo.b, lg.a, lg.b, lu.a, lu.b, ld.a, ld.b)
     aug_ptr = w_gu_aug.data_ptr() if w_gu_aug is not None else 0
     o_aug_ptr = w_o_aug.data_ptr() if w_o_aug is not None else 0
-    scales_key = (lg.scaling, lu.scaling, lo.scaling)
-    key = (
-        dtype,
-        lq.a.device,
-        aug_ptr,
-        o_aug_ptr,
-        bool(need_b_gu_scaled_view),
-        scales_key,
-        tuple((p.data_ptr(), p.shape, p.dtype) for p in params),
-    )
+    key = _LoraCacheKey(dtype, aug_ptr, o_aug_ptr, need_b_gu_scaled_view, tuple(map(_lora_slot_key, slots)))
     cached = getattr(layer, _LORA_CACHE_ATTR, None)
     if cached is not None and cached.key == key:
         return cached

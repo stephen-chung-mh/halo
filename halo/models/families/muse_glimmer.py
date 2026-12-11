@@ -7,7 +7,7 @@ import functools
 import logging
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from operator import attrgetter, is_
 
 import torch
@@ -153,6 +153,7 @@ from halo.models.lora_cache import (
     _clone_shared_packed_state_dict,
     _extract_lora_slot,
     _has_hooks,
+    _lora_slot_key,
     _LoraComputeCache,
     _LoraSlot,
     _pack_frozen_group,
@@ -604,6 +605,8 @@ class _LayerBinding:
     lora_cache: _LoraComputeCache
     fp8: _FrozenFP8Pack | None = None
     nvfp4_bwd_mode: str | None = None
+    # Graph keys outlive some bindings. A token tracks the gradient owners without retaining their tensors.
+    graph_token: object = field(default_factory=object, compare=False, repr=False)
 
 
 def _layer_base_sources(layer: nn.Module) -> tuple[tuple[torch.Tensor, ...], ...]:
@@ -743,6 +746,9 @@ def _bind_layer_or_reason(
     if has_shadow and (frozen_fp8_mode() if fp8_mode_hint is None else fp8_mode_hint) != "all":
         _restore_layer_bf16_shadow(layer)
         has_shadow = False
+    attn, mlp = layer.self_attn, layer.mlp
+    projs = (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj, mlp.gate_proj, mlp.up_proj, mlp.down_proj)
+    extracted = [_extract_lora_slot(p) for p in projs]
     cached = getattr(layer, _BINDING_CACHE_ATTR, None)
     if cached is not None:
         c_dtype, c_mods, c_projs, c_adapter, c_ptrs, c_views, c_need_b_gu, c_binding = cached
@@ -756,9 +762,7 @@ def _bind_layer_or_reason(
             and (has_shadow or c_binding.w_qkvg.data_ptr() == c_ptrs[0])
             and (has_shadow or c_binding.w_gu.data_ptr() == c_ptrs[1])
             and _projection_views_match(layer, c_binding, c_views)
-            and (has_shadow or c_binding.w_o.data_ptr() == c_ptrs[4])
-            and c_binding.lora_q.a.data_ptr() == c_ptrs[2]
-            and c_binding.lora_d.b.data_ptr() == c_ptrs[3]
+            and (has_shadow or c_binding.w_o.data_ptr() == c_ptrs[2])
             and c_binding.w_in is layer.input_layernorm.weight
             and not c_binding.w_in.requires_grad
             and c_binding.w_post_attn is layer.post_attention_layernorm.weight
@@ -767,16 +771,14 @@ def _bind_layer_or_reason(
             and not c_binding.w_pre_ff.requires_grad
             and c_binding.w_post_ff is layer.post_feedforward_layernorm.weight
             and not c_binding.w_post_ff.requires_grad
-            and c_binding.lora_q.a.requires_grad
             and not any(
                 m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks for m in c_mods
             )
+            and all(map(is_, projs, c_projs))
+            and all(p.active_adapters == [c_adapter] for p in projs)
             and all(
-                not p.merged
-                and not p.disable_adapters
-                and len(p.active_adapters) == 1
-                and p.active_adapters[0] == c_adapter
-                for p in c_projs
+                item is not None and _lora_slot_key(item[1]) == old_key
+                for item, old_key in zip(extracted, c_binding.lora_cache.key.slot_keys, strict=True)
             )
         ):
             return c_binding, None
@@ -785,7 +787,6 @@ def _bind_layer_or_reason(
 
     if _has_hooks(layer):
         return None, "layer has hooks"
-    attn, mlp = layer.self_attn, layer.mlp
     if _has_hooks(attn) or _has_hooks(mlp):
         return None, "attn or mlp has hooks"
     if getattr(attn, "attention_dropout", 0.0) != 0.0 or not getattr(attn, "is_causal", True):
@@ -815,10 +816,8 @@ def _bind_layer_or_reason(
     ):
         return None, "attn.gate_proj ineligible"
 
-    projs = (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj, mlp.gate_proj, mlp.up_proj, mlp.down_proj)
     if any(_has_hooks(p) for p in projs):
         return None, "projection has hooks"
-    extracted = [_extract_lora_slot(p) for p in projs]
     if any(item is None for item in extracted):
         return None, "projection not single-adapter frozen-base LoraLinear"
     (q_base, lq), (k_base, lk), (v_base, lv), (o_base, lo), (g_base, lg), (u_base, lu), (d_base, ld) = extracted
@@ -906,13 +905,7 @@ def _bind_layer_or_reason(
     )
     watched_mods = (layer, attn, mlp, *norms, attn_gate, *projs)
     adapter_name = attn.q_proj.active_adapters[0]
-    ptrs = (
-        w_qkvg.data_ptr(),
-        w_gu.data_ptr(),
-        lq.a.data_ptr(),
-        ld.b.data_ptr(),
-        o_base.weight.data_ptr(),
-    )
+    ptrs = (w_qkvg.data_ptr(), w_gu.data_ptr(), o_base.weight.data_ptr())
     # Snapshot view geometry so assigning a checkpoint slice is visible even if its storage is shared.
     views = tuple(base.weight.detach() for base in (q_base, k_base, v_base, attn_gate, g_base, u_base))
     setattr(
@@ -5621,6 +5614,7 @@ def _binding_params(bindings: list[_LayerBinding]) -> list[nn.Parameter]:
 
 
 _GET_DATA_PTR = torch.Tensor.data_ptr
+_GET_DTYPE = attrgetter("dtype")
 _GET_TENSOR_VER = attrgetter("_version")
 _GET_REQUIRES_GRAD = attrgetter("requires_grad")
 _DICT_GET = dict.get
@@ -5654,6 +5648,9 @@ class _WholeModelPreludeState:
         "eq_exps",
         "ptr_tensors",
         "saved_ptrs",
+        "adapter_params",
+        "adapter_views",
+        "adapter_dtypes",
         "ver_tensors",
         "saved_vers",
         "grad_tensors",
@@ -5690,6 +5687,7 @@ class _WholeModelPreludeState:
         eq_keys: list[str] = []
         eq_exps: list[object] = []
         ptr_tensors: list[torch.Tensor] = []
+        adapter_params: list[torch.Tensor] = []
         ver_tensors: list[torch.Tensor] = []
         grad_tensors: list[torch.Tensor] = []
         seen_hooks: set[int] = set()
@@ -5810,6 +5808,7 @@ class _WholeModelPreludeState:
                 _add_id(a_mod._parameters, "weight", a_t)
                 _add_id(b_mod._parameters, "weight", b_t)
                 ptr_tensors.extend((a_t, b_t))
+                adapter_params.extend((a_t, b_t))
                 grad_tensors.extend((a_t, b_t))
                 _add_eq(proj.scaling, c_adapter, proj.scaling[c_adapter])
                 if isinstance(d_mod, nn.Dropout):
@@ -5846,6 +5845,9 @@ class _WholeModelPreludeState:
             eq_exps=tuple(eq_exps),
             ptr_tensors=ptr_t,
             saved_ptrs=tuple(map(_GET_DATA_PTR, ptr_t)),
+            adapter_params=tuple(adapter_params),
+            adapter_views=tuple(p.detach() for p in adapter_params),
+            adapter_dtypes=tuple(map(_GET_DTYPE, adapter_params)),
             ver_tensors=ver_t,
             saved_vers=tuple(map(_GET_TENSOR_VER, ver_t)),
             grad_tensors=grad_t,
@@ -5874,6 +5876,8 @@ class _WholeModelPreludeState:
             and not any(map(_DICT_GET, self.falsy_dicts, self.falsy_keys))
             and tuple(map(_DICT_GET, self.eq_dicts, self.eq_keys)) == self.eq_exps
             and tuple(map(_GET_DATA_PTR, self.ptr_tensors)) == self.saved_ptrs
+            and all(map(torch.Tensor.is_set_to, self.adapter_params, self.adapter_views))
+            and tuple(map(_GET_DTYPE, self.adapter_params)) == self.adapter_dtypes
             and tuple(map(_GET_TENSOR_VER, self.ver_tensors)) == self.saved_vers
             and tuple(map(_GET_REQUIRES_GRAD, self.grad_tensors)) == self.saved_grads
         )
@@ -6267,8 +6271,7 @@ def _build_text_model_forward(original):
                     ),
                     b.w_down.data_ptr(),
                     _tensor_version_safe(b.w_down),
-                    b.lora_q.a.data_ptr(),
-                    b.lora_d.b.data_ptr(),
+                    b.graph_token,
                 )
                 for b in bindings
             )
