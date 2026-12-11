@@ -360,7 +360,16 @@ def resolve_precision_plan(
     eff_nvfp4 = proj_nvfp4 if has_nvfp4 else "off"
     nvfp4_roles = nvfp4_adjoint.nvfp4_roles_for_mode(eff_nvfp4) if has_nvfp4 else frozenset()
 
-    proj_nvfp4_fwd = ("mlp_prefix" if auto_eligible else "off") if req_nvfp4_fwd == "auto" else req_nvfp4_fwd
+    proj_nvfp4_fwd = req_nvfp4_fwd
+    if req_nvfp4_fwd == "auto":
+        if not auto_eligible:
+            proj_nvfp4_fwd = "off"
+        elif existing_nvfp4_fwd_mode in ("mlp_prefix", "mlp_half_gu"):
+            # Ragged batches reuse the weight packs chosen on their first eligible pass.
+            proj_nvfp4_fwd = existing_nvfp4_fwd_mode
+        else:
+            full_tile = tokens is not None and 0 < tile_rows <= tokens
+            proj_nvfp4_fwd = "mlp_half_gu" if full_tile else "mlp_prefix"
     eff_nvfp4_fwd = resolve_effective_nvfp4_fwd_mode(
         requested_mode=proj_nvfp4_fwd,
         fp8_mode=eff_fp8,

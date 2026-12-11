@@ -116,14 +116,14 @@ def nvfp4_weight_pack_mode() -> str:
     return "prod5" if raw == "prod5" else "bi8"
 
 
-def nvfp4_fwd_prefix_layers(num_layers: int) -> int:
-    """Early-depth prefix layer count (~30.8% of depth, e.g. 16 of 52 layers) for depth-selective forward NVFP4."""
+def nvfp4_fwd_prefix_layers(num_layers: int, *, half_depth: bool = False) -> int:
+    """Early-layer count for forward NVFP4, with an optional half-depth gate/up prefix."""
     if num_layers <= 0:
         return 0
     override = env_int("HALO_NVFP4_FWD_PREFIX_LAYERS", -1)
     if override >= 0:
         return min(num_layers, override)
-    return max(1, (num_layers * 4 + 6) // 13)
+    return max(1, num_layers // 2 if half_depth else (num_layers * 4 + 6) // 13)
 
 
 def nvfp4_fwd_enabled(device: torch.device) -> bool:
@@ -141,7 +141,7 @@ def nvfp4_w_bwd_aug_enabled() -> bool:
     return env_flag(_W_BWD_AUG_ENV_NAME, True)
 
 
-def nvfp4_fwd_role_layers(role: str, num_layers: int) -> int:
+def nvfp4_fwd_role_layers(role: str, num_layers: int, *, mode: str | None = None) -> int:
     """Role-specific forward NVFP4 prefix layer count (defaults to :func:`nvfp4_fwd_prefix_layers`)."""
     if num_layers <= 0:
         return 0
@@ -153,7 +153,7 @@ def nvfp4_fwd_role_layers(role: str, num_layers: int) -> int:
         ov = env_int("HALO_NVFP4_FWD_DOWN_LAYERS", -1)
         if ov >= 0:
             return min(num_layers, ov)
-    return nvfp4_fwd_prefix_layers(num_layers)
+    return nvfp4_fwd_prefix_layers(num_layers, half_depth=role == "gu" and mode == "mlp_half_gu")
 
 
 def nvfp4_fwd_uses(
@@ -168,9 +168,9 @@ def nvfp4_fwd_uses(
     mode = nvfp4_fwd_mode() if mode_override is None else mode_override
     if mode in ("off", "auto") or not supports_nvfp4_adjoint(device):
         return False
-    if layer_idx < 0 or layer_idx >= nvfp4_fwd_role_layers(role, num_layers):
+    if layer_idx < 0 or layer_idx >= nvfp4_fwd_role_layers(role, num_layers, mode=mode):
         return False
-    return role in _FWD_VALID_MODES[mode]
+    return role in _FWD_VALID_MODES["mlp_prefix" if mode == "mlp_half_gu" else mode]
 
 
 def supports_nvfp4_adjoint(device: torch.device) -> bool:

@@ -1392,6 +1392,61 @@ def test_bind_layer_invalidates_on_qkvg_subprojection_and_norm_assign(state_key)
         )
 
 
+@pytest.mark.parametrize("update", ["copy", "assign", "same_address", "strided", "dtype"])
+@pytest.mark.parametrize("factor", ["lora_A", "lora_B"])
+def test_live_adapter_weight_rebinds_gradient_and_compute_view(factor, update):
+    lm = _build_peft_tiny_model().bfloat16().get_base_model().model.language_model
+    layer = lm.layers[3]
+    proj = layer.self_attn.k_proj
+    linear = getattr(proj, factor)["default"]
+    old = linear.weight
+    binding = muse_glimmer._bind_layer(layer, torch.bfloat16)
+    state = muse_glimmer._WholeModelPreludeState.build(
+        [layer],
+        [binding],
+        x_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        plan_sig=(),
+        use_gu_aug=False,
+        use_o_aug=False,
+        fp8_key=PrecisionGraphKey(fp8_mode="off", fp8_backend=""),
+        layer_weight_sig=(),
+        any_drop=False,
+        has_fp8_shadows=False,
+    )
+    _sync_lora_caches([binding.lora_cache])
+    with torch.no_grad():
+        if update == "copy":
+            linear.load_state_dict({"weight": old + 0.125})
+        elif update == "assign":
+            linear.load_state_dict({"weight": old + 0.125}, assign=True)
+        elif update == "same_address":
+            linear.load_state_dict({"weight": old.detach()}, assign=True)
+            assert linear.weight is not old and linear.weight.data_ptr() == old.data_ptr()
+        elif update == "strided":
+            ptr = old.data_ptr()
+            old.set_(old.untyped_storage(), old.storage_offset(), old.shape, (1, old.size(0)))
+            assert old.data_ptr() == ptr
+        else:
+            old.data = old.data.view(torch.float16)
+            old.fill_(0.125)
+
+    assert state.matches([layer], torch.bfloat16, torch.device("cpu"), (), False, False) == (update == "copy")
+    active = muse_glimmer._bind_layer(layer, torch.bfloat16)
+    assert (active is binding) == (update == "copy")
+    assert (active.graph_token is binding.graph_token) == (update == "copy")
+    _sync_lora_caches([active.lora_cache])
+    reader = active.lora_cache.a_k if factor == "lora_A" else active.lora_cache.b_k
+    torch.testing.assert_close(reader, linear.weight.to(torch.bfloat16), atol=0, rtol=0)
+    x = torch.randn(1, 9, lm.config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    y = run_fused_decoder_layer(layer, x, None, _reference_attn_callable, TIER_FULL_SAVE)
+    y.float().square().sum().backward()
+    assert linear.weight.grad is not None and linear.weight.grad.count_nonzero() > 0
+    if linear.weight is not old:
+        assert old.grad is None
+    assert muse_glimmer._bind_layer(layer, torch.bfloat16) is active
+
+
 def test_sync_mxfp8_w_aug_fast_cache_rebuilds_on_scaling_change(monkeypatch):
     """Mutating LoRA scaling invalidates _mxfp8_w_aug_fast_cache and passes updated scaling into batched pack."""
     from types import SimpleNamespace  # noqa: PLC0415
