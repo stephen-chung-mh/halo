@@ -2,7 +2,7 @@ schema: 1
 track: "opt-meta"
 partner_tracks: ["modal", "lovable"]
 title: "Cross-architecture low-precision LoRA engine, static decoder graphs, and allocator-aware activation hierarchy for Muse-Glimmer-30B"
-description: "We add a modular cross-family Halo optimization stack driven by single-point capability-projected precision planning. Zero-env-var auto defaults apply only to qualified single-GPU MuseGlimmer runs, leaving non-Muse models, multi-GPU FSDP2, and small-token paths in exact BF16. Core components combine block-isolated MXFP8 forward and native Blackwell NVFP4 backward or prefix-forward contractions, checkpoint-backed zero-copy CPU BF16 weight shadowing, compile-time L1 spill-guarded producer-to-low-precision kernels, and 2-spike FP8 softcapped cross-entropy. Shared-pool static decoder CUDA graphs with per-occurrence NVFP4 phase tables, Block-32 INT4 tile compression, and allocator-cavity-free activation planning cover all 12 reference shapes."
+description: "We add a modular cross-family Halo optimization stack driven by single-point capability-projected precision planning. Zero-env-var low-precision defaults apply only to qualified single-GPU MuseGlimmer runs; non-Muse models get exact-BF16 per-instance LoRA acceleration and adaptive gradient checkpointing, while multi-GPU FSDP2 and small-token paths stay exact BF16. Core components combine block-isolated MXFP8 forward and Blackwell NVFP4 backward or tile-gated half-depth prefix-forward contractions, zero-copy CPU BF16 weight shadowing, spill-guarded producer-to-low-precision kernels, and 2-spike FP8 softcapped cross-entropy. Shared-pool static decoder CUDA graphs with per-occurrence NVFP4 phase tables, Block-32 INT4 tile compression, and cavity-free activation planning cover all 12 reference shapes."
 base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 
 run:
@@ -17,29 +17,29 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 3737.4
-  value: 18505.4
+  baseline: 3956.3
+  value: 18707.5
   conditions: 'reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 4.9514 (+395.14%):
+    warm-up launch per side, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 4.7285 (+372.85%):
     the geometric mean of the speedups of the 11 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
-    GiB, base/head: seq 1k, batch 1 61.0/60.2; seq 1k, largest batch that fits (32) 165.9/171.5; seq 2k, batch 1 64.4/63.0;
-    seq 2k, largest batch that fits (16) 165.9/171.5; seq 4k, batch 1 71.2/79.2; seq 4k, largest batch that fits (8) 165.9/171.5;
-    seq 8k, batch 1 84.7/108.7; seq 8k, largest batch that fits (4) 165.9/171.5; seq 16k, batch 1 111.8/170.8; seq 16k, largest
-    batch that fits (2) 165.9/171.5; seq 32k, batch 1 165.9/171.8; seq 32k, largest batch that fits (1) 165.9/171.8. Median
-    seconds from launch to the end of step 1, base/head: seq 1k, batch 1 50.3/41.6; seq 1k, largest batch that fits (32) 56.9/43.6;
-    seq 2k, batch 1 48.2/39.9; seq 2k, largest batch that fits (16) 55.9/42.4; seq 4k, batch 1 49.2/40.4; seq 4k, largest
-    batch that fits (8) 56.0/43.3; seq 8k, batch 1 52.2/43.7; seq 8k, largest batch that fits (4) 56.5/44.5; seq 16k, batch
-    1 52.1/41.9; seq 16k, largest batch that fits (2) 55.6/41.8; seq 32k, batch 1 56.7/43.7; seq 32k, largest batch that fits
-    (1) 56.7/43.7. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 52.4/43.8; seq
-    1k, largest batch that fits (32) 88.9/53.5; seq 2k, batch 1 50.5/42.2; seq 2k, largest batch that fits (16) 88.0/52.7;
-    seq 4k, batch 1 53.2/44.9; seq 4k, largest batch that fits (8) 88.5/54.0; seq 8k, batch 1 60.1/47.9; seq 8k, largest batch
-    that fits (4) 88.6/55.2; seq 16k, batch 1 67.8/49.1; seq 16k, largest batch that fits (2) 87.8/52.3; seq 32k, batch 1
-    90.8/54.4; seq 32k, largest batch that fits (1) 90.8/54.4. Step-1 gradient norm, the base''s median and range and the
+    GiB, base/head: seq 1k, batch 1 61.0/60.2; seq 1k, largest batch that fits (32) 165.9/170.3; seq 2k, batch 1 64.4/63.0;
+    seq 2k, largest batch that fits (16) 165.9/170.3; seq 4k, batch 1 71.2/79.2; seq 4k, largest batch that fits (8) 165.9/170.3;
+    seq 8k, batch 1 84.7/107.5; seq 8k, largest batch that fits (4) 165.9/170.3; seq 16k, batch 1 111.8/169.6; seq 16k, largest
+    batch that fits (2) 165.9/170.3; seq 32k, batch 1 165.9/172.0; seq 32k, largest batch that fits (1) 165.9/172.0. Median
+    seconds from launch to the end of step 1, base/head: seq 1k, batch 1 30.4/25.3; seq 1k, largest batch that fits (32) 39.7/28.9;
+    seq 2k, batch 1 32.1/27.2; seq 2k, largest batch that fits (16) 40.2/28.8; seq 4k, batch 1 32.8/28.9; seq 4k, largest
+    batch that fits (8) 40.2/29.0; seq 8k, batch 1 32.2/26.7; seq 8k, largest batch that fits (4) 39.6/29.3; seq 16k, batch
+    1 34.5/28.6; seq 16k, largest batch that fits (2) 41.2/31.6; seq 32k, batch 1 46.6/34.4; seq 32k, largest batch that fits
+    (1) 46.6/34.4. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 31.6/27.1; seq
+    1k, largest batch that fits (32) 72.0/38.2; seq 2k, batch 1 34.2/29.7; seq 2k, largest batch that fits (16) 72.5/38.2;
+    seq 4k, batch 1 36.8/32.6; seq 4k, largest batch that fits (8) 72.3/38.7; seq 8k, batch 1 40.1/30.2; seq 8k, largest batch
+    that fits (4) 71.4/39.1; seq 16k, batch 1 50.2/35.0; seq 16k, largest batch that fits (2) 73.7/43.3; seq 32k, batch 1
+    81.0/45.9; seq 32k, largest batch that fits (1) 81.0/45.9. Step-1 gradient norm, the base''s median and range and the
     head''s median, printed and not judged: seq 1k, batch 1 2.3 (2.3 to 2.3)/2.3; seq 1k, largest batch that fits (32) 1.0
-    (1.0 to 1.0)/1.0; seq 2k, batch 1 1.9 (1.9 to 1.9)/1.9; seq 2k, largest batch that fits (16) 1.5 (1.5 to 1.5)/0.9; seq
-    4k, batch 1 1.2 (1.2 to 1.2)/1.2; seq 4k, largest batch that fits (8) 0.9 (0.9 to 0.9)/1.0; seq 8k, batch 1 0.9 (0.9 to
-    0.9)/1.0; seq 8k, largest batch that fits (4) 0.9 (0.9 to 0.9)/0.8; seq 16k, batch 1 1.0 (1.0 to 1.0)/1.1; seq 16k, largest
+    (1.0 to 1.0)/0.9; seq 2k, batch 1 1.9 (1.9 to 1.9)/1.9; seq 2k, largest batch that fits (16) 1.5 (1.5 to 1.5)/0.9; seq
+    4k, batch 1 1.2 (1.2 to 1.2)/1.2; seq 4k, largest batch that fits (8) 0.9 (0.9 to 0.9)/1.1; seq 8k, batch 1 0.9 (0.9 to
+    0.9)/0.9; seq 8k, largest batch that fits (4) 0.9 (0.9 to 0.9)/0.8; seq 16k, batch 1 1.0 (1.0 to 1.0)/1.0; seq 16k, largest
     batch that fits (2) 0.9 (0.9 to 0.9)/0.9; seq 32k, batch 1 1.0 (1.0 to 1.0)/1.0; seq 32k, largest batch that fits (1)
     1.0 (1.0 to 1.0)/1.0. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
     they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k,
@@ -51,41 +51,41 @@ result:
     seq 32k, batch 1 728/728, as the first base repeat; seq 32k, largest batch that fits (1) 728/728, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 1820.9
-    value: 15078.4
+    baseline: 3178.3
+    value: 15161.1
   - label: seq 1k, largest batch that fits (32)
-    baseline: 4031.3
-    value: 21339.1
+    baseline: 4088.4
+    value: 21836.6
   - label: seq 2k, batch 1
-    baseline: 3591.7
-    value: 17998.4
+    baseline: 3648.5
+    value: 17502.0
   - label: seq 2k, largest batch that fits (16)
-    baseline: 4059.6
-    value: 20530.1
+    baseline: 4092.8
+    value: 20972.1
   - label: seq 4k, batch 1
-    baseline: 3965.2
-    value: 18278.2
+    baseline: 3951.2
+    value: 17882.8
   - label: seq 4k, largest batch that fits (8)
-    baseline: 4013.3
-    value: 19994.2
+    baseline: 4071.7
+    value: 20421.7
   - label: seq 8k, batch 1
-    baseline: 4096.6
-    value: 18701.6
+    baseline: 4107.0
+    value: 19079.3
   - label: seq 8k, largest batch that fits (4)
-    baseline: 4179.6
-    value: 19293.0
+    baseline: 4206.7
+    value: 19685.3
   - label: seq 16k, batch 1
-    baseline: 4114.4
-    value: 18328.3
+    baseline: 4141.8
+    value: 18695.7
   - label: seq 16k, largest batch that fits (2)
-    baseline: 4140.9
-    value: 18344.1
+    baseline: 4154.3
+    value: 18674.3
   - label: seq 32k, batch 1
-    baseline: 3999.5
-    value: 16534.5
+    baseline: 4005.9
+    value: 16877.3
   - label: seq 32k, largest batch that fits (1)
-    baseline: 3999.5
-    value: 16534.5
+    baseline: 4005.9
+    value: 16877.3
 
 optimization:
   category: "sft-step-time"
@@ -106,7 +106,7 @@ finetune:
   post: ""
 
 partner:
-  used: "Modal provided over 120 single-GPU serverless NVIDIA B200 and H200 hours backed by a persistent weight and dataset Volume. We used Modal inside pinned Halo ECR images for kernel profiling, 75-check dual-hardware Rule 3(b) freeze gates, CPU convention suites, and multiple full 11-point B200 and 9+1-point H200 interleaved compare.py runs. Lovable hosts the interactive technical writeup, 12-shape roofline explorer, and AST-synced 112-state ResolvedPrecisionPlan and Rule 3(c) inspector."
+  used: "Modal provided over 140 single-GPU serverless NVIDIA B200 and H200 hours backed by a persistent weight and dataset Volume. We used Modal inside pinned Halo ECR images for kernel profiling, dual-hardware Rule 3(b) freeze gates, CPU convention suites, and full 11-point B200, 9+1-point H200, and Qwen3-4B compare.py runs. Lovable hosts the interactive technical writeup, 12-shape roofline explorer, and AST-synced ResolvedPrecisionPlan and Rule 3(c) inspector."
   url: ""
   video: ""
 
@@ -115,9 +115,9 @@ trajectories: []
 builds_on: []
 writeup: ""
 artifacts:
-  - "competition/artifacts/b200_stage4b_3b36bfab.json"
-  - "competition/artifacts/h200_stage4b_3b36bfab.json"
-  - "competition/artifacts/qwen3_4b_s4b_3b36bfab.json"
+  - "competition/artifacts/b200_stage5_ed90d65a.json"
+  - "competition/artifacts/h200_stage5_ed90d65a.json"
+  - "competition/artifacts/qwen3_4b_s5_ed90d65a.json"
 agents:
   - {name: "Antigravity CLI", model: "Gemini 3.1 Pro / Neon"}
   - {name: "Codex CLI", model: "GPT-6.2 Astra"}
