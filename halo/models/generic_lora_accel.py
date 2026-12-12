@@ -168,8 +168,7 @@ def _is_lowp_qualified(backbone: nn.Module, root: nn.Module | None = None) -> bo
             return True
         fwd = getattr(mod, "forward", None)
         if fwd is not None and (
-            getattr(fwd, "_halo_muse_glimmer_fused", False)
-            or getattr(fwd, "_halo_muse_glimmer_vision_offload", False)
+            getattr(fwd, "_halo_muse_glimmer_fused", False) or getattr(fwd, "_halo_muse_glimmer_vision_offload", False)
         ):
             return True
         cfg = getattr(mod, "config", None)
