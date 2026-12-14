@@ -1,6 +1,6 @@
 schema: 1
 track: "opt-meta"
-partner_tracks: ["modal"]
+partner_tracks: ["modal", "lovable"]
 title: "Cross-architecture low-precision LoRA engine, static decoder graphs, and allocator-aware activation hierarchy for Muse-Glimmer-30B"
 description: "We add a modular cross-family Halo optimization stack driven by single-point capability-projected precision planning. Zero-env-var low-precision defaults apply only to qualified single-GPU MuseGlimmer runs; non-Muse models get exact-BF16 per-instance LoRA acceleration and adaptive gradient checkpointing, while multi-GPU FSDP2 and small-token paths stay exact BF16. Core components combine block-isolated MXFP8 forward and Blackwell NVFP4 backward or tile-gated half-depth prefix-forward contractions, zero-copy CPU BF16 weight shadowing, spill-guarded producer-to-low-precision kernels, and 2-spike FP8 softcapped cross-entropy. Shared-pool static decoder CUDA graphs with per-occurrence NVFP4 phase tables, Block-32 INT4 tile compression, and cavity-free activation planning cover all 12 reference shapes."
 base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
@@ -106,14 +106,14 @@ finetune:
   post: ""
 
 partner:
-  used: "Modal provided over 140 single-GPU serverless NVIDIA B200 and H200 hours backed by a persistent weight and dataset Volume. We used Modal inside pinned Halo ECR images for kernel profiling, dual-hardware Rule 3(b) freeze gates, CPU convention suites, and full 11-point B200, 9+1-point H200, and Qwen3-4B compare.py runs."
-  url: ""
+  used: "Modal provided over 140 single-GPU serverless NVIDIA B200 and H200 hours backed by a persistent weight and dataset Volume. We used Modal inside pinned Halo ECR images for kernel profiling, dual-hardware Rule 3(b) freeze gates, CPU convention suites, and full 11-point B200, 9+1-point H200, and Qwen3-4B compare.py runs. Lovable hosts the open, no-login interactive technical writeup (throughput charts across B200 and H200, visual method comparisons, 140/140 loss-verification dashboard, and one-command reproduction guide)."
+  url: "https://halo-fine-tuning-velocity.lovable.app"
   video: ""
 
 final_review: true
 trajectories: []
 builds_on: []
-writeup: "https://huggingface.co/spaces/stephenchungmh/halo-opt-meta"
+writeup: "https://halo-fine-tuning-velocity.lovable.app"
 artifacts:
   - "competition/artifacts/b200_stage5_ed90d65a.json"
   - "competition/artifacts/h200_stage5_ed90d65a.json"
