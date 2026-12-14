@@ -1,6 +1,6 @@
 schema: 1
 track: "opt-meta"
-partner_tracks: ["modal", "lovable"]
+partner_tracks: ["modal"]
 title: "Cross-architecture low-precision LoRA engine, static decoder graphs, and allocator-aware activation hierarchy for Muse-Glimmer-30B"
 description: "We add a modular cross-family Halo optimization stack driven by single-point capability-projected precision planning. Zero-env-var low-precision defaults apply only to qualified single-GPU MuseGlimmer runs; non-Muse models get exact-BF16 per-instance LoRA acceleration and adaptive gradient checkpointing, while multi-GPU FSDP2 and small-token paths stay exact BF16. Core components combine block-isolated MXFP8 forward and Blackwell NVFP4 backward or tile-gated half-depth prefix-forward contractions, zero-copy CPU BF16 weight shadowing, spill-guarded producer-to-low-precision kernels, and 2-spike FP8 softcapped cross-entropy. Shared-pool static decoder CUDA graphs with per-occurrence NVFP4 phase tables, Block-32 INT4 tile compression, and cavity-free activation planning cover all 12 reference shapes."
 base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
@@ -106,14 +106,14 @@ finetune:
   post: ""
 
 partner:
-  used: "Modal provided over 140 single-GPU serverless NVIDIA B200 and H200 hours backed by a persistent weight and dataset Volume. We used Modal inside pinned Halo ECR images for kernel profiling, dual-hardware Rule 3(b) freeze gates, CPU convention suites, and full 11-point B200, 9+1-point H200, and Qwen3-4B compare.py runs. Lovable hosts the interactive technical writeup, 12-shape roofline explorer, and AST-synced ResolvedPrecisionPlan and Rule 3(c) inspector."
+  used: "Modal provided over 140 single-GPU serverless NVIDIA B200 and H200 hours backed by a persistent weight and dataset Volume. We used Modal inside pinned Halo ECR images for kernel profiling, dual-hardware Rule 3(b) freeze gates, CPU convention suites, and full 11-point B200, 9+1-point H200, and Qwen3-4B compare.py runs."
   url: ""
   video: ""
 
-final_review: false
+final_review: true
 trajectories: []
 builds_on: []
-writeup: ""
+writeup: "https://huggingface.co/spaces/stephenchungmh/halo-opt-meta"
 artifacts:
   - "competition/artifacts/b200_stage5_ed90d65a.json"
   - "competition/artifacts/h200_stage5_ed90d65a.json"
@@ -121,7 +121,6 @@ artifacts:
 agents:
   - {name: "Antigravity CLI", model: "Gemini 3.1 Pro / Neon"}
   - {name: "Codex CLI", model: "GPT-6.2 Astra"}
-  - {name: "Claude Code", model: "Claude Opus 4.6"}
 notes: "Zero-env-var auto defaults (HALO_MUSE_GLIMMER_FROZEN_FP8=auto, HALO_NVFP4_FROZEN_BWD=auto, HALO_NVFP4_FROZEN_FWD=auto) activate only on qualified single-GPU MuseGlimmer runs with tokens >= min_m, keeping non-Muse models, multi-GPU FSDP2, and small-token/VLM paths in BF16 contractions; low-precision contractions and INT4 saves can be disabled via HALO_MUSE_GLIMMER_FROZEN_FP8=off HALO_NVFP4_FROZEN_BWD=off HALO_NVFP4_FROZEN_FWD=off HALO_FUSED_CE_LOWP=off HALO_MUSE_GLIMMER_INT4_GU=0. Every active low-precision and BF16-path numerical difference from base is disclosed with its override toggle in SUBMISSION.md."
 limitations: "Single-GPU optimizations target world_size=1 and fall back cleanly to stock Halo under FSDP2/TP/CP/EP; low-precision modes are validated on Halo's 25-step canonical horizon and held-out BF16 adapter transfer. All active numerical differences relative to base (including exact-BF16 differences active even when FP8/NVFP4 is disabled: cublaslt preferred BLAS, fused FP32 reductions and tanh.approx.f32 vocab sweep, balanced auto-microbatching, stateless fmix32 4-seed LoRA dropout, vectorized splitmix64 AdamWBF16 stochastic rounding and deferred L2 clipping, guarded residual inversion, Block-128 INT8/Block-32 INT4 saved MLP tiles, and LPT FA4 SWA GQA packing, as well as frozen FP8/NVFP4/W_aug/2-spike-CE low-precision contractions) are enumerated with their toggles in SUBMISSION.md."
 extra:

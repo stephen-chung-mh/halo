@@ -6,7 +6,7 @@
 - Model: meta-models/Muse-Glimmer-30B
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): muse-glimmer-30b-sft-lora-1gpu
-- Best-use tracks: modal, lovable
+- Best-use tracks: modal
 - Team lead: @stephen-chung-mh
 - Branch of the public fork that holds the final code: work
 
@@ -43,7 +43,7 @@ Runs on 1x NVIDIA B200 in about 10 min from empty cache including model download
 
 ## Platforms used
 
-Modal provided over 140 single-GPU serverless NVIDIA B200 and H200 hours backed by a persistent weight and dataset Volume. We used Modal inside pinned Halo ECR images for kernel profiling, dual-hardware Rule 3(b) freeze gates, CPU convention suites, and full 11-point B200, 9+1-point H200, and Qwen3-4B compare.py runs. Lovable hosts the interactive technical writeup, 12-shape roofline explorer, and AST-synced ResolvedPrecisionPlan and Rule 3(c) inspector.
+Modal provided over 140 single-GPU serverless NVIDIA B200 and H200 hours backed by a persistent weight and dataset Volume. We used Modal inside pinned Halo ECR images for kernel profiling, dual-hardware Rule 3(b) freeze gates, CPU convention suites, and full 11-point B200, 9+1-point H200, and Qwen3-4B compare.py runs.
 
 ## Numerical differences from base
 
@@ -62,4 +62,4 @@ Single-GPU paths target `world_size=1` and fall back to stock Halo under FSDP2, 
 
 ## Acknowledgment
 
-- Rules read and accepted by: @stephen-chung-mh, 2026-12-03
+- Rules read and accepted by: @stephen-chung-mh, 2026-12-14
